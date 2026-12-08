@@ -158,7 +158,7 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 
 ### Phase 4: mcp
 - [ ] MCP server + tool registry over `ToolHost`.
-- [ ] Per-harness tool restriction; tests that a disallowed tool is refused for each harness.
+- [x] Per-harness tool restriction; tests that a disallowed tool is refused for each harness.
 
 ### Phase 5: example + docs
 - [x] `examples/minimal`: one turn with a real harness, one custom tool, memory store, events printed.

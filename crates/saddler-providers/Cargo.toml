@@ -37,6 +37,7 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 saddler-core = { workspace = true, features = ["testing"] }
+saddler-mcp.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 
@@ -55,6 +56,10 @@ required-features = ["acp"]
 [[test]]
 name = "compatible"
 required-features = ["compatible"]
+
+[[test]]
+name = "restriction"
+required-features = ["claude", "codex", "acp", "compatible"]
 
 [lints]
 workspace = true

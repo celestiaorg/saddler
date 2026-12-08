@@ -7,19 +7,20 @@
 //! | `host_mcp`, `mcp_servers` | session `mcpServers` (nothing written to `cwd`) |
 //! | `model`, flag `effort` | config options `model` / `thought_level` (else `session/set_model`) |
 //! | `allowed_tools` | pre-approved permission requests; a read-only list also picks `plan` mode and rejects edit/delete/move |
+//! | `allowed_tools` on the host server | host tools it grants are approved without asking, the rest rejected in every mode (the host server refuses them too) |
 //! | `permission_mode` | the rest: `Deny` rejects, `Bypass` approves, `Ask` goes to `cx.permissions` |
 //! | `system_prompt`, `append_system_prompt` | `<role-instructions>` prefix on a fresh session or a remount |
 //! | `turn_append_prompt` | user-text suffix every turn |
 //! | `images` | `image` content blocks, markers kept in the text |
 //! | cancel | `session/cancel`, then process-group kill |
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use saddler_core::attach::images_in_marker_order;
-use saddler_core::permission::summary;
+use saddler_core::permission::{server_tools, summary};
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, McpServerStatus, PermissionAsker,
     PermissionMode, PermissionRequest, ProviderError, TokenUsage, ToolDisplay, ToolResultEvent,
@@ -211,7 +212,12 @@ async fn drive(
             cancel: cancel.clone(),
             read_only: read_only(req),
             mode: req.permission_mode,
-            host: req.host_mcp.as_ref().map(|h| format!("mcp__{}__", h.name)),
+            host: req.host_mcp.as_ref().map(|h| {
+                (
+                    format!("mcp__{}__", h.name),
+                    server_tools(&h.name, req.allowed_tools.as_deref()),
+                )
+            }),
             allowed: req.allowed_tools.clone().unwrap_or_default(),
         });
         a.conn
@@ -767,8 +773,9 @@ struct Gate {
     cancel: CancellationToken,
     read_only: bool,
     mode: PermissionMode,
-    /// `mcp__<host>__`: the host server's tools never prompt.
-    host: Option<String>,
+    /// `mcp__<host>__` and the bare host tools the allowlist grants (`None`
+    /// = all): those never prompt, the rest are rejected.
+    host: Option<(String, Option<BTreeSet<String>>)>,
     /// Pre-approved tools, raw or display name.
     allowed: Vec<String>,
 }
@@ -786,16 +793,25 @@ impl Gate {
             (t.name(&st.servers), t.kind.clone(), t.input.clone())
         };
         let opts = &params["options"];
-        // The host's own tools never prompt (Codex auto-approves them too); a
-        // shell, edit or fetch named like one is not one and is never
+        // The host's own tools never prompt (Codex auto-approves them too):
+        // allowed ones run, the rest are refused like the host server would.
+        // A shell, edit or fetch named like one is not one and is never
         // pre-approved.
         let risky = matches!(
             kind.as_str(),
             "execute" | "edit" | "delete" | "move" | "fetch"
         );
-        let host_named = self.host.as_ref().is_some_and(|h| name.starts_with(h));
-        if host_named && !risky {
-            return pick(opts, true, false);
+        let host_tool = self
+            .host
+            .as_ref()
+            .and_then(|(prefix, granted)| Some((name.strip_prefix(prefix.as_str())?, granted)));
+        let host_named = host_tool.is_some();
+        if let Some((bare, granted)) = host_tool.filter(|_| !risky) {
+            return pick(
+                opts,
+                granted.as_ref().is_none_or(|g| g.contains(bare)),
+                false,
+            );
         }
         if self.read_only && matches!(kind.as_str(), "edit" | "delete" | "move") {
             return pick(opts, false, false);

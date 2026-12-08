@@ -91,7 +91,7 @@ fn turn(allowed: Option<&[&str]>, asker: Option<Arc<Asker>>) -> (Arc<Tools>, Tur
     let t = Turn {
         name: NAME.into(),
         host: tools.clone(),
-        allowed: bare_allowed(NAME, allowed_tools.as_deref()),
+        allowed: server_tools(NAME, allowed_tools.as_deref()),
         allowed_tools,
         asker: asker.map(|a| a as Arc<dyn PermissionAsker>),
     };
@@ -430,22 +430,6 @@ const TURN_TOOLS: [&str; 5] = [
     "mcp__app__list_skills",
     "mcp__other__done",
 ];
-
-#[test]
-fn bare_allowed_scopes() {
-    let got = bare_allowed(NAME, Some(&TURN_TOOLS.map(String::from))).unwrap();
-    assert_eq!(
-        got,
-        HashSet::from(["list_findings".into(), "list_skills".into()])
-    );
-    assert_eq!(bare_allowed(NAME, None), None);
-    assert!(
-        bare_allowed(NAME, Some(&["Read".into(), "mcp__app__".into()]))
-            .unwrap()
-            .is_empty(),
-        "no mcp__app__ names: scope to nothing, not unrestricted"
-    );
-}
 
 #[tokio::test]
 async fn allowlist_with_asker_serves_the_prompt_tool() {

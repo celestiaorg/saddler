@@ -6,7 +6,7 @@
 //! by ids in the request body. Dropping the [`Registration`] revokes the
 //! token (404).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Weak};
@@ -20,7 +20,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use parking_lot::{Mutex, RwLock};
-use saddler_core::permission::{PROMPT_TOOL_NAME, summary};
+use saddler_core::permission::{PROMPT_TOOL_NAME, server_tools, summary};
 use saddler_core::{
     HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision, PermissionRequest,
     ToolCallMeta, ToolHost, ToolSpec,
@@ -65,7 +65,7 @@ pub(crate) struct Turn {
     /// The turn's allowlist as given, passed to [`ToolHost::tools`].
     pub allowed_tools: Option<Vec<String>>,
     /// The bare tool names `allowed_tools` grants on this server.
-    pub allowed: Option<HashSet<String>>,
+    pub allowed: Option<BTreeSet<String>>,
     pub asker: Option<Arc<dyn PermissionAsker>>,
 }
 
@@ -79,20 +79,6 @@ impl Turn {
         name.strip_prefix(&format!("mcp__{}__", self.name))
             .unwrap_or(name)
     }
-}
-
-/// The bare tool names of `allowed_tools` that target the server `name`
-/// (`mcp__<name>__<tool>`). `None` stays unrestricted; `Some` is always a
-/// (possibly empty) restriction.
-fn bare_allowed(name: &str, allowed_tools: Option<&[String]>) -> Option<HashSet<String>> {
-    let prefix = format!("mcp__{name}__");
-    allowed_tools.map(|a| {
-        a.iter()
-            .filter_map(|t| t.strip_prefix(&prefix))
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .collect()
-    })
 }
 
 #[derive(Default)]
@@ -202,7 +188,7 @@ impl Server {
         let turn = Turn {
             name: name.into(),
             host,
-            allowed: bare_allowed(name, allowed_tools.as_deref()),
+            allowed: server_tools(name, allowed_tools.as_deref()),
             allowed_tools,
             asker,
         };

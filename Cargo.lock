@@ -1199,6 +1199,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "saddler-core",
+ "saddler-mcp",
  "serde",
  "serde_json",
  "tempfile",

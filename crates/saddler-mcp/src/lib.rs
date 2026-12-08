@@ -5,6 +5,11 @@
 //! optional [`saddler_core::PermissionAsker`] with [`Server::register`] and
 //! gets a [`saddler_core::HostMcp`] (name + tokenized URL) to put in the
 //! harness's MCP config; dropping the [`Registration`] revokes the URL.
+//!
+//! Register the turn's [`saddler_core::TurnRequest::allowed_tools`] here and
+//! set the same list on the request: providers scope each harness to it
+//! (Claude `--allowedTools`, Codex `enabled_tools`, ACP permission replies,
+//! the compatible tool loop), and this server refuses anything outside it.
 
 mod config;
 mod json;
