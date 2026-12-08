@@ -142,22 +142,22 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 - [x] Rust floor: edition 2024 and recur's toolchain (1.100), since the code comes from recur. selekt (2021 / 1.94) bumps when it adopts the SDK.
 
 ### Phase 1: core
-- [ ] Workspace skeleton, CI (build, clippy, test).
-- [ ] Port `saddler-core` types and traits from `recur-agent`, applying the table above.
-- [ ] Scripted test provider (from `recur_agent::testing`) behind a `testing` feature.
+- [x] Workspace skeleton, CI (build, clippy, test).
+- [x] Port `saddler-core` types and traits from `recur-agent`, applying the table above.
+- [x] Scripted test provider (from `recur_agent::testing`) behind a `testing` feature.
 
 ### Phase 2: store
-- [ ] `SessionStore` trait, memory engine, conformance suite.
-- [ ] SQLite engine + migrations; passes conformance.
-- [ ] Recorder; tests driving it with scripted `AgentEvent` sequences.
+- [x] `SessionStore` trait, memory engine, conformance suite.
+- [x] SQLite engine + migrations; passes conformance.
+- [x] Recorder; tests driving it with scripted `AgentEvent` sequences.
 
 ### Phase 3: providers
-- [ ] claude, codex, acp, compatible ported with per-provider config.
-- [ ] Fixture tests per harness from recorded CLI output.
-- [ ] Opt-in live smoke tests (skipped when the binary isn't installed).
+- [x] claude, codex, acp, compatible ported with per-provider config.
+- [x] Fixture tests per harness from recorded CLI output.
+- [x] Opt-in live smoke tests (skipped when the binary isn't installed).
 
 ### Phase 4: mcp
-- [ ] MCP server + tool registry over `ToolHost`.
+- [x] MCP server + tool registry over `ToolHost`.
 - [x] Per-harness tool restriction; tests that a disallowed tool is refused for each harness.
 
 ### Phase 5: example + docs
