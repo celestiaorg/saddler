@@ -18,7 +18,44 @@ use crate::cursor::wire::null_default;
 /// The cursor-sdk release [`install`] fetches. The SDK patch matches
 /// minified anchors from this build; fetching "latest" would break them on
 /// the next Cursor publish. Bump only together with refreshed anchors.
-pub const PINNED_SDK_VERSION: &str = "1.5.0";
+pub const PINNED_SDK_VERSION: &str = "1.5.6";
+
+/// The pinned release's wheel digests, from PyPI at pin time. A download
+/// must match these, not just whatever digest PyPI serves now.
+pub(crate) const PINNED_WHEEL_SHA256: &[(&str, &str)] = &[
+    (
+        "cursor_sdk-1.5.6-py3-none-macosx_11_0_arm64.whl",
+        "567481967705a2556cf4d9b318e47a036cf5f0582e78a1c631c02c0c99322cab",
+    ),
+    (
+        "cursor_sdk-1.5.6-py3-none-macosx_11_0_x86_64.whl",
+        "c25a231a9f3a72c0ef0011845bca3e568b03bc3f8e67b57781dfc8d28890480c",
+    ),
+    (
+        "cursor_sdk-1.5.6-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+        "7b6a0116f171b3a8cbaab193fa3e20a9fae925ad19c8a3cf78a1b121732ba94b",
+    ),
+    (
+        "cursor_sdk-1.5.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        "6232eaf6d3c6ba021da041304ecac427ce6a225cd01801955d14e2082a69e0b6",
+    ),
+    (
+        "cursor_sdk-1.5.6-py3-none-win_amd64.whl",
+        "fecc642ed942a79b25830ac5bd7472650af9dc59dc0822b0688cdf5e49ac0282",
+    ),
+];
+
+/// The pinned digest of `wheel`, else PyPI's (lowercased). Empty when
+/// neither is known.
+pub(crate) fn expected_sha256(wheel: &Wheel) -> String {
+    PINNED_WHEEL_SHA256
+        .iter()
+        .find(|(name, _)| *name == wheel.filename)
+        .map_or_else(
+            || wheel.digests.sha256.to_lowercase(),
+            |(_, sum)| (*sum).to_owned(),
+        )
+}
 
 /// The pinned release's PyPI metadata.
 pub(crate) fn pypi_pinned_project() -> String {
@@ -208,11 +245,17 @@ async fn install_inner(
     })
     .await?;
 
-    // PyPI publishes a sha256 per file: a truncated or tampered download
-    // fails here, not as a baffling Node crash later.
+    // A truncated or tampered download fails here, not as a baffling Node
+    // crash later.
     report(InstallPhase::Verifying, "Verifying download…".into(), 0, 0);
-    let want = wheel.digests.sha256.to_lowercase();
-    if !want.is_empty() && sum != want {
+    let want = expected_sha256(&wheel);
+    if want.is_empty() {
+        return Err(format!(
+            "cursor bridge install: no sha256 for {}",
+            wheel.filename
+        ));
+    }
+    if sum != want {
         return Err(format!(
             "cursor bridge install: checksum mismatch (got {sum}, want {want})"
         ));

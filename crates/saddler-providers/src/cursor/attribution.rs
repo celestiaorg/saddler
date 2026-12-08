@@ -14,6 +14,9 @@
 //!    file), routes getAgentSkills through the file's `agentSkills` switch,
 //!    and forwards the documented summary InteractionUpdates to onDelta.
 //!
+//! A tree patched by an earlier host's copy of this patch (recur's
+//! `__recurAttributionConfigProvider`) is migrated in place.
+//!
 //! The minify anchors match [`crate::cursor::install::PINNED_SDK_VERSION`]:
 //! bump both together.
 
@@ -91,6 +94,14 @@ pub fn ensure_attribution_patch(bridge_root: &Path) -> Result<(), PatchError> {
         )));
     }
     write_attribution_preload(&bridge_root.join(ATTRIBUTION_PRELOAD_REL))?;
+    match std::fs::remove_file(bridge_root.join(LEGACY_PRELOAD_REL)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(PatchError::Io(format!(
+                "cursor attribution patch: remove legacy preload: {e}"
+            )));
+        }
+        _ => {}
+    }
     ensure_attribution_entrypoint_import(&bridge_root.join(ATTRIBUTION_ENTRYPOINT_REL))?;
     if patch_attribution_sdk_bundles(bridge_root)? == 0 {
         return Err(PatchError::Unsupported(format!(
@@ -147,13 +158,17 @@ pub(crate) const ATTRIBUTION_ENTRYPOINT_IMPORT: &str =
     "import \"../saddler-attribution-provider.mjs\";\n";
 
 fn ensure_attribution_entrypoint_import(path: &Path) -> Result<(), PatchError> {
-    let src = std::fs::read_to_string(path)
+    let orig = std::fs::read_to_string(path)
         .map_err(|e| PatchError::Io(format!("cursor attribution patch: read entrypoint: {e}")))?;
-    if src.contains("saddler-attribution-provider.mjs") {
-        return Ok(());
-    }
+    let src = if orig.contains(ATTRIBUTION_ENTRYPOINT_IMPORT) {
+        orig.replace(LEGACY_ENTRYPOINT_IMPORT, "")
+    } else {
+        orig.replacen(LEGACY_ENTRYPOINT_IMPORT, ATTRIBUTION_ENTRYPOINT_IMPORT, 1)
+    };
     // Keep the shebang first when present.
-    let out = if src.starts_with("#!") {
+    let out = if src.contains(ATTRIBUTION_ENTRYPOINT_IMPORT) {
+        src
+    } else if src.starts_with("#!") {
         match src.find('\n') {
             Some(nl) => format!(
                 "{}{ATTRIBUTION_ENTRYPOINT_IMPORT}{}",
@@ -165,6 +180,9 @@ fn ensure_attribution_entrypoint_import(path: &Path) -> Result<(), PatchError> {
     } else {
         format!("{ATTRIBUTION_ENTRYPOINT_IMPORT}{src}")
     };
+    if out == orig {
+        return Ok(());
+    }
     write_file_atomic(path, out.as_bytes(), 0o644)
         .map_err(|e| PatchError::Io(format!("cursor attribution patch: write entrypoint: {e}")))
 }
@@ -201,6 +219,17 @@ pub(crate) fn sdk_attribution_anchors() -> Vec<Anchor> {
         ),
     };
     vec![
+        // cjs 110.js (@cursor/sdk 1.5.6): the 1.5.0 shape, second executor
+        // argument renamed to `u`.
+        chain(
+            "getAgentSkills:r.workspaceServices.getAgentSkills,powershellUtf8Console:a.powershellUtf8Console,powershellUtf8ChildEnv:a.powershellUtf8ChildEnv,...i},p=void 0===u?new LR(h):new DO(h,u);",
+            "h",
+        ),
+        // esm 110.js (1.5.6).
+        chain(
+            "getAgentSkills:r.workspaceServices.getAgentSkills,powershellUtf8Console:a.powershellUtf8Console,powershellUtf8ChildEnv:a.powershellUtf8ChildEnv,...i},p=void 0===u?new FR(h):new MO(h,u);",
+            "h",
+        ),
         // cjs 242.js (@cursor/sdk 1.5.0): same shape as 1.3.1, renamed to `p`
         // over options `h`.
         chain(
@@ -356,7 +385,7 @@ pub(crate) fn summary_delta_patch_needle() -> String {
     format!("/*{SUMMARY_DELTA_MARKER}*/")
 }
 
-/// Restores the documented onDelta contract: cursor-sdk 1.0.28–1.5.0's
+/// Restores the documented onDelta contract: cursor-sdk 1.0.28–1.5.6's
 /// RunInteractionAccumulator.apply skips summary, summary-started and
 /// summary-completed.
 pub(crate) fn sdk_summary_delta_anchors() -> Vec<Anchor> {
@@ -412,7 +441,7 @@ fn patch_attribution_file(path: &Path) -> Result<usize, PatchError> {
         ))
     })?;
     let orig = String::from_utf8_lossy(&body).into_owned();
-    let mut src = apply_sdk_anchors(&orig);
+    let mut src = apply_sdk_anchors(&unpatch_legacy(&orig));
     let has_attrib = src.contains(&attribution_needle());
     if has_attrib && src.contains(NATIVE_AGENT_SKILLS_ASSIGN) {
         src = src.replace(NATIVE_AGENT_SKILLS_ASSIGN, STUB_AGENT_SKILLS_ASSIGN);
@@ -426,6 +455,33 @@ fn patch_attribution_file(path: &Path) -> Result<usize, PatchError> {
         })?;
     }
     Ok(usize::from(has_attrib || src != orig))
+}
+
+/// recur's patch of the same bridge: identical anchors and rewrites under
+/// its own names, with a hard `[]` skills stub instead of the switch (older
+/// builds left skills native and did not rewrite summaries).
+pub(crate) const LEGACY_PROVIDER_MARKER: &str = "__recurAttributionConfigProvider";
+pub(crate) const LEGACY_PRELOAD_REL: &str = "dist/recur-attribution-provider.mjs";
+pub(crate) const LEGACY_ENTRYPOINT_IMPORT: &str = "import \"../recur-attribution-provider.mjs\";\n";
+pub(crate) const LEGACY_SUMMARY_DELTA_NEEDLE: &str = "/*recurSummaryDelta*/";
+pub(crate) const LEGACY_AGENT_SKILLS_STUB: &str = "getAgentSkills:async()=>[]";
+
+/// Restores the stock text at each legacy-patched anchor site so the
+/// regular anchors apply. Only anchored sites are touched: the stock bundle
+/// has its own `getAgentSkills:async()=>[]` elsewhere.
+fn unpatch_legacy(src: &str) -> String {
+    let mut src = src.replace(LEGACY_SUMMARY_DELTA_NEEDLE, &summary_delta_patch_needle());
+    if !src.contains(LEGACY_PROVIDER_MARKER) {
+        return src;
+    }
+    for a in sdk_attribution_anchors() {
+        let legacy = a
+            .neu
+            .replace(ATTRIBUTION_PROVIDER_MARKER, LEGACY_PROVIDER_MARKER);
+        let stubbed = legacy.replace(NATIVE_AGENT_SKILLS_ASSIGN, LEGACY_AGENT_SKILLS_STUB);
+        src = src.replacen(&stubbed, a.old, 1).replacen(&legacy, a.old, 1);
+    }
+    src
 }
 
 fn apply_sdk_anchors(src: &str) -> String {

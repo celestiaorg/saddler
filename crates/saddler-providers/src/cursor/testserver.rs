@@ -240,9 +240,13 @@ class H(BaseHTTPRequestHandler):
             if "slow" in mode:
                 time.sleep(0.4)
             ctype = "application/connect+json"
+            schema = json.loads(body[5:] or b"{}").get("options", {}).get("outputSchema")
+            res = {"runId": "run-fake", "status": "RUN_LIFECYCLE_STATUS_FINISHED", "result": "fake ok %d" % os.getpid(), "durationMs": "7"}
+            if schema is not None and "nomatch" not in mode:
+                res["structuredOutput"] = {"schema": schema}
             out = frame(0, {"sdkMessage": {"type": "status", "message": {"type": "status", "run_id": "run-fake", "status": "RUNNING"}}})
             if "fail" not in mode:
-                out += frame(0, {"result": {"runId": "run-fake", "status": "RUN_LIFECYCLE_STATUS_FINISHED", "result": {"runId": "run-fake", "status": "RUN_LIFECYCLE_STATUS_FINISHED", "result": "fake ok %d" % os.getpid(), "durationMs": "7"}}})
+                out += frame(0, {"result": {"runId": "run-fake", "status": "RUN_LIFECYCLE_STATUS_FINISHED", "result": res}})
                 out += frame(2, {})
         else:
             out = b"{}"
@@ -305,9 +309,10 @@ pub(crate) fn write_fake_cursor_install(install_dir: &std::path::Path) -> std::p
     for p in [&cjs, &esm] {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     }
-    std::fs::write(&cjs, "prefix;getAgentSkills:r.workspaceServices.getAgentSkills};return void 0===m?new Pb(n):new yx(n,m);suffix").unwrap();
-    std::fs::write(&esm, "prefix;getAgentSkills:r.workspaceServices.getAgentSkills};return void 0===b?new n.DvK(o):new l(o,b);suffix").unwrap();
-    let skip = r#"function(e){return"summary"===e.type||"summary-started"===e.type||"summary-completed"===e.type}(e)||(yield null===(n=(t=this.options).onDelta)||void 0===n?void 0:n.call(t,{update:e}))"#;
+    let anchors = crate::cursor::attribution::sdk_attribution_anchors();
+    std::fs::write(&cjs, format!("prefix;{};suffix", anchors[0].old)).unwrap();
+    std::fs::write(&esm, format!("prefix;{};suffix", anchors[1].old)).unwrap();
+    let skip = crate::cursor::attribution::sdk_summary_delta_anchors()[0].old;
     for p in [&cjs, &esm] {
         std::fs::write(
             p.parent().unwrap().join("index.js"),

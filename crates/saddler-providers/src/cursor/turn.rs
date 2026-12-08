@@ -51,6 +51,8 @@ pub(crate) struct TurnSpec {
     pub model: String,
     pub flags: Flags,
     pub include_partials: bool,
+    /// `SendOptions.output_schema`; the result must carry a match.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -114,6 +116,10 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    pub(crate) fn output_schema(&self) -> Option<&serde_json::Value> {
+        self.spec.output_schema.as_ref()
+    }
+
     pub(crate) fn new(
         spec: TurnSpec,
         sink: Option<Arc<dyn EventSink>>,
@@ -698,6 +704,16 @@ impl Turn {
         }
         if let Some(u) = f.res.usage.or(f.usage_cumulative) {
             out.total = apply_cursor_usage(&u);
+        }
+        if self.spec.output_schema.is_some() && !is_error {
+            match &f.res.structured_output {
+                Some(v) => out.structured_output = Some(v.clone()),
+                None => {
+                    out.is_error = true;
+                    out.subtype = "error_structured_output".into();
+                    out.stderr = "cursor: final reply did not match output_schema".into();
+                }
+            }
         }
         if let Some(e) = &f.res.error {
             out.stderr = e.message.clone();

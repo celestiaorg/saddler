@@ -44,9 +44,8 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
-    // simplify: sdk.v1 `SendOptions.output_schema` needs cursor-sdk 1.5.6+;
-    // wire it when PINNED_SDK_VERSION moves past that.
-    structured_output: false,
+    // sdk.v1 `SendOptions.output_schema` (cursor-sdk 1.5.6+).
+    structured_output: true,
 };
 
 /// How the Cursor provider finds its bridge and credentials.

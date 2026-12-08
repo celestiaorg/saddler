@@ -639,6 +639,7 @@ impl Client {
         agent_id: &str,
         text: &str,
         images: &[Image],
+        output_schema: Option<&serde_json::Value>,
         mut on_event: impl FnMut(RunStreamEvent),
     ) -> Result<(), Error> {
         #[derive(Serialize)]
@@ -658,18 +659,20 @@ impl Client {
             text: &'a str,
         }
         #[derive(Serialize)]
-        struct Options {
+        struct Options<'a> {
             /// Attaches onDelta: summary, summary-started, summary-completed
             /// and turn-ended (the summary members need the SDK patch).
             #[serde(rename = "enableDeltas")]
             enable_deltas: bool,
+            #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
+            output_schema: Option<&'a serde_json::Value>,
         }
         #[derive(Serialize)]
         struct Req<'a> {
             #[serde(rename = "agentId")]
             agent_id: &'a str,
             message: Message<'a>,
-            options: Options,
+            options: Options<'a>,
         }
         let req = Req {
             agent_id,
@@ -687,6 +690,7 @@ impl Client {
             },
             options: Options {
                 enable_deltas: true,
+                output_schema,
             },
         };
         self.stream(cancel, SVC_AGENT, "Send", &req, |raw| {

@@ -442,6 +442,7 @@ fn frame_folds_match_go() {
                 model: s(&fold["model"]).into(),
                 flags,
                 include_partials: fold["partials"].as_bool().unwrap(),
+                output_schema: None,
             },
             Some(rec.sink()),
             "agent-1",

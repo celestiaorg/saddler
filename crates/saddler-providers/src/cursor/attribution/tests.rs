@@ -1,6 +1,6 @@
 //! Attribution patch tests.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::*;
 
@@ -27,11 +27,11 @@ fn write_minimal_bridge_for_patch(root: &Path) {
     );
     write(
         &root.join(CJS),
-        "prefix;getAgentSkills:r.workspaceServices.getAgentSkills,...i},u=void 0===a?new OS(l):new dx(l,a);suffix",
+        &format!("prefix;{};suffix", sdk_attribution_anchors()[0].old),
     );
     write(
         &root.join(ESM),
-        "prefix;getAgentSkills:r.workspaceServices.getAgentSkills,...i},u=void 0===a?new MS(l):new lx(l,a);suffix",
+        &format!("prefix;{};suffix", sdk_attribution_anchors()[1].old),
     );
     for dir in [
         "node_modules/@cursor/sdk/dist/cjs",
@@ -343,4 +343,103 @@ fn stubs_skills_on_already_attributed_install() {
     );
     ensure_attribution_patch(root.path()).unwrap();
     assert_agent_skills_stubbed("legacy-cjs", &read(&cjs));
+}
+
+/// Real recur-patched trees (current: hard skills stub + summary rewrite;
+/// older: attribution only), cut down to the patched sites.
+fn recur_patched_trees() -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/cursor/recur-patched.json"
+    ))
+    .unwrap();
+    v["trees"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, t)| (k.clone(), t.as_object().unwrap().clone()))
+        .collect()
+}
+
+fn tree_snapshot(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for dir in [
+        "dist",
+        "dist/bin",
+        "node_modules/@cursor/sdk/dist/cjs",
+        "node_modules/@cursor/sdk/dist/esm",
+    ] {
+        for e in std::fs::read_dir(root.join(dir)).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_file() {
+                out.push((p.clone(), read(&p)));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn migrates_recur_patched_tree() {
+    for (version, files) in recur_patched_trees() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let native_stubs = |rel: &str| {
+            files[rel]
+                .as_str()
+                .unwrap()
+                .matches("getAgentSkills:async()=>[],subagentsService")
+                .count()
+        };
+        for (rel, body) in &files {
+            write(&root.join(rel), body.as_str().unwrap());
+        }
+        ensure_attribution_patch(root).unwrap_or_else(|e| panic!("{version}: {e}"));
+        let first = tree_snapshot(root);
+        ensure_attribution_patch(root).unwrap();
+        assert_eq!(first, tree_snapshot(root), "{version}: not idempotent");
+
+        assert!(!root.join(LEGACY_PRELOAD_REL).exists(), "{version}");
+        assert_eq!(
+            read(&root.join(ATTRIBUTION_PRELOAD_REL)),
+            ATTRIBUTION_PRELOAD_SOURCE
+        );
+        let entry = read(&root.join(ATTRIBUTION_ENTRYPOINT_REL));
+        assert_eq!(
+            entry,
+            format!("#!/usr/bin/env node\n{ATTRIBUTION_ENTRYPOINT_IMPORT}console.log('bridge');\n"),
+            "{version}"
+        );
+        for (path, body) in &first {
+            assert!(
+                !body.contains("recur"),
+                "{version}: {} keeps recur names",
+                path.display()
+            );
+        }
+        for rel in files.keys().filter(|r| r.starts_with("node_modules/")) {
+            let s = read(&root.join(rel));
+            if rel.ends_with("index.js") {
+                assert!(
+                    s.contains(&summary_delta_patch_needle()),
+                    "{version}: {rel}"
+                );
+                assert!(!s.contains(summary_skip()), "{version}: {rel}");
+                continue;
+            }
+            assert!(attributed(&s), "{version}: {rel}");
+            assert_agent_skills_stubbed(rel, &s);
+            assert_eq!(
+                s.matches(STUB_AGENT_SKILLS_ASSIGN).count(),
+                1,
+                "{version}: {rel}"
+            );
+            // The stock bundle's own `getAgentSkills:async()=>[]` stays.
+            assert_eq!(
+                s.matches(LEGACY_AGENT_SKILLS_STUB).count(),
+                native_stubs(rel),
+                "{version}: {rel}"
+            );
+        }
+    }
 }
