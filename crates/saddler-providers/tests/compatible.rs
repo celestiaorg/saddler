@@ -1,0 +1,94 @@
+//! Opt-in live smoke against a real `/v1/responses` endpoint. Skipped unless
+//! `SADDLER_LIVE=1` and `SADDLER_COMPATIBLE_BASE_URL` and
+//! `SADDLER_COMPATIBLE_MODEL` are set (`SADDLER_COMPATIBLE_API_KEY` is
+//! optional for local servers).
+#![cfg(feature = "compatible")]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use saddler_core::testing::EventRecorder;
+use saddler_core::{
+    AgentEvent, Provider, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
+};
+use saddler_providers::compatible::{
+    CompatibleConfig, CompatibleHarness, CompatibleModel, CompatibleProvider,
+};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+/// One `get_secret` tool that records its calls.
+#[derive(Default)]
+struct SecretTool(Mutex<usize>);
+
+#[async_trait::async_trait]
+impl ToolHost for SecretTool {
+    fn tools(&self, _allowed: Option<&[String]>) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "get_secret".into(),
+            description: "Returns the secret word.".into(),
+            schema: json!({"type": "object", "properties": {}}),
+        }]
+    }
+
+    async fn call(&self, _name: &str, _args: &str, _meta: ToolCallMeta) -> ToolOutcome {
+        *self.0.lock().unwrap() += 1;
+        ToolOutcome {
+            text: "pumpernickel".into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn compatible_live_smoke() {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let (base, model) = (
+        env("SADDLER_COMPATIBLE_BASE_URL"),
+        env("SADDLER_COMPATIBLE_MODEL"),
+    );
+    if env("SADDLER_LIVE") != "1" || base.is_empty() || model.is_empty() {
+        eprintln!(
+            "skipped: set SADDLER_LIVE=1, SADDLER_COMPATIBLE_BASE_URL and SADDLER_COMPATIBLE_MODEL"
+        );
+        return;
+    }
+    let p = CompatibleHarness::new(CompatibleConfig {
+        provider: CompatibleProvider {
+            id: "live".into(),
+            base_url: base,
+            api_key: env("SADDLER_COMPATIBLE_API_KEY"),
+            models: vec![CompatibleModel {
+                id: model.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        data_dir: None,
+    });
+    let st = p.status().await;
+    assert!(st.authenticated, "{st:?}");
+
+    let tools = Arc::new(SecretTool::default());
+    let rec = EventRecorder::default();
+    let mut cx = TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()));
+    cx.tools = Some(tools.clone());
+    let req = TurnRequest {
+        model,
+        prompt: "Call get_secret, then reply with exactly the word it returned.".into(),
+        include_partials: true,
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(240), p.run_turn(req, cx))
+        .await
+        .expect("live turn hung")
+        .unwrap();
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(*tools.0.lock().unwrap(), 1);
+    assert!(
+        res.text.to_lowercase().contains("pumpernickel"),
+        "{}",
+        res.text
+    );
+    assert_eq!(rec.take().last().map(AgentEvent::kind), Some("result"));
+}

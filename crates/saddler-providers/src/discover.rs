@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 /// Per-user install dirs under `$HOME`, checked after `PATH`.
 const HOME_BIN_DIRS: &[&str] = &[
     ".local/bin",
+    ".opencode/bin",
+    ".grok/bin",
     ".claude/local",
     ".bun/bin",
     ".npm-global/bin",
@@ -39,7 +41,7 @@ pub fn find_binary(bin: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-fn executable(p: &Path) -> bool {
+pub(crate) fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 

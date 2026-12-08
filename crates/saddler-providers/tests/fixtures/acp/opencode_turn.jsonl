@@ -1,0 +1,21 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Looking "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"around."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"check."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_glob","kind":"search","title":"private/tmp/w","status":"pending","rawInput":{}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_glob","kind":"search","title":"private/tmp/w","status":"in_progress","rawInput":{"pattern":"*.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_glob","status":"completed","content":[{"type":"content","content":{"type":"text","text":"/w/a.txt"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_grep","kind":"search","title":"bye","status":"in_progress","rawInput":{"pattern":"bye","path":"/w","include":"*.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_grep","status":"completed","rawOutput":{"output":"/w/a.txt:1:bye"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_write","kind":"edit","title":"w/b.txt","status":"in_progress","rawInput":{"content":"hello","filePath":"/w/b.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_write","status":"completed","content":[{"type":"diff","path":"/w/b.txt","oldText":null,"newText":"hello"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_bash","kind":"execute","title":"ls","status":"in_progress","rawInput":{"command":"ls","workdir":"/w"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_bash","status":"failed","rawOutput":{"output":"ls: boom"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_web","kind":"other","title":"Exa Web Search: opencode acp","status":"in_progress","rawInput":{"query":"opencode acp"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_web","status":"completed","rawOutput":"3 results"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_mcp","kind":"other","title":"app_report_finding","status":"in_progress","rawInput":{"title":"t"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_mcp","status":"completed","content":[{"type":"content","content":{"type":"text","text":"reported"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"usage_update","used":5300,"size":200000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other_session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"not ours"}}}}
+{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":4100,"outputTokens":120,"cachedReadTokens":1100}}}

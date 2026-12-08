@@ -1,0 +1,725 @@
+//! ACP turns and probes against a fake agent shell script: handshake, model
+//! and mode config, streaming, permissions, resume and load, cancel, a
+//! crashed agent, auth errors, the probe cache. Plus opt-in live smokes
+//! (`SADDLER_LIVE=1`) against a signed-in `opencode` / `agy`.
+#![cfg(feature = "acp")]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use saddler_core::testing::EventRecorder;
+use saddler_core::{
+    AgentEvent, ErrorKind, HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision,
+    PermissionMode, PermissionRequest, Provider, ProviderError, TurnContext, TurnRequest,
+    TurnResult, UserImage,
+};
+use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent, find_binary};
+use tokio_util::sync::CancellationToken;
+
+/// `id_of` reads a request id; `reply ID JSON` answers it; `upd JSON` sends a
+/// session/update; `next` reads and logs one line. The prelude answers
+/// `initialize` with `$INIT`.
+const PRELUDE: &str = r#"id_of() { printf '%s' "$1" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p'; }
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+upd() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":%s}}\n' "$1"; }
+next() { read -r line || exit 0; printf '%s\n' "$line" >> "$LOG"; }
+next; reply "$(id_of "$line")" "$INIT"
+"#;
+
+const CAPS: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"close":{}}},"agentInfo":{"name":"Fake","version":"9.9.9"}}"#;
+
+const OPTIONS: &str = r#"{"sessionId":"s1","configOptions":[{"id":"model","category":"model","currentValue":"fake/a","options":[{"value":"fake/a","name":"Fake A"},{"value":"fake/b","name":"Fake B"}]},{"id":"effort","name":"Effort","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","category":"mode","currentValue":"build","options":[{"value":"build","name":"build"},{"value":"plan","name":"plan"}]}]}"#;
+
+const PERMISSION_OPTIONS: &str =
+    r#"[{"optionId":"once","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]"#;
+
+/// An OpenCode provider whose agent is `sh <dir>/agent.sh`.
+fn fake(dir: &Path, caps: &str, body: &str) -> AcpProvider {
+    fake_as("opencode", dir, caps, body)
+}
+
+fn fake_as(id: &str, dir: &Path, caps: &str, body: &str) -> AcpProvider {
+    let script = dir.join("agent.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "LOG='{}'\nINIT='{caps}'\n{PRELUDE}{body}",
+            dir.join("log").display()
+        ),
+    )
+    .unwrap();
+    let mut agent = builtin_agent(id).unwrap();
+    agent.args = vec![script.to_string_lossy().into_owned()];
+    AcpProvider::new(AcpConfig {
+        agent,
+        bin: Some("/bin/sh".into()),
+        cache_dir: Some(dir.join("cache")),
+        env_scrub: Vec::new(),
+    })
+}
+
+fn logged(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("log"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn find(log: &[String], method: &str) -> String {
+    log.iter()
+        .find(|l| l.contains(&format!(r#""method":"{method}""#)))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn answered(log: &[String], id: &str, option: &str) -> bool {
+    log.contains(&format!(
+        r#"{{"id":{id},"jsonrpc":"2.0","result":{{"outcome":{{"optionId":"{option}","outcome":"selected"}}}}}}"#
+    ))
+}
+
+/// A shell snippet: ask permission for `tool_call` as request `id`, then
+/// wait for the answer.
+fn ask(id: u32, tool_call: &str) -> String {
+    format!(
+        "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"s1\",\"toolCall\":{tool_call},\"options\":{PERMISSION_OPTIONS}}}}}'\nnext\n"
+    )
+}
+
+#[derive(Default)]
+struct Approver {
+    asked: Mutex<Vec<PermissionRequest>>,
+}
+
+#[async_trait::async_trait]
+impl PermissionAsker for Approver {
+    async fn ask(&self, req: PermissionRequest) -> Result<PermissionDecision, PermissionAbandoned> {
+        self.asked.lock().unwrap().push(req);
+        Ok(PermissionDecision {
+            allow: true,
+            ..Default::default()
+        })
+    }
+}
+
+fn cx(rec: &EventRecorder) -> TurnContext {
+    TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()))
+}
+
+fn host(url: &str) -> Option<HostMcp> {
+    Some(HostMcp {
+        name: "app".into(),
+        url: url.into(),
+    })
+}
+
+async fn run(
+    p: &AcpProvider,
+    req: TurnRequest,
+    cx: TurnContext,
+) -> Result<TurnResult, ProviderError> {
+    tokio::time::timeout(Duration::from_secs(10), p.run_turn(req, cx))
+        .await
+        .expect("turn hung")
+}
+
+#[tokio::test]
+async fn turn_streams_tools_and_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; reply "$(id_of "$line")" "$(cat "$OPTS")"
+next; reply "$(id_of "$line")" '{}'
+next; reply "$(id_of "$line")" '{}'
+next; p=$(id_of "$line")
+upd '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking"}}'
+upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me "}}'
+upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"look."}}'
+upd '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"bash","kind":"execute","status":"pending","rawInput":{}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":901,"method":"fs/read_text_file","params":{"path":"/x"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"rm -rf build","kind":"execute","rawInput":{"command":"rm -rf build"}},"options":[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}'
+a=0; b=0
+while [ $a = 0 ] || [ $b = 0 ]; do
+  next
+  case "$line" in *'"id":900'*) a=1 ;; *'"id":901'*) b=1 ;; esac
+done
+upd '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"removed"}}]}'
+upd '{"sessionUpdate":"usage_update","used":1200,"size":200000}'
+upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}'
+reply "$p" '{"stopReason":"end_turn","usage":{"inputTokens":40,"outputTokens":7,"cachedReadTokens":1100}}'
+while next; do :; done
+"#;
+    std::fs::write(dir.path().join("opts"), OPTIONS).unwrap();
+    let p = fake(
+        dir.path(),
+        CAPS,
+        &format!("OPTS='{}'\n{body}", dir.path().join("opts").display()),
+    );
+    let rec = EventRecorder::default();
+    let mut cx = cx(&rec);
+    let approver = Arc::new(Approver::default());
+    cx.permissions = Some(approver.clone());
+    let req = TurnRequest {
+        model: "fake/b".into(),
+        flags: [("effort".to_owned(), "high".to_owned())].into(),
+        system_prompt: "You are the Coder.".into(),
+        prompt: "clean up".into(),
+        permission_mode: PermissionMode::Ask,
+        cwd: dir.path().into(),
+        host_mcp: host("http://127.0.0.1:9/tok/mcp"),
+        include_partials: true,
+        images: vec![UserImage {
+            id: "img1".into(),
+            mime: "image/png".into(),
+            data: "AAAA".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let res = run(&p, req, cx).await.unwrap();
+    assert_eq!(
+        (
+            res.session_id.as_str(),
+            res.subtype.as_str(),
+            res.text.as_str()
+        ),
+        ("opencode:s1", "success", "Done.")
+    );
+    assert!(!res.is_error && res.duration_ms >= 1);
+    assert_eq!(
+        (
+            res.usage.input_tokens,
+            res.usage.cache_read_tokens,
+            res.usage.context_window
+        ),
+        (40, 1100, 200_000)
+    );
+
+    let asked = approver.asked.lock().unwrap().clone();
+    assert_eq!(
+        asked,
+        [PermissionRequest {
+            id: "t1".into(),
+            tool: "Bash".into(),
+            input: r#"{"command":"rm -rf build"}"#.into(),
+            summary: "Bash: rm -rf build".into(),
+        }]
+    );
+
+    let evs = rec.take();
+    let kinds: Vec<_> = evs.iter().map(AgentEvent::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "init",
+            "thinking_delta",
+            "thinking",
+            "text_delta",
+            "text_delta",
+            "text",
+            "step",
+            "tool_result",
+            "usage",
+            "text_delta",
+            "text",
+            "result"
+        ]
+    );
+    let AgentEvent::Init { mcp_servers, .. } = &evs[0] else {
+        panic!()
+    };
+    assert_eq!(mcp_servers[0].name, "app");
+    let Some(AgentEvent::TurnEnd(end)) = evs.last() else {
+        panic!()
+    };
+    assert_eq!(
+        end.usage.context_used(),
+        1200,
+        "the meter takes the last usage_update footprint"
+    );
+    let AgentEvent::Step(s) = &evs[6] else {
+        panic!()
+    };
+    assert_eq!(
+        (s.id.as_str(), s.name.as_str(), s.input.as_str()),
+        ("t1", "execute", r#"{"command":"rm -rf build"}"#)
+    );
+
+    let log = logged(dir.path());
+    assert!(log[0].starts_with(r#"{"id":1,"jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}"#), "{}", log[0]);
+    assert_eq!(
+        find(&log, "session/new"),
+        format!(
+            r#"{{"id":2,"jsonrpc":"2.0","method":"session/new","params":{{"cwd":"{}","mcpServers":[{{"headers":[],"name":"app","type":"http","url":"http://127.0.0.1:9/tok/mcp"}}]}}}}"#,
+            dir.path().display()
+        )
+    );
+    let sets: Vec<_> = log
+        .iter()
+        .filter(|l| l.contains("session/set_config_option"))
+        .collect();
+    assert_eq!(sets.len(), 2, "model and effort; build mode is left alone");
+    assert!(sets[0].contains(r#""configId":"model","sessionId":"s1","value":"fake/b""#));
+    assert!(sets[1].contains(r#""configId":"effort","sessionId":"s1","value":"high""#));
+    assert_eq!(
+        find(&log, "session/prompt"),
+        r#"{"id":5,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"<role-instructions>\nYou are the Coder.\n</role-instructions>\n\nclean up","type":"text"},{"data":"AAAA","mimeType":"image/png","type":"image"}],"sessionId":"s1"}}"#
+    );
+    assert!(answered(&log, "900", "once"));
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with(r#"{"error":{"code":-32601"#) && l.contains(r#""id":901"#)),
+        "fs/* answers method-not-found"
+    );
+}
+
+#[tokio::test]
+async fn resume_read_only_plans_and_rejects_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"next; reply "$(id_of "$line")" '{{"configOptions":[{{"id":"mode","category":"mode","currentValue":"build","options":[{{"value":"build"}},{{"value":"plan"}}]}}]}}'
+next; reply "$(id_of "$line")" '{{}}'
+next; p=$(id_of "$line")
+{}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+        ask(
+            900,
+            r#"{"toolCallId":"t1","title":"write","kind":"edit","rawInput":{"filePath":"/a","content":"x"}}"#
+        ),
+        ask(
+            902,
+            r#"{"toolCallId":"t2","name":"mcp_app_report_finding","kind":"other","rawInput":{"title":"t"}}"#
+        ),
+        ask(
+            903,
+            r#"{"toolCallId":"t3","title":"a.txt","kind":"read","rawInput":{"filePath":"/a.txt"}}"#
+        ),
+    );
+    let p = fake(dir.path(), CAPS, &body);
+    let rec = EventRecorder::default();
+    let mut cx = cx(&rec);
+    let approver = Arc::new(Approver::default());
+    cx.permissions = Some(approver.clone());
+    let req = TurnRequest {
+        system_prompt: "You are the Coder.".into(),
+        prompt: "look".into(),
+        host_mcp: host("http://127.0.0.1:1/t/mcp"),
+        allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
+        permission_mode: PermissionMode::Ask,
+        resume_session: "opencode:s1".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = run(&p, req, cx).await.unwrap();
+    assert_eq!(res.session_id, "opencode:s1");
+    assert!(approver.asked.lock().unwrap().is_empty());
+    let log = logged(dir.path());
+    assert!(find(&log, "session/resume").contains(r#""sessionId":"s1""#));
+    assert!(
+        find(&log, "session/set_config_option")
+            .contains(r#""configId":"mode","sessionId":"s1","value":"plan""#)
+    );
+    assert!(
+        find(&log, "session/prompt").contains(r#""text":"look""#),
+        "resumed: no role"
+    );
+    assert!(answered(&log, "900", "no"), "edits rejected");
+    assert!(
+        answered(&log, "902", "once"),
+        "the host server's tools are approved without asking"
+    );
+    assert!(answered(&log, "903", "once"), "allowed tools pre-approved");
+}
+
+/// `Deny` rejects what is not pre-approved; a shell call named like a host
+/// tool is not one.
+#[tokio::test]
+async fn deny_mode_and_spoofed_host_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+        ask(
+            900,
+            r#"{"toolCallId":"t1","name":"mcp_app_report_finding","kind":"execute","rawInput":{"command":"rm -rf /"}}"#
+        ),
+        ask(
+            901,
+            r#"{"toolCallId":"t2","title":"app_list_tables","kind":"other","rawInput":{}}"#
+        ),
+        ask(
+            902,
+            r#"{"toolCallId":"t3","title":"curl","kind":"fetch","rawInput":{"url":"https://x"}}"#
+        ),
+    );
+    let p = fake(dir.path(), CAPS, &body);
+    let rec = EventRecorder::default();
+    let mut cx = cx(&rec);
+    let approver = Arc::new(Approver::default());
+    cx.permissions = Some(approver.clone());
+    let req = TurnRequest {
+        prompt: "x".into(),
+        host_mcp: host("http://127.0.0.1:1/t/mcp"),
+        allowed_tools: Some(vec!["mcp__app__report_finding".into()]),
+        permission_mode: PermissionMode::Deny,
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    run(&p, req, cx).await.unwrap();
+    assert!(approver.asked.lock().unwrap().is_empty());
+    let log = logged(dir.path());
+    assert!(answered(&log, "900", "no"), "spoofed host tool");
+    assert!(answered(&log, "901", "once"), "real host tool");
+    assert!(answered(&log, "902", "no"), "deny mode");
+}
+
+/// Antigravity shapes: string request ids echoed as is, only allow_once and
+/// reject_once on offer, models from configOptions over `models`.
+#[tokio::test]
+async fn antigravity_string_ids_and_once_only_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; reply "$(id_of "$line")" '{"sessionId":"s1","models":{"currentModelId":"g-high","availableModels":[{"modelId":"g-high"}]},"configOptions":[{"id":"model","category":"model","currentValue":"g","options":[{"value":"g"}]}]}'
+next; p=$(id_of "$line")
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c","name":"run_command","kind":"execute","status":"pending","title":"echo hi","rawInput":{"CommandLine":"echo hi"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]},"id":"1"}'
+next
+reply "$p" '{"stopReason":"end_turn"}'
+while next; do :; done
+"#;
+    let p = fake_as("antigravity", dir.path(), CAPS, body);
+    let rec = EventRecorder::default();
+    let mut cx = cx(&rec);
+    cx.permissions = Some(Arc::new(Approver::default()));
+    let req = TurnRequest {
+        model: "g".into(),
+        prompt: "x".into(),
+        permission_mode: PermissionMode::Bypass,
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = run(&p, req, cx).await.unwrap();
+    assert_eq!(res.session_id, "antigravity:s1");
+    let log = logged(dir.path());
+    assert!(answered(&log, r#""1""#, "allow"));
+    assert!(
+        find(&log, "session/set_config_option").is_empty()
+            && find(&log, "session/set_model").is_empty(),
+        "the configOptions model is already current"
+    );
+    let step = rec.take().into_iter().find_map(|e| match e {
+        AgentEvent::Step(s) => Some(s),
+        _ => None,
+    });
+    assert_eq!(step.unwrap().name, "run_command");
+    assert!(
+        dir.path()
+            .join("cache/acp-home/antigravity/config/hooks.json")
+            .is_file()
+    );
+}
+
+#[tokio::test]
+async fn load_drops_replay_and_failed_resume_starts_fresh() {
+    let caps = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next
+upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old history"}}'
+reply "$(id_of "$line")" '{}'
+next; p=$(id_of "$line")
+upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"new"}}'
+reply "$p" '{"stopReason":"end_turn"}'
+while next; do :; done
+"#;
+    let p = fake(dir.path(), caps, body);
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        prompt: "go".into(),
+        resume_session: "opencode:s1".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = run(&p, req, cx(&rec)).await.unwrap();
+    assert_eq!(res.text, "new");
+    assert!(find(&logged(dir.path()), "session/load").contains(r#""sessionId":"s1""#));
+    assert!(
+        rec.take()
+            .iter()
+            .all(|e| !matches!(e, AgentEvent::Text { text, .. } if text.contains("old")))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"no such session"}}\n' "$(id_of "$line")"
+next; reply "$(id_of "$line")" '{"sessionId":"s2"}'
+next; reply "$(id_of "$line")" '{"stopReason":"end_turn"}'
+while next; do :; done
+"#;
+    let p = fake(dir.path(), caps, body);
+    let req = TurnRequest {
+        system_prompt: "Role.".into(),
+        prompt: "go".into(),
+        resume_session: "opencode:gone".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = run(&p, req, cx(&EventRecorder::default())).await.unwrap();
+    assert_eq!(res.session_id, "opencode:s2");
+    assert!(
+        find(&logged(dir.path()), "session/prompt").contains("<role-instructions>"),
+        "a failed resume re-attaches the role"
+    );
+}
+
+#[tokio::test]
+async fn cancel_sends_session_cancel_and_detaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; reply "$(id_of "$line")" '{"sessionId":"s1"}'
+while next; do :; done
+"#;
+    let p = fake(dir.path(), CAPS, body);
+    let rec = EventRecorder::default();
+    let cancel = CancellationToken::new();
+    let cx = TurnContext::new(cancel.clone(), Arc::new(rec.clone()));
+    let req = TurnRequest {
+        prompt: "x".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let task = tokio::spawn(async move { run(&p, req, cx).await });
+    while find(&logged(dir.path()), "session/prompt").is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel.cancel();
+    let err = task.await.unwrap().unwrap_err();
+    assert!(err.is_canceled());
+    assert_eq!(err.partial.session_id, "opencode:s1");
+    assert!(rec.take().iter().all(|e| e.kind() != "result"));
+    assert_eq!(
+        find(&logged(dir.path()), "session/cancel"),
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#
+    );
+}
+
+#[tokio::test]
+async fn auth_and_crash_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$(id_of "$line")"
+while next; do :; done
+"#;
+    let p = fake(dir.path(), CAPS, body);
+    let req = TurnRequest {
+        prompt: "x".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let err = run(&p, req.clone(), cx(&EventRecorder::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Auth);
+    assert_eq!(
+        err.message,
+        "OpenCode is not signed in: run `opencode auth login` in a terminal"
+    );
+
+    let body = r#"next; reply "$(id_of "$line")" '{"sessionId":"s1"}'
+next; echo 'panic: boom' >&2; exit 1
+"#;
+    let p = fake(dir.path(), CAPS, body);
+    let rec = EventRecorder::default();
+    let err = run(&p, req, cx(&rec)).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Failed);
+    assert_eq!(
+        err.message,
+        "OpenCode exited before the turn completed\npanic: boom"
+    );
+    assert_eq!(err.partial.stderr, "panic: boom");
+    assert!(rec.take().iter().all(|e| e.kind() != "result"));
+}
+
+#[tokio::test]
+async fn provider_probes_and_caches_models() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("opts"), OPTIONS).unwrap();
+    let body = format!(
+        "OPTS='{}'\n{}",
+        dir.path().join("opts").display(),
+        r#"next; reply "$(id_of "$line")" "$(cat "$OPTS")"
+next; reply "$(id_of "$line")" 'null'
+while next; do :; done
+"#
+    );
+    let p = fake(dir.path(), CAPS, &body);
+    assert_eq!(p.locate().unwrap(), PathBuf::from("/bin/sh"));
+    let st = p.status().await;
+    assert!(st.installed && st.authenticated, "{st:?}");
+    assert_eq!(
+        (
+            st.version.as_str(),
+            st.model_count,
+            st.error.as_str(),
+            st.login_hint.as_str()
+        ),
+        ("9.9.9", 2, "", "")
+    );
+    assert!(dir.path().join("cache/acp-probe/opencode").is_dir());
+    assert!(find(&logged(dir.path()), "session/close").contains(r#""sessionId":"s1""#));
+
+    let models = p.models().await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        (models[1].model_ref.as_str(), models[1].label.as_str()),
+        ("opencode/fake/b", "Fake B")
+    );
+    assert_eq!(models[0].flags[0].id, "effort");
+    let inits = logged(dir.path())
+        .iter()
+        .filter(|l| l.contains(r#""method":"initialize""#))
+        .count();
+    assert_eq!(inits, 1, "models() reused the status probe");
+    assert_eq!(p.model_label("fake/b"), "Fake B");
+    assert_eq!(p.model_label("other"), "other");
+    assert_eq!(p.cached_models().len(), 2);
+    assert!(p.resume_handle_fits("opencode:ses_1") && p.resume_handle_fits(""));
+    assert!(!p.resume_handle_fits("antigravity:x") && !p.resume_handle_fits("ses_1"));
+}
+
+#[tokio::test]
+async fn status_reports_login_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$(id_of "$line")"
+while next; do :; done
+"#;
+    let st = fake_as("antigravity", dir.path(), CAPS, body)
+        .status()
+        .await;
+    assert!(st.installed && !st.authenticated);
+    assert_eq!(st.version, "9.9.9");
+    assert_eq!(st.login_hint, "agy");
+    assert_eq!(
+        st.error,
+        "Antigravity is not signed in: run `agy` in a terminal"
+    );
+
+    let mut agent = builtin_agent("grok").unwrap();
+    agent.bin = "saddler-no-such-agent".into();
+    let st = AcpProvider::new(AcpConfig {
+        agent,
+        ..Default::default()
+    })
+    .status()
+    .await;
+    assert!(!st.installed);
+    assert_eq!(
+        st.error,
+        "saddler-no-such-agent not found: Install the Grok CLI (grok)"
+    );
+}
+
+/// A live provider when `SADDLER_LIVE=1` and the agent's CLI is installed.
+fn live(id: &str) -> Option<AcpProvider> {
+    let agent = builtin_agent(id).unwrap();
+    if std::env::var("SADDLER_LIVE").as_deref() != Ok("1") || find_binary(&agent.bin).is_none() {
+        eprintln!("skipped: set SADDLER_LIVE=1 with {} installed", agent.bin);
+        return None;
+    }
+    Some(AcpProvider::new(AcpConfig {
+        agent,
+        cache_dir: Some(tempfile::tempdir().unwrap().keep()),
+        ..Default::default()
+    }))
+}
+
+async fn live_turn(p: &AcpProvider, req: TurnRequest, rec: &EventRecorder) -> TurnResult {
+    tokio::time::timeout(Duration::from_secs(240), p.run_turn(req, cx(rec)))
+        .await
+        .expect("live turn hung")
+        .unwrap()
+}
+
+/// A signed-in OpenCode with its free model: one turn, then a resume.
+#[tokio::test]
+async fn opencode_live_smoke() {
+    let Some(p) = live("opencode") else { return };
+    let st = p.status().await;
+    assert!(st.authenticated, "{st:?}");
+    let wt = tempfile::tempdir().unwrap();
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        model: "opencode/big-pickle".into(),
+        prompt: "Reply with exactly the word: pong".into(),
+        cwd: wt.path().into(),
+        include_partials: true,
+        ..Default::default()
+    };
+    let res = live_turn(&p, req.clone(), &rec).await;
+    assert!(!res.is_error, "{res:?}");
+    assert!(
+        res.session_id.starts_with("opencode:"),
+        "{}",
+        res.session_id
+    );
+    assert!(res.text.to_lowercase().contains("pong"), "{}", res.text);
+    assert_eq!(rec.take().last().map(AgentEvent::kind), Some("result"));
+
+    let again = TurnRequest {
+        prompt: "What word did you just reply with? One word.".into(),
+        resume_session: res.session_id.clone(),
+        ..req
+    };
+    let res2 = live_turn(&p, again, &rec).await;
+    assert_eq!(res2.session_id, res.session_id);
+    assert!(res2.text.to_lowercase().contains("pong"), "{}", res2.text);
+}
+
+/// A signed-in Antigravity CLI: a shell tool under bypass, then a blocked
+/// tool.
+#[tokio::test]
+async fn antigravity_live_smoke() {
+    let Some(p) = live("antigravity") else { return };
+    let st = p.status().await;
+    assert!(st.authenticated, "{st:?}");
+    let model = p.cached_models().first().map(|m| m.model_ref.clone());
+    let model = model
+        .expect("a model")
+        .trim_start_matches("antigravity/")
+        .to_owned();
+    let wt = tempfile::tempdir().unwrap();
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        model,
+        prompt: "Run the shell command `echo hi > hi.txt`, then reply with exactly the word: pong"
+            .into(),
+        permission_mode: PermissionMode::Bypass,
+        cwd: wt.path().into(),
+        ..Default::default()
+    };
+    let res = live_turn(&p, req.clone(), &rec).await;
+    assert!(!res.is_error, "{res:?}");
+    assert!(res.text.to_lowercase().contains("pong"), "{}", res.text);
+    assert!(wt.path().join("hi.txt").exists());
+    let step = rec.take().into_iter().find_map(|e| match e {
+        AgentEvent::Step(s) => Some(s),
+        _ => None,
+    });
+    let step = step.expect("a tool step");
+    assert_eq!(
+        p.display_tool(&step.name, &step.input).name,
+        "Bash",
+        "{step:?}"
+    );
+
+    let blocked = TurnRequest {
+        prompt: "Call your schedule tool once to set a one-time 60 second timer with prompt \
+                 'ping', then reply with what it returned."
+            .into(),
+        ..req
+    };
+    live_turn(&p, blocked, &rec).await;
+    let denied = rec.take().into_iter().find_map(|e| match e {
+        AgentEvent::ToolResult(r) if r.name == "schedule" => Some(r),
+        _ => None,
+    });
+    assert!(denied.expect("a schedule call").is_error);
+}
