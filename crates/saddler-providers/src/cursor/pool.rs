@@ -94,12 +94,9 @@ impl Pool {
         evict_locked(&mut p, MAX_CURSOR_BRIDGES.saturating_sub(1)).await;
 
         // Cold start: patch the install_dir bridge (install patches too).
-        // Overrides run as is. An unrecognized SDK cannot stub
-        // getAgentSkills: fail closed.
-        let owned = owned_bridge_root(&cfg.install_dir, &bin);
-        let attr_path = if cfg.patch_sdk
-            && let Some(root) = owned
-        {
+        // Overrides run as is. An unrecognized SDK cannot honor the
+        // attribution and skills switches: fail closed.
+        let attr_path = if let Some(root) = owned_bridge_root(&cfg.install_dir, &bin) {
             ensure_attribution_patch(&root).map_err(|e| {
                 PoolError(format!(
                     "cursor bridge patch failed; reinstall the bridge: {e}"
@@ -107,8 +104,13 @@ impl Pool {
             })?;
             let path = attribution_config_path(&cfg.install_dir);
             if let Some(path) = &path {
-                write_attribution_config(path, cfg.attribute_commits, cfg.attribute_prs)
-                    .map_err(|e| PoolError(format!("cursor attribution config: {e}")))?;
+                write_attribution_config(
+                    path,
+                    cfg.attribute_commits,
+                    cfg.attribute_prs,
+                    !cfg.disable_skills,
+                )
+                .map_err(|e| PoolError(format!("cursor attribution config: {e}")))?;
             }
             path
         } else {

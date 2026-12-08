@@ -163,7 +163,7 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 ### Phase 4b: cursor
 - [x] Port recur's Cursor provider (cursor-sdk bridge, one pooled bridge per cwd) behind a `cursor` feature with `CursorConfig`.
 - [x] `Provider::release_cwd` (default no-op) to drop per-cwd processes and state; `shutdown` stops all bridges.
-- [x] The SDK patch (attribution, skills stub, summary deltas) is opt-in (`patch_sdk`) and applies only to the PyPI-wheel install; `bridge_path` / `CURSOR_SDK_BRIDGE_BIN` bridges run as is.
+- [x] The SDK patch (attribution, skills, summary deltas) is always applied to the PyPI-wheel install, with runtime switches `attribute_commits` / `attribute_prs` (default off) and `disable_skills`; `bridge_path` / `CURSOR_SDK_BRIDGE_BIN` bridges run as is.
 - [x] Unit, golden, runner, turn, pool, install, bridge and Connect tests against a fake bridge; opt-in live smoke; restriction case.
 
 ### Phase 5: example + docs

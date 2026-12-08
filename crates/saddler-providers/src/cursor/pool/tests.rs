@@ -78,16 +78,17 @@ async fn missing_bridge_fails() {
 
 #[tokio::test]
 async fn rejects_unpatchable_sdk() {
-    let f = fixture_with(true, |c| c.patch_sdk = true);
+    let f = fixture(true);
     std::fs::remove_dir_all(f.data.path().join("cursor-bridge/node_modules")).unwrap();
     let wt = tempfile::tempdir().unwrap();
     let err = ensure(&f, wt.path()).await.err().unwrap();
     assert!(err.0.contains("reinstall"), "{err:?}");
 }
 
-/// Unpatched by default; patched (with the attribution file) on opt-in.
+/// The install_dir bridge is always patched, with the switches written to
+/// the attribution file.
 #[tokio::test]
-async fn patches_only_on_opt_in() {
+async fn patches_owned_bridge() {
     let entry = |f: &Fixture| {
         std::fs::read_to_string(
             f.data
@@ -97,36 +98,31 @@ async fn patches_only_on_opt_in() {
         .unwrap()
     };
     let wt = tempfile::tempdir().unwrap();
-    let f = fixture(true);
-    let r = ensure(&f, wt.path()).await.unwrap();
-    assert!(!entry(&f).contains("saddler-attribution-provider.mjs"));
-    assert!(!f.data.path().join("cursor-attribution.json").exists());
-    assert!(r.runner.bridge.alive());
-    drop(r);
-    f.pool.close().await;
-
     let f = fixture_with(true, |c| {
-        c.patch_sdk = true;
         c.attribute_prs = true;
+        c.disable_skills = true;
     });
     let r = ensure(&f, wt.path()).await.unwrap();
+    assert!(r.runner.bridge.alive());
     assert!(entry(&f).contains("saddler-attribution-provider.mjs"));
     let attr = std::fs::read_to_string(f.data.path().join("cursor-attribution.json")).unwrap();
+    assert!(
+        attr.contains(r#""attributeCommitsToAgent": false"#),
+        "{attr}"
+    );
     assert!(attr.contains(r#""attributePRsToAgent": true"#), "{attr}");
+    assert!(attr.contains(r#""agentSkills": false"#), "{attr}");
     drop(r);
     f.pool.close().await;
 }
 
-/// A bridge outside the install dir runs as is, even with the patch on.
+/// A bridge outside the install dir runs as is.
 #[tokio::test]
 async fn override_bridge_is_never_patched() {
     let other = tempfile::tempdir().unwrap();
     let bin = write_fake_cursor_install(other.path());
     std::fs::remove_dir_all(other.path().join("cursor-bridge/node_modules")).unwrap();
-    let f = fixture_with(false, |c| {
-        c.patch_sdk = true;
-        c.bridge_path = bin;
-    });
+    let f = fixture_with(false, |c| c.bridge_path = bin);
     let wt = tempfile::tempdir().unwrap();
     let r = ensure(&f, wt.path()).await.unwrap();
     assert!(r.runner.bridge.alive());

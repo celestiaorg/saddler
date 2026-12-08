@@ -149,14 +149,13 @@ struct Info {
 }
 
 /// Downloads and unpacks the bridge into `<install_dir>/cursor-bridge`,
-/// returning the launcher; `patch` applies the SDK patch
-/// ([`crate::cursor::CursorConfig::patch_sdk`]) before the tree goes live.
+/// returning the launcher; the SDK patch is applied before the tree goes
+/// live.
 /// Staged in a sibling temp dir and moved into place only when complete, so
 /// an interrupted download never leaves a half-extracted bridge for
 /// [`crate::cursor::locate`].
 pub async fn install(
     install_dir: &Path,
-    patch: bool,
     cancel: &CancellationToken,
     progress: &(dyn Fn(InstallProgress) + Send + Sync),
 ) -> Result<PathBuf, String> {
@@ -165,7 +164,7 @@ pub async fn install(
     }
     std::fs::create_dir_all(install_dir)
         .map_err(|e| format!("cursor bridge install: create install dir: {e}"))?;
-    let run = install_inner(install_dir, patch, progress);
+    let run = install_inner(install_dir, progress);
     tokio::select! {
         r = tokio::time::timeout(INSTALL_TIMEOUT, run) => {
             r.unwrap_or_else(|_| Err("cursor bridge install: context deadline exceeded".into()))
@@ -176,7 +175,6 @@ pub async fn install(
 
 async fn install_inner(
     install_dir: &Path,
-    patch: bool,
     progress: &(dyn Fn(InstallProgress) + Send + Sync),
 ) -> Result<PathBuf, String> {
     let report = |phase, message: String, current, total| {
@@ -246,17 +244,14 @@ async fn install_inner(
 
     // Patch before the tree goes live: the wheel is the pin, so the anchors
     // must match.
-    if patch {
-        report(
-            InstallPhase::Extracting,
-            "Patching the Cursor SDK…".into(),
-            0,
-            0,
-        );
-        ensure_attribution_patch(&unpacked).map_err(|e| {
-            format!("cursor bridge install: SDK patch (sdk {PINNED_SDK_VERSION}): {e}")
-        })?;
-    }
+    report(
+        InstallPhase::Extracting,
+        "Patching the Cursor SDK…".into(),
+        0,
+        0,
+    );
+    ensure_attribution_patch(&unpacked)
+        .map_err(|e| format!("cursor bridge install: SDK patch (sdk {PINNED_SDK_VERSION}): {e}"))?;
 
     // Swap into place. A running bridge holds its own open files.
     match std::fs::remove_dir_all(&dest) {

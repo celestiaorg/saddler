@@ -236,7 +236,7 @@ fn progress_percent() {
 
 #[tokio::test]
 async fn install_rejects_empty_install_dir() {
-    let err = install(Path::new(""), true, &CancellationToken::new(), &|_| {})
+    let err = install(Path::new(""), &CancellationToken::new(), &|_| {})
         .await
         .unwrap_err();
     assert_eq!(err, "cursor bridge install: no install directory");
@@ -252,7 +252,7 @@ async fn install_real_smoke() {
     }
     let dir = tempfile::tempdir().unwrap();
     let phases = std::sync::Mutex::new(Vec::<&str>::new());
-    let bin = install(dir.path(), true, &CancellationToken::new(), &|p| {
+    let bin = install(dir.path(), &CancellationToken::new(), &|p| {
         let mut ph = phases.lock().unwrap();
         if ph.last() != Some(&p.phase.as_str()) {
             ph.push(p.phase.as_str());

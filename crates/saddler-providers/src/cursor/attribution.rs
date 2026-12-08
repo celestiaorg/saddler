@@ -1,16 +1,18 @@
-//! The opt-in patch of the installed SDK bundle
-//! ([`crate::cursor::CursorConfig::patch_sdk`]).
+//! The patch of the installed SDK bundle, applied on install and on every
+//! cold start of a bridge under `install_dir`.
 //!
 //! The local SDK leaves `attributionConfigProvider` unset, which defaults
 //! commit and PR trailers ON, and its public options have no attribution
-//! fields. With the patch on, install (and every cold start) of a bridge:
+//! fields or skills switch. The patch:
 //!
-//! 1. drops an ESM preload that reads SADDLER_CURSOR_ATTRIBUTION_PATH,
+//! 1. drops an ESM preload that reads the JSON file at
+//!    SADDLER_CURSOR_ATTRIBUTION_PATH on every call
+//!    ([`write_attribution_config`]),
 //! 2. imports it from the bridge entrypoint,
 //! 3. patches the SDK bundle so createLocalExecutor assigns that provider
-//!    before constructing the executor, stubs getAgentSkills to `[]` (the
-//!    app serves skills itself), and forwards the documented summary
-//!    InteractionUpdates to onDelta.
+//!    before constructing the executor (commit/PR trailers follow the
+//!    file), routes getAgentSkills through the file's `agentSkills` switch,
+//!    and forwards the documented summary InteractionUpdates to onDelta.
 //!
 //! The minify anchors match [`crate::cursor::install::PINNED_SDK_VERSION`]:
 //! bump both together.
@@ -52,8 +54,14 @@ pub fn attribution_config_path(install_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Writes the file the patched provider reads on every turn, as
-/// two-space indented JSON plus a newline.
-pub fn write_attribution_config(path: &Path, commits: bool, prs: bool) -> Result<(), String> {
+/// two-space indented JSON plus a newline. `skills = false` makes
+/// getAgentSkills return `[]` (for apps that serve skills themselves).
+pub fn write_attribution_config(
+    path: &Path,
+    commits: bool,
+    prs: bool,
+    skills: bool,
+) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("cursor attribution: empty config path".into());
     }
@@ -61,7 +69,7 @@ pub fn write_attribution_config(path: &Path, commits: bool, prs: bool) -> Result
         std::fs::create_dir_all(dir).map_err(|e| format!("cursor attribution: mkdir: {e}"))?;
     }
     let body = format!(
-        "{{\n  \"attributeCommitsToAgent\": {commits},\n  \"attributePRsToAgent\": {prs}\n}}\n"
+        "{{\n  \"attributeCommitsToAgent\": {commits},\n  \"attributePRsToAgent\": {prs},\n  \"agentSkills\": {skills}\n}}\n"
     );
     write_file_atomic(path, body.as_bytes(), 0o644).map_err(|e| e.to_string())
 }
@@ -112,6 +120,7 @@ function load() {
         attributeCommitsToAgent: !!j.attributeCommitsToAgent,
         attributePRsToAgent: !!j.attributePRsToAgent,
       },
+      agentSkills: j.agentSkills !== false,
     };
   } catch {
     return off;
@@ -387,12 +396,13 @@ fn patch_attribution_format(bridge_root: &Path, rel: &Path) -> Result<(usize, bo
     Ok((patched, present))
 }
 
-/// The minified field that wires Cursor's filesystem skill loader. The app
-/// serves skills itself, so after the attribution inject it becomes an async stub:
-/// SDK 1.0.28 does `.finally()` on its result, and a sync `()=>[]` throws.
+/// The minified field that wires Cursor's filesystem skill loader. After the
+/// attribution inject it is routed through the config file's `agentSkills`
+/// switch. It stays async: SDK 1.0.28 does `.finally()` on its result, and a
+/// sync `()=>[]` throws.
 pub(crate) const NATIVE_AGENT_SKILLS_ASSIGN: &str =
     "getAgentSkills:r.workspaceServices.getAgentSkills";
-pub(crate) const STUB_AGENT_SKILLS_ASSIGN: &str = "getAgentSkills:async()=>[]";
+pub(crate) const STUB_AGENT_SKILLS_ASSIGN: &str = "getAgentSkills:async function(...a){return globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:r.workspaceServices.getAgentSkills.apply(this,a)}";
 
 fn patch_attribution_file(path: &Path) -> Result<usize, PatchError> {
     let body = std::fs::read(path).map_err(|e| {

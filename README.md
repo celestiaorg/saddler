@@ -81,13 +81,13 @@ bridge in this order:
 3. `<install_dir>/cursor-bridge`, written by `CursorProvider::install`. It
    downloads the pinned `cursor-sdk` wheel from PyPI and checks its sha256.
 
-`CursorConfig::patch_sdk` patches the installed SDK bundle. With the patch,
-`attribute_commits` and `attribute_prs` control Cursor's attribution
-trailers, `getAgentSkills` returns no skills, and compaction summaries
-stream as `AgentEvent::Compact`. The patch matches the pinned wheel's
-minified code, so it only applies to the `install_dir` bridge. Bridges from
-steps 1 and 2 run unpatched, with Cursor's defaults: attribution trailers on
-and skills loaded from disk.
+The `install_dir` bridge is always patched so that `attribute_commits` and
+`attribute_prs` switch Cursor's commit and PR attribution trailers (off by
+default), `disable_skills` turns off Cursor's filesystem skills, and
+compaction summaries stream as `AgentEvent::Compact`. The patch matches the
+pinned wheel's minified code, so bridges from steps 1 and 2 run unpatched,
+with Cursor's defaults: attribution trailers on and skills loaded from
+disk.
 
 Cursor has no system prompt API, so the system prompt goes into the first
 user message of each agent.

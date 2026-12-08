@@ -62,7 +62,7 @@
       "getAgentSkills:r.workspaceServices.getAgentSkills};o.attributionConfigProvider=globalThis.__saddlerAttributionConfigProvider||{get:()=\u003e({attribution:{attributeCommitsToAgent:!1,attributePRsToAgent:!1}})};return void 0===b?new n.Dv(o):new l(o,b)"
     ]
   ],
-  "attributionConfig": "{\n  \"attributeCommitsToAgent\": true,\n  \"attributePRsToAgent\": false\n}\n",
+  "attributionConfig": "{\n  \"attributeCommitsToAgent\": true,\n  \"attributePRsToAgent\": false,\n  \"agentSkills\": true\n}\n",
   "attributionEntrypointRel": "dist/bin/cursor-sdk-bridge.js",
   "attributionPreloadRel": "dist/saddler-attribution-provider.mjs",
   "attributionProviderMarker": "__saddlerAttributionConfigProvider",
@@ -472,7 +472,7 @@
   ],
   "minimalOptionsJSON": "{\"local\":{\"sandboxOptions\":{\"enabled\":false}}}",
   "nativeAgentSkillsAssign": "getAgentSkills:r.workspaceServices.getAgentSkills",
-  "preload": "// saddler preload: supplies attributionConfigProvider for the patched SDK.\nimport { readFileSync } from \"node:fs\";\n\nfunction load() {\n  const path = process.env.SADDLER_CURSOR_ATTRIBUTION_PATH;\n  const off = {\n    attribution: {\n      attributeCommitsToAgent: false,\n      attributePRsToAgent: false,\n    },\n  };\n  if (!path) return off;\n  try {\n    const j = JSON.parse(readFileSync(path, \"utf8\"));\n    return {\n      attribution: {\n        attributeCommitsToAgent: !!j.attributeCommitsToAgent,\n        attributePRsToAgent: !!j.attributePRsToAgent,\n      },\n    };\n  } catch {\n    return off;\n  }\n}\n\nglobalThis.__saddlerAttributionConfigProvider = { get: load };\n",
+  "preload": "// saddler preload: supplies attributionConfigProvider for the patched SDK.\nimport { readFileSync } from \"node:fs\";\n\nfunction load() {\n  const path = process.env.SADDLER_CURSOR_ATTRIBUTION_PATH;\n  const off = {\n    attribution: {\n      attributeCommitsToAgent: false,\n      attributePRsToAgent: false,\n    },\n  };\n  if (!path) return off;\n  try {\n    const j = JSON.parse(readFileSync(path, \"utf8\"));\n    return {\n      attribution: {\n        attributeCommitsToAgent: !!j.attributeCommitsToAgent,\n        attributePRsToAgent: !!j.attributePRsToAgent,\n      },\n      agentSkills: j.agentSkills !== false,\n    };\n  } catch {\n    return off;\n  }\n}\n\nglobalThis.__saddlerAttributionConfigProvider = { get: load };\n",
   "pypiProjectJSON": "https://pypi.org/pypi/cursor-sdk/json",
   "readyPrefix": "cursor-sdk-bridge ready ",
   "redact": [
@@ -538,7 +538,7 @@
       "Users-me-Application-Support-App-w-1"
     ]
   ],
-  "stubAgentSkillsAssign": "getAgentSkills:async()=\u003e[]",
+  "stubAgentSkillsAssign": "getAgentSkills:async function(...a){return globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:r.workspaceServices.getAgentSkills.apply(this,a)}",
   "summaryAnchors": [
     [
       "function(t){return\"summary\"===t.type||\"summary-started\"===t.type||\"summary-completed\"===t.type}(t)||await(this.options.onDelta?.({update:t}))",

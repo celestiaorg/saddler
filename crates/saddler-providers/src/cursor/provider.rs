@@ -59,7 +59,8 @@ pub struct CursorConfig {
     /// unpacked `cursor-sdk` wheel or a standalone `cursor/sdk-bridge`
     /// release binary). Empty = `$CURSOR_SDK_BRIDGE_BIN`, then
     /// `<install_dir>/cursor-bridge`. A bridge outside `install_dir` runs as
-    /// is: [`CursorConfig::patch_sdk`] never applies to it.
+    /// is: it is never patched, so the switches below do not apply to it
+    /// (Cursor's defaults: attribution trailers on, filesystem skills).
     pub bridge_path: PathBuf,
     /// Per-cwd bridge stderr logs and pidfiles go under
     /// `<logs_dir>/cursor-bridges/`; the pidfiles let a restarted app reap
@@ -72,20 +73,19 @@ pub struct CursorConfig {
     /// Environment variables bridges must not inherit (secrets). Bridges are
     /// shared per cwd, so [`TurnRequest::env_scrub`] cannot add to this.
     pub env_scrub: Vec<String>,
-    /// Patch the `install_dir` bridge's SDK bundle on install and on every
-    /// bridge cold start: commit/PR attribution follows
-    /// [`CursorConfig::attribute_commits`] / [`CursorConfig::attribute_prs`],
-    /// `getAgentSkills` returns `[]` (for apps that serve skills
-    /// themselves), and compaction summaries stream as
-    /// [`saddler_core::AgentEvent::Compact`]. Works only on the pinned PyPI
-    /// wheel ([`crate::cursor::PINNED_SDK_VERSION`]); a bridge whose anchors
-    /// do not match fails to start. Off: Cursor's defaults (attribution
-    /// trailers on, filesystem skills, no compaction events).
-    pub patch_sdk: bool,
-    /// With [`CursorConfig::patch_sdk`]: Cursor's commit trailer.
+    /// Cursor's commit trailer. The `install_dir` bridge is always patched
+    /// (pinned PyPI wheel, [`crate::cursor::PINNED_SDK_VERSION`]) so these
+    /// switches work and compaction summaries stream as
+    /// [`saddler_core::AgentEvent::Compact`]; a bridge whose anchors do not
+    /// match fails to start. The switches are written to a file under
+    /// `install_dir` on every bridge cold start and read on every turn, so
+    /// providers sharing an `install_dir` share them.
     pub attribute_commits: bool,
-    /// With [`CursorConfig::patch_sdk`]: Cursor's PR attribution.
+    /// Cursor's PR attribution.
     pub attribute_prs: bool,
+    /// Turns off Cursor's filesystem skills (`getAgentSkills` returns `[]`),
+    /// for apps that serve skills themselves.
+    pub disable_skills: bool,
     /// Suppresses ambient Cursor config (`~/.cursor` and the repo's own
     /// `.cursor/rules` + `AGENTS.md`). Off by default: a repo's rules are
     /// project context.
@@ -193,9 +193,8 @@ impl CursorProvider {
         out
     }
 
-    /// Downloads and unpacks the pinned bridge into
-    /// `<install_dir>/cursor-bridge` (patched when
-    /// [`CursorConfig::patch_sdk`]), returning the launcher. `progress`
+    /// Downloads, unpacks and patches the pinned bridge into
+    /// `<install_dir>/cursor-bridge`, returning the launcher. `progress`
     /// reports each step ([`InstallProgress::event_payload`]); on failure an
     /// app can show [`crate::cursor::install_error_payload`]. Warm bridges
     /// keep running the old tree until [`Provider::shutdown`].
@@ -204,11 +203,14 @@ impl CursorProvider {
         cancel: &CancellationToken,
         progress: &(dyn Fn(InstallProgress) + Send + Sync),
     ) -> Result<PathBuf, String> {
-        let bin = install(&self.cfg.install_dir, self.cfg.patch_sdk, cancel, progress).await?;
-        if self.cfg.patch_sdk
-            && let Some(path) = attribution_config_path(&self.cfg.install_dir)
-            && let Err(e) =
-                write_attribution_config(&path, self.cfg.attribute_commits, self.cfg.attribute_prs)
+        let bin = install(&self.cfg.install_dir, cancel, progress).await?;
+        if let Some(path) = attribution_config_path(&self.cfg.install_dir)
+            && let Err(e) = write_attribution_config(
+                &path,
+                self.cfg.attribute_commits,
+                self.cfg.attribute_prs,
+                !self.cfg.disable_skills,
+            )
         {
             tracing::warn!("write cursor attribution config: {e}");
         }

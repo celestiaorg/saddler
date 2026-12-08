@@ -6,8 +6,9 @@
 //! The bridge comes from [`CursorProvider::install`] (the pinned PyPI wheel,
 //! unpacked into [`CursorConfig::install_dir`]), from
 //! [`CursorConfig::bridge_path`], or from `$CURSOR_SDK_BRIDGE_BIN`. Only the
-//! installed copy can carry the opt-in SDK patch
-//! ([`CursorConfig::patch_sdk`]); the others run as is.
+//! installed copy is patched, so only it honors
+//! [`CursorConfig::attribute_commits`], [`CursorConfig::attribute_prs`] and
+//! [`CursorConfig::disable_skills`]; the others run as is.
 //!
 //! Cursor has no system prompt API (the system prompt rides in the first
 //! user message of an agent) and no per-run tool allowlist: an allowlist
@@ -81,13 +82,12 @@ pub fn pypi_pinned_project() -> String {
     install::pypi_pinned_project()
 }
 
-/// Installs the pinned bridge into `<install_dir>/cursor-bridge` without a
-/// provider; `patch` applies the SDK patch ([`CursorConfig::patch_sdk`]).
+/// Installs and patches the pinned bridge into `<install_dir>/cursor-bridge`
+/// without a provider.
 pub async fn install(
     install_dir: &std::path::Path,
-    patch: bool,
     cancel: &tokio_util::sync::CancellationToken,
     progress: &(dyn Fn(InstallProgress) + Send + Sync),
 ) -> Result<std::path::PathBuf, String> {
-    install::install(install_dir, patch, cancel, progress).await
+    install::install(install_dir, cancel, progress).await
 }

@@ -65,12 +65,13 @@ fn attributed(src: &str) -> bool {
 fn write_config_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let path = attribution_config_path(dir.path()).unwrap();
-    write_attribution_config(&path, true, false).unwrap();
+    write_attribution_config(&path, true, false, false).unwrap();
     let v: serde_json::Value = serde_json::from_str(&read(&path)).unwrap();
     assert_eq!(v["attributeCommitsToAgent"], true);
     assert_eq!(v["attributePRsToAgent"], false);
+    assert_eq!(v["agentSkills"], false);
     assert_eq!(attribution_config_path(Path::new("")), None);
-    assert!(write_attribution_config(Path::new(""), true, true).is_err());
+    assert!(write_attribution_config(Path::new(""), true, true, true).is_err());
 }
 
 #[test]
@@ -293,21 +294,36 @@ fn rejects_bad_roots() {
     assert!(err.to_string().ends_with("is not a directory"), "{err}");
 }
 
-/// The SDK does `.finally()` on getAgentSkills' result: the stub must be
-/// thenable. Needs `node` on PATH.
+/// The SDK does `.finally()` on getAgentSkills' result, so the routed loader
+/// must be thenable; it returns `[]` only when the config file turns skills
+/// off. Needs `node` on PATH.
 #[test]
-fn agent_skills_stub_is_thenable() {
+fn agent_skills_switch() {
     let (_, expr) = STUB_AGENT_SKILLS_ASSIGN.split_once(':').unwrap();
+    let script = format!(
+        r#"const r={{workspaceServices:{{getAgentSkills:async(x)=>["native:"+x]}}}};
+const o={{getAgentSkills:{expr}}};
+const run=async(skills)=>{{
+  globalThis.{ATTRIBUTION_PROVIDER_MARKER}={{get:()=>({{agentSkills:skills}})}};
+  const p=o.getAgentSkills("w");
+  p.finally(()=>{{}});
+  return JSON.stringify(await p);
+}};
+(async()=>{{
+  const on=await run(true), off=await run(false);
+  delete globalThis.{ATTRIBUTION_PROVIDER_MARKER};
+  const none=JSON.stringify(await o.getAgentSkills("w"));
+  if(on!=='["native:w"]'||off!=="[]"||none!=='["native:w"]') throw new Error(on+off+none);
+}})().catch(e=>{{console.error(e);process.exit(1)}});"#
+    );
     let out = std::process::Command::new("node")
         .arg("-e")
-        .arg(format!(
-            "const getAgentSkills={expr}; getAgentSkills().finally(()=>{{}})"
-        ))
+        .arg(script)
         .output()
         .expect("node on PATH");
     assert!(
         out.status.success(),
-        "stub {expr} is not thenable: {}",
+        "skills switch: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
