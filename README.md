@@ -92,6 +92,39 @@ disk.
 Cursor has no system prompt API, so the system prompt goes into the first
 user message of each agent.
 
+## OpenAI-compatible endpoints
+
+The `compatible` provider runs the agent loop itself against any server
+that speaks an OpenAI API. Set `CompatibleProvider::base_url` to the server
+root **without** `/v1` (`https://api.openai.com`, `http://localhost:1234`).
+`CompatibleProvider::api` picks the wire:
+
+| `api` | Request | Notes |
+|---|---|---|
+| `responses` (default) | `POST {base_url}/v1/responses` | OpenAI, LM Studio, llama.cpp |
+| `chat_completions` | `POST {base_url}/v1/chat/completions` | Nearly every server: vLLM, Ollama, DeepSeek, OpenRouter, Groq, LM Studio |
+
+Both wires share the same loop, tools, history rebuild, events, cancel and
+steering. Both stream (with a plain-JSON fallback). Chat Completions
+thinking comes from `delta.reasoning_content` or `delta.reasoning`.
+
+- **Models.** `models` is optional. Without it, `Provider::models()` reads
+  `GET {base_url}/v1/models` and `cached_models()` returns the last good
+  list. Apps can call `Client::new(&provider).list_models()` to fill a
+  picker when the user adds an endpoint.
+- **Flags.** A `CompatibleFlagDim::wire` must be on the selected API's
+  allowlist. Responses: `reasoning.effort`, `reasoning.summary`,
+  `text.verbosity`, `temperature`, `max_output_tokens`. Chat Completions:
+  `reasoning_effort`, `verbosity`, `temperature`, `max_tokens`,
+  `max_completion_tokens`. `compatible_flag_preset("openai")` and
+  `("openai-chat")` give stock effort and verbosity dimensions.
+- **Structured output.** `TurnRequest.output_schema` is sent as a strict
+  `json_schema` (Responses `text.format`, Chat Completions
+  `response_format`). The final reply is parsed into
+  `TurnResult.structured_output`, and `text` is kept. A reply that is not
+  valid JSON fails the turn. Some servers ignore the schema; LM Studio's
+  `/v1/responses` does, but its Chat Completions honors it.
+
 ## Quick start
 
 ```sh
@@ -213,6 +246,10 @@ SADDLER_LIVE=1 CURSOR_API_KEY=... CURSOR_SDK_BRIDGE_BIN=... \
 SADDLER_LIVE=1 SADDLER_COMPATIBLE_BASE_URL=... SADDLER_COMPATIBLE_MODEL=... \
   cargo test -p saddler-providers --test compatible -- live
 ```
+
+For the compatible smoke, `SADDLER_COMPATIBLE_BASE_URL` has no `/v1`,
+`SADDLER_COMPATIBLE_API_KEY` is optional, and `SADDLER_COMPATIBLE_API=chat`
+selects Chat Completions instead of Responses.
 
 ## License
 

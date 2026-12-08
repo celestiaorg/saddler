@@ -196,7 +196,7 @@ fn flags_match_go() {
             serde_json::from_str(c["body"].as_str().unwrap()).unwrap();
         let flags: saddler_core::Flags =
             serde_json::from_value(c["flags"].clone()).unwrap_or_default();
-        flags::apply_flags(&mut dst, &dims, &flags).unwrap();
+        flags::apply_flags(&mut dst, CompatibleApi::Responses, &dims, &flags).unwrap();
         assert_eq!(floats(Value::Object(dst)), floats(c["out"].clone()), "{c}");
     }
 }

@@ -19,7 +19,7 @@ use super::*;
 use crate::compatible::types::user_text;
 
 #[path = "../../tests/support/http.rs"]
-mod http;
+pub(crate) mod http;
 pub(crate) use http::serve;
 
 pub(crate) fn test_config(base: &str) -> Config {
@@ -126,9 +126,11 @@ impl ToolHost for FakeTools {
     }
 }
 
-type Events = Arc<Mutex<Vec<AgentEvent>>>;
+pub(crate) type Events = Arc<Mutex<Vec<AgentEvent>>>;
 
-fn context(tools: Option<Arc<dyn ToolHost>>) -> (TurnContext, Events, CancellationToken) {
+pub(crate) fn context(
+    tools: Option<Arc<dyn ToolHost>>,
+) -> (TurnContext, Events, CancellationToken) {
     let events: Events = Arc::default();
     let log = Arc::clone(&events);
     let sink: Arc<dyn EventSink> = Arc::new(move |ev: AgentEvent| log.lock().push(ev));
@@ -659,13 +661,11 @@ fn availability_wording() {
         harness(test_config("https://api.openai.com")).availability(),
         Availability::Ready
     );
-    let mut cfg = test_config("https://api.openai.com");
+    let mut cfg = test_config(" ");
     cfg.models.clear();
     assert_eq!(
         harness(cfg).availability(),
-        Availability::Unavailable(
-            "OpenAI is not configured: it needs a base URL and at least one model".into()
-        )
+        Availability::Unavailable("OpenAI is not configured: it needs a base URL".into())
     );
 }
 
@@ -866,10 +866,34 @@ async fn status_pings_responses() {
 }
 
 #[tokio::test]
-async fn status_needs_a_model() {
-    let mut cfg = test_config("https://api.openai.com");
+async fn status_without_models_pings_the_first_listed() {
+    let (base, seen) = serve(|_, req| {
+        if req.path == "/v1/models" {
+            return (
+                200,
+                JSON,
+                json!({"data": [{"id": "b"}, {"id": "a"}]}).to_string(),
+            );
+        }
+        (
+            200,
+            JSON,
+            json!({"id": "r", "status": "completed", "output": []}).to_string(),
+        )
+    })
+    .await;
+    let mut cfg = test_config(&base);
     cfg.models.clear();
     let st = harness(cfg).status().await;
-    assert!(!st.installed && !st.authenticated);
-    assert_eq!(st.error, r#"compatible provider "openai" has no models"#);
+    assert!(st.installed && st.authenticated, "{st:?}");
+    assert_eq!(st.model_count, 2);
+    let ping: serde_json::Value = serde_json::from_str(&seen.lock()[1].body).unwrap();
+    assert_eq!(ping["model"], "a");
+
+    let (base, _) = serve(|_, _| (404, "text/plain", "no models here".into())).await;
+    let mut cfg = test_config(&base);
+    cfg.models.clear();
+    let st = harness(cfg).status().await;
+    assert!(!st.authenticated);
+    assert_eq!(st.error, "404 Not Found: no models here");
 }

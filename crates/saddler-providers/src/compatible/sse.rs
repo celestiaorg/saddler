@@ -1,4 +1,5 @@
-//! OpenAI Responses SSE parsing and the non-stream JSON fallback.
+//! SSE framing, OpenAI Responses event parsing and the non-stream JSON
+//! fallback.
 
 use serde_json::{Map, Value};
 
@@ -19,29 +20,42 @@ pub struct SseParser {
 }
 
 impl SseParser {
-    /// Feeds one chunk of the body.
+    /// Feeds one chunk of a Responses body.
     pub fn push(&mut self, chunk: &[u8], emit: &mut dyn FnMut(Event)) {
+        self.push_data(chunk, &mut |p| {
+            decode_event(p).into_iter().for_each(&mut *emit)
+        });
+    }
+
+    /// The Responses body ended: a trailing unterminated line and pending
+    /// data are dispatched.
+    pub fn finish(&mut self, emit: &mut dyn FnMut(Event)) {
+        self.finish_data(&mut |p| decode_event(p).into_iter().for_each(&mut *emit));
+    }
+
+    /// Feeds one chunk and calls `on` with each complete data payload,
+    /// `[DONE]` and blank payloads excluded.
+    pub fn push_data(&mut self, chunk: &[u8], on: &mut dyn FnMut(&str)) {
         let mut rest = chunk;
         while let Some(i) = rest.iter().position(|&b| b == b'\n') {
             self.line.extend_from_slice(&rest[..i]);
             let line = std::mem::take(&mut self.line);
-            self.line_done(&line, emit);
+            self.line_done(&line, on);
             rest = &rest[i + 1..];
         }
         self.line.extend_from_slice(rest);
     }
 
-    /// The body ended: a trailing unterminated line and pending data are
-    /// dispatched.
-    pub fn finish(&mut self, emit: &mut dyn FnMut(Event)) {
+    /// The body ended: dispatches a trailing line and pending data.
+    pub fn finish_data(&mut self, on: &mut dyn FnMut(&str)) {
         let line = std::mem::take(&mut self.line);
         if !line.is_empty() {
-            self.line_done(&line, emit);
+            self.line_done(&line, on);
         }
-        self.flush(emit);
+        self.flush(on);
     }
 
-    fn line_done(&mut self, raw: &[u8], emit: &mut dyn FnMut(Event)) {
+    fn line_done(&mut self, raw: &[u8], emit: &mut dyn FnMut(&str)) {
         let line = String::from_utf8_lossy(raw);
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -57,14 +71,11 @@ impl SseParser {
         }
     }
 
-    fn flush(&mut self, emit: &mut dyn FnMut(Event)) {
+    fn flush(&mut self, on: &mut dyn FnMut(&str)) {
         let data = std::mem::take(&mut self.data);
         let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            return;
-        }
-        if let Some(ev) = decode_event(payload) {
-            emit(ev);
+        if !payload.is_empty() && payload != "[DONE]" {
+            on(payload);
         }
     }
 }

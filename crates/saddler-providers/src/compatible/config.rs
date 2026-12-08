@@ -1,6 +1,7 @@
 //! User-defined OpenAI-compatible endpoints driven via
-//! POST {baseURL}/v1/responses. Each has its own slug (the ModelRef provider
-//! prefix), models, and flag dimensions.
+//! `POST {base_url}/v1/responses` or `POST {base_url}/v1/chat/completions`.
+//! Each has its own slug (the ModelRef provider prefix), models, and flag
+//! dimensions.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -18,13 +19,60 @@ const RESERVED_PROVIDER_SLUGS: [&str; 5] = [
 
 /// Allowlisted JSON paths a CompatibleFlagDim.wire may set on the Responses
 /// body.
-const FLAG_WIRES: [&str; 5] = [
+const RESPONSES_WIRES: [&str; 5] = [
     "reasoning.effort",
     "reasoning.summary",
     "text.verbosity",
     "temperature",
     "max_output_tokens",
 ];
+
+/// Allowlisted JSON paths on the Chat Completions body.
+const CHAT_WIRES: [&str; 5] = [
+    "reasoning_effort",
+    "verbosity",
+    "temperature",
+    "max_tokens",
+    "max_completion_tokens",
+];
+
+/// The wire API an endpoint speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibleApi {
+    /// `POST {base_url}/v1/responses`.
+    #[default]
+    Responses,
+    /// `POST {base_url}/v1/chat/completions`.
+    ChatCompletions,
+}
+
+impl CompatibleApi {
+    /// The request path under the base URL.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Responses => "/v1/responses",
+            Self::ChatCompletions => "/v1/chat/completions",
+        }
+    }
+
+    /// The prefix of this API's error messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ChatCompletions => "chat completions",
+        }
+    }
+
+    /// Whether a flag wire applies to this API's request body.
+    pub fn accepts_wire(self, path: &str) -> bool {
+        let path = path.trim();
+        match self {
+            Self::Responses => RESPONSES_WIRES.contains(&path),
+            Self::ChatCompletions => CHAT_WIRES.contains(&path),
+        }
+    }
+}
 
 /// One user-defined OpenAI-compatible LLM endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +85,9 @@ pub struct CompatibleProvider {
     pub api_key: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_headers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub api: CompatibleApi,
+    /// Empty means the server's `/v1/models` list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<CompatibleModel>,
 }
@@ -53,8 +104,9 @@ pub struct CompatibleModel {
     pub flags: Vec<CompatibleFlagDim>,
 }
 
-/// One picker axis on a compatible model, mapped onto a Responses request
-/// field via Wire (e.g. "reasoning.effort").
+/// One picker axis on a compatible model, mapped onto a request field via
+/// Wire (e.g. "reasoning.effort" for Responses, "reasoning_effort" for Chat
+/// Completions).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompatibleFlagDim {
@@ -101,15 +153,15 @@ pub enum CompatibleError {
         flag: String,
         option: String,
     },
-    #[error("compatible provider {0:?} has no models")]
-    NoModels(String),
 }
 
-/// Reports whether path is an allowlisted Responses JSON path (empty is
-/// allowed: no wire).
+/// Reports whether path is an allowlisted JSON path of either API (empty is
+/// allowed: no wire). Each request applies only its own API's wires, so
+/// switching an endpoint's API keeps the other set.
 pub fn valid_compatible_wire(path: &str) -> bool {
-    let path = path.trim();
-    path.is_empty() || FLAG_WIRES.contains(&path)
+    path.trim().is_empty()
+        || CompatibleApi::Responses.accepts_wire(path)
+        || CompatibleApi::ChatCompletions.accepts_wire(path)
 }
 
 /// Stock flag dimensions for a provider editor. Unknown names yield no
@@ -142,18 +194,28 @@ pub fn compatible_flag_preset(name: &str) -> Vec<CompatibleFlagDim> {
             opt("high", "High", false),
         ],
     };
+    let chat_effort = CompatibleFlagDim {
+        wire: "reasoning_effort".into(),
+        ..effort.clone()
+    };
+    let chat_verbosity = CompatibleFlagDim {
+        wire: "verbosity".into(),
+        ..verbosity.clone()
+    };
     match name.trim().to_lowercase().as_str() {
         "openai" | "openai-reasoning" | "reasoning" => vec![effort, verbosity],
         "effort" => vec![effort],
+        "openai-chat" => vec![chat_effort, chat_verbosity],
+        "chat-effort" => vec![chat_effort],
         _ => Vec::new(),
     }
 }
 
 impl CompatibleProvider {
-    /// Whether the provider has a base URL and at least one model. An API
-    /// key is optional (local servers).
+    /// Whether the provider has a base URL. An API key is optional (local
+    /// servers) and so are models (the server lists them).
     pub fn configured(&self) -> bool {
-        !self.base_url.trim().is_empty() && !self.models.is_empty()
+        !self.base_url.trim().is_empty()
     }
 
     /// The declared model with this id.
@@ -204,9 +266,6 @@ pub fn normalize_compatible_provider(
     unique_model_ids(&p.id, &p.models)?;
     unique_flags(&p.id, &p.models)?;
     p.models = normalize_models(std::mem::take(&mut p.models));
-    if p.models.is_empty() {
-        return Err(CompatibleError::NoModels(p.id));
-    }
     Ok(p)
 }
 
@@ -242,6 +301,10 @@ fn is_false(b: &bool) -> bool {
 
 fn is_zero(n: &i64) -> bool {
     *n == 0
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 fn clean_extra_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -529,9 +592,10 @@ mod tests {
             normalize_compatible_provider(provider("p", "http://[::1]:8080/", models()), &none)
                 .is_ok()
         );
-        assert_eq!(
-            normalize_compatible_provider(provider("p", "https://x", vec![model(" ")]), &none),
-            Err(CompatibleError::NoModels("p".into()))
+        assert!(
+            normalize_compatible_provider(provider("p", "https://x", vec![model(" ")]), &none)
+                .is_ok_and(|p| p.models.is_empty()),
+            "models are optional: the server lists them"
         );
     }
 
@@ -542,6 +606,7 @@ mod tests {
         assert_eq!(p.model_by_id(" gpt-5 ").unwrap().id, "gpt-5");
         assert!(p.model_by_id("nope").is_none());
         assert!(!CompatibleProvider::default().configured());
+        assert!(provider("p", "https://x", vec![]).configured());
     }
 
     #[test]
@@ -553,6 +618,12 @@ mod tests {
             ("reasoning.effort", "text.verbosity")
         );
         assert_eq!(compatible_flag_preset(" Effort ").len(), 1);
+        let chat = compatible_flag_preset("openai-chat");
+        assert_eq!(
+            (chat[0].wire.as_str(), chat[1].wire.as_str()),
+            ("reasoning_effort", "verbosity")
+        );
+        assert_eq!(compatible_flag_preset("chat-effort").len(), 1);
         assert!(compatible_flag_preset("none").is_empty());
     }
 
@@ -561,6 +632,27 @@ mod tests {
         assert!(valid_compatible_wire("reasoning.effort") && valid_compatible_wire(""));
         assert!(valid_compatible_wire(" max_output_tokens "));
         assert!(!valid_compatible_wire("tools.foo"));
+        assert!(
+            valid_compatible_wire("max_completion_tokens") && valid_compatible_wire("verbosity")
+        );
+        let chat = CompatibleApi::ChatCompletions;
+        assert!(chat.accepts_wire("reasoning_effort") && !chat.accepts_wire("reasoning.effort"));
+        assert!(!CompatibleApi::Responses.accepts_wire("max_tokens"));
+    }
+
+    #[test]
+    fn api_serde() {
+        let p: CompatibleProvider =
+            serde_json::from_str(r#"{"id":"x","api":"chat_completions"}"#).unwrap();
+        assert_eq!(p.api, CompatibleApi::ChatCompletions);
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["api"], "chat_completions");
+        let v = serde_json::to_value(CompatibleProvider::default()).unwrap();
+        assert!(v.get("api").is_none(), "Responses stays implicit");
+        assert_eq!(
+            CompatibleApi::ChatCompletions.path(),
+            "/v1/chat/completions"
+        );
     }
 
     #[test]

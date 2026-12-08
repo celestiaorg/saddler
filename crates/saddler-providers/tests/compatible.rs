@@ -1,7 +1,8 @@
-//! Opt-in live smoke against a real `/v1/responses` endpoint. Skipped unless
-//! `SADDLER_LIVE=1` and `SADDLER_COMPATIBLE_BASE_URL` and
-//! `SADDLER_COMPATIBLE_MODEL` are set (`SADDLER_COMPATIBLE_API_KEY` is
-//! optional for local servers).
+//! Opt-in live smoke against a real OpenAI-compatible endpoint. Skipped
+//! unless `SADDLER_LIVE=1` and `SADDLER_COMPATIBLE_BASE_URL` (without `/v1`)
+//! and `SADDLER_COMPATIBLE_MODEL` are set. `SADDLER_COMPATIBLE_API_KEY` is
+//! optional for local servers; `SADDLER_COMPATIBLE_API=chat` picks Chat
+//! Completions instead of Responses.
 #![cfg(feature = "compatible")]
 
 use std::sync::{Arc, Mutex};
@@ -9,10 +10,11 @@ use std::time::Duration;
 
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
-    AgentEvent, Provider, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
+    AgentEvent, OutputSchema, Provider, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext,
+    TurnRequest,
 };
 use saddler_providers::compatible::{
-    CompatibleConfig, CompatibleHarness, CompatibleModel, CompatibleProvider,
+    CompatibleApi, CompatibleConfig, CompatibleHarness, CompatibleModel, CompatibleProvider,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -58,6 +60,10 @@ async fn compatible_live_smoke() {
             id: "live".into(),
             base_url: base,
             api_key: env("SADDLER_COMPATIBLE_API_KEY"),
+            api: match env("SADDLER_COMPATIBLE_API").as_str() {
+                "chat" | "chat_completions" => CompatibleApi::ChatCompletions,
+                _ => CompatibleApi::Responses,
+            },
             models: vec![CompatibleModel {
                 id: model.clone(),
                 ..Default::default()
@@ -74,7 +80,7 @@ async fn compatible_live_smoke() {
     let mut cx = TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()));
     cx.tools = Some(tools.clone());
     let req = TurnRequest {
-        model,
+        model: model.clone(),
         prompt: "Call get_secret, then reply with exactly the word it returned.".into(),
         include_partials: true,
         ..Default::default()
@@ -91,4 +97,26 @@ async fn compatible_live_smoke() {
         res.text
     );
     assert_eq!(rec.take().last().map(AgentEvent::kind), Some("result"));
+
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()));
+    let req = TurnRequest {
+        model,
+        prompt: "What is 19 + 23?".into(),
+        output_schema: Some(OutputSchema {
+            name: "sum".into(),
+            schema: json!({"type": "object", "properties": {"answer": {"type": "integer"}},
+                "required": ["answer"], "additionalProperties": false}),
+        }),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(240), p.run_turn(req, cx))
+        .await
+        .expect("live structured turn hung")
+        .unwrap();
+    assert_eq!(
+        res.structured_output,
+        Some(json!({"answer": 42})),
+        "{}",
+        res.text
+    );
 }

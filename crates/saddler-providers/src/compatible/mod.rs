@@ -1,8 +1,10 @@
-//! OpenAI-compatible `/v1/responses` provider: saddler runs the agent loop,
+//! OpenAI-compatible provider over `/v1/responses` or
+//! `/v1/chat/completions` ([`CompatibleApi`]): saddler runs the agent loop,
 //! the app's tools run in-process through `TurnContext::tools`, and history
 //! is rebuilt from `TurnContext::history` every turn.
 
 pub mod catalog;
+pub mod chat;
 pub mod client;
 pub mod config;
 pub mod flags;
@@ -15,18 +17,19 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use saddler_core::{
     Availability, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute, Provider,
     ProviderCaps, ProviderError, ProviderStatus, SteerSupport, ToolDisplay, ToolTransport,
     TurnContext, TurnRequest, TurnResult,
 };
 
-pub use catalog::{compatible_catalog_models, compatible_flag_dims};
+pub use catalog::{compatible_catalog_models, compatible_flag_dims, parse_models};
 pub use client::{Client, ClientError};
 pub use config::{
-    CompatibleError, CompatibleFlagDim, CompatibleFlagOption, CompatibleModel, CompatibleProvider,
-    compatible_flag_preset, normalize_compatible_provider, valid_compatible_wire,
-    validate_compatible_providers,
+    CompatibleApi, CompatibleError, CompatibleFlagDim, CompatibleFlagOption, CompatibleModel,
+    CompatibleProvider, compatible_flag_preset, normalize_compatible_provider,
+    valid_compatible_wire, validate_compatible_providers,
 };
 pub use harness::{
     HARNESS_PARALLEL_LIMIT, responses_fresh_input, terminal_response_error, tool_allowed_on_turn,
@@ -51,7 +54,7 @@ pub const HARNESS_CAPS: ProviderCaps = ProviderCaps {
         http: false,
         stdio: false,
     },
-    structured_output: false,
+    structured_output: true,
 };
 
 /// One compatible provider's setup.
@@ -69,6 +72,8 @@ pub struct CompatibleHarness {
     label: String,
     cfg: CompatibleConfig,
     http: reqwest::Client,
+    /// The last good `/v1/models` list, used when the config lists none.
+    listed: Mutex<Vec<CompatibleModel>>,
 }
 
 impl CompatibleHarness {
@@ -82,6 +87,7 @@ impl CompatibleHarness {
             },
             http: client::default_http(),
             cfg,
+            listed: Mutex::default(),
         }
     }
 
@@ -97,6 +103,27 @@ impl CompatibleHarness {
 
     fn client(&self) -> Client {
         Client::new(&self.cfg.provider).with_http(self.http.clone())
+    }
+
+    /// The config with its models, or the last server list when it has
+    /// none.
+    fn effective(&self) -> CompatibleProvider {
+        let mut p = self.cfg.provider.clone();
+        if p.models.is_empty() {
+            p.models = self.listed.lock().clone();
+        }
+        p
+    }
+
+    /// The configured models, else a fresh `/v1/models` list (kept for
+    /// [`Provider::cached_models`]).
+    async fn fetch_models(&self, c: &Client) -> Result<Vec<CompatibleModel>, String> {
+        if !self.cfg.provider.models.is_empty() {
+            return Ok(self.cfg.provider.models.clone());
+        }
+        let models = c.list_models().await?;
+        *self.listed.lock() = models.clone();
+        Ok(models)
     }
 }
 
@@ -119,19 +146,19 @@ impl Provider for CompatibleHarness {
             return Availability::Ready;
         }
         Availability::Unavailable(format!(
-            "{} is not configured: it needs a base URL and at least one model",
+            "{} is not configured: it needs a base URL",
             self.label
         ))
     }
 
-    /// Pings `/v1/responses` with the first model: `authenticated` when the
-    /// endpoint answers like a Responses server.
+    /// Pings the selected API with the first model (the server's first when
+    /// the config lists none): `authenticated` when the endpoint answers
+    /// like that API.
     async fn status(&self) -> ProviderStatus {
         let p = &self.cfg.provider;
         let mut st = ProviderStatus {
             installed: p.configured(),
             provider: self.label.clone(),
-            model_count: i64::try_from(p.models.len()).unwrap_or(0),
             ..Default::default()
         };
         let np = match normalize_compatible_provider(p.clone(), &HashSet::new()) {
@@ -141,9 +168,14 @@ impl Provider for CompatibleHarness {
                 return st;
             }
         };
-        let model = np.models.first().map(|m| m.id.clone()).unwrap_or_default();
         let c = Client::new(&np).with_http(self.http.clone());
-        match tokio::time::timeout(TEST_TIMEOUT, c.ping(&model)).await {
+        let check = async {
+            let models = self.fetch_models(&c).await?;
+            st.model_count = i64::try_from(models.len()).unwrap_or(0);
+            let model = models.first().map(|m| m.id.clone()).unwrap_or_default();
+            c.ping(&model).await
+        };
+        match tokio::time::timeout(TEST_TIMEOUT, check).await {
             Err(_) => st.error = format!("Post {:?}: context deadline exceeded", c.endpoint()),
             Ok(Err(e)) => st.error = e,
             Ok(Ok(())) => st.authenticated = true,
@@ -151,23 +183,26 @@ impl Provider for CompatibleHarness {
         st
     }
 
+    /// The configured models, else the server's `/v1/models` list.
     async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
-        Ok(compatible_catalog_models(&self.cfg.provider))
+        self.fetch_models(&self.client())
+            .await
+            .map_err(ProviderError::failed)?;
+        Ok(self.cached_models())
     }
 
     fn cached_models(&self) -> Vec<ModelChoice> {
-        compatible_catalog_models(&self.cfg.provider)
+        compatible_catalog_models(&self.effective())
     }
 
     fn context_window(&self, model: &str, _flags: &Flags) -> i64 {
-        self.cfg
-            .provider
+        self.effective()
             .model_by_id(model)
             .map_or(0, |m| m.context_window)
     }
 
     fn model_label(&self, model: &str) -> String {
-        match self.cfg.provider.model_by_id(model) {
+        match self.effective().model_by_id(model) {
             Some(m) if !m.label.is_empty() => m.label.clone(),
             _ => model.to_owned(),
         }
@@ -179,7 +214,7 @@ impl Provider for CompatibleHarness {
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
         harness::Harness {
-            provider: &self.cfg.provider,
+            provider: &self.effective(),
             client: &self.client(),
             data_root: self.cfg.data_dir.clone(),
         }
@@ -201,6 +236,8 @@ impl Provider for CompatibleHarness {
     }
 }
 
+#[cfg(test)]
+mod chat_tests;
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
