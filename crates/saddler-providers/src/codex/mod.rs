@@ -104,6 +104,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
+    structured_output: false,
 };
 
 impl CodexProvider {

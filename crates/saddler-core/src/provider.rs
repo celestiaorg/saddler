@@ -127,6 +127,9 @@ pub struct ProviderCaps {
     pub partials: bool,
     /// Extra MCP server transports it can wire.
     pub user_mcp: McpTransports,
+    /// Honors `TurnRequest.output_schema`. Providers without it fail a turn
+    /// that sets one instead of ignoring it.
+    pub structured_output: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

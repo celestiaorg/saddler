@@ -94,6 +94,10 @@ pub struct TurnResult {
     /// ones.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stderr: String,
+    /// The final answer as JSON when the turn asked for one
+    /// ([`crate::TurnRequest::output_schema`]); it matches that schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
 }
 
 /// A tool call.

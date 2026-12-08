@@ -44,6 +44,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
+    structured_output: false,
 };
 
 /// How the Cursor provider finds its bridge and credentials.

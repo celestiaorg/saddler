@@ -145,6 +145,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
+    structured_output: false,
 };
 
 pub use crate::discover::find_binary;

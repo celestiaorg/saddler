@@ -33,7 +33,7 @@ pub use provider::{
     ProviderStatus, SteerSupport, ToolDisplay, ToolTransport,
 };
 pub use turn::{
-    EventSink, HistorySource, HostMcp, McpAttach, PermissionAbandoned, PermissionAsker, Ready,
-    Steer, SteerInbox, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
-    standing_in_user_prompt,
+    EventSink, HistorySource, HostMcp, McpAttach, OutputSchema, PermissionAbandoned,
+    PermissionAsker, Ready, Steer, SteerInbox, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec,
+    TurnContext, TurnRequest, standing_in_user_prompt,
 };

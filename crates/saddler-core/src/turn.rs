@@ -83,6 +83,19 @@ pub struct TurnRequest {
     /// Drop transcript messages through this id (inclusive) when rebuilding
     /// input.
     pub history_after_id: String,
+    /// Constrain the final answer to a JSON Schema; the parsed answer comes
+    /// back as [`crate::TurnResult::structured_output`]. Check
+    /// [`crate::ProviderCaps::structured_output`] first.
+    pub output_schema: Option<OutputSchema>,
+}
+
+/// A JSON Schema the turn's final answer must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputSchema {
+    /// A short identifier (`[a-zA-Z0-9_-]`, OpenAI requires one).
+    pub name: String,
+    /// The JSON Schema of the answer (an object schema).
+    pub schema: Value,
 }
 
 /// The app's MCP tool server for one turn. Tools appear to the model as

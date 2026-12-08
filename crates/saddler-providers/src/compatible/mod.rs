@@ -51,6 +51,7 @@ pub const HARNESS_CAPS: ProviderCaps = ProviderCaps {
         http: false,
         stdio: false,
     },
+    structured_output: false,
 };
 
 /// One compatible provider's setup.
