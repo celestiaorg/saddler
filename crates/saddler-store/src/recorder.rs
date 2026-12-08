@@ -1,0 +1,691 @@
+//! Writes a turn's [`AgentEvent`]s through a [`SessionStore`].
+//!
+//! Message boundaries follow Anthropic's conversation shape: assistant
+//! thinking, text and tool_use blocks accrue into an assistant message;
+//! tool_result blocks accrue into a following user message. A tool result
+//! closes the current step and the next assistant block opens a new message.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use saddler_core::event::COMPACT_DONE;
+use saddler_core::{
+    AgentEvent, ContentBlock, EventSink, HistorySource, Message, Role, StreamStatus, TokenUsage,
+};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+
+use crate::{NewMessage, Result, SessionStatus, SessionStore, StoreError};
+
+enum Op {
+    Open(NewMessage),
+    Block(String, ContentBlock),
+    Complete(String, StreamStatus, TokenUsage),
+    Ref(String),
+    Status(SessionStatus),
+    /// Drop these messages (provider fallback retraction).
+    Retract(Vec<String>),
+}
+
+/// An [`EventSink`] that records one turn into a session.
+///
+/// `emit` decides message boundaries synchronously and queues the writes; one
+/// task applies them in order. Call [`Recorder::finish`] after the turn to
+/// close the open message, return the session to idle and wait for every
+/// write. Must be created inside a Tokio runtime.
+pub struct Recorder {
+    state: Mutex<State>,
+    worker: Mutex<Option<JoinHandle<Result<()>>>>,
+}
+
+#[derive(Default)]
+struct State {
+    tx: Option<UnboundedSender<Op>>,
+    model: String,
+    provider: String,
+    provider_ref: String,
+    streaming: bool,
+    cur_msg: String,
+    cur_role: Option<Role>,
+    /// Provider tool-use id → the internal id minted for it.
+    tool_ids: HashMap<String, String>,
+    /// The running redacted-thinking estimate per parent ("" = parent turn).
+    think_tokens: HashMap<String, i64>,
+    /// The provider frame that last raised the parent-turn estimate.
+    think_token_uuid: String,
+    last_fallback_to: String,
+    /// Provider frame uuid → messages written under it.
+    uuid_msgs: HashMap<String, Vec<String>>,
+}
+
+impl Recorder {
+    /// Records into `session`, stamping assistant messages with `model` and
+    /// every message with `provider`.
+    pub fn new(store: Arc<dyn SessionStore>, session: &str, provider: &str, model: &str) -> Self {
+        let (tx, rx) = unbounded_channel();
+        let worker = tokio::spawn(drain(store, session.to_owned(), rx));
+        Self {
+            state: Mutex::new(State {
+                tx: Some(tx),
+                model: model.to_owned(),
+                provider: provider.to_owned(),
+                ..Default::default()
+            }),
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Completes the open message, sets the session idle and waits for every
+    /// queued write. Returns the first write error. Later events are ignored.
+    pub async fn finish(&self) -> Result<()> {
+        {
+            let mut s = self.state();
+            if s.tx.is_none() {
+                return Ok(());
+            }
+            s.close(StreamStatus::Complete, TokenUsage::default());
+            s.send(Op::Status(SessionStatus::Idle));
+            s.tx = None;
+        }
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match worker {
+            Some(w) => w.await.map_err(StoreError::backend)?,
+            None => Ok(()),
+        }
+    }
+}
+
+async fn drain(
+    store: Arc<dyn SessionStore>,
+    session: String,
+    mut rx: UnboundedReceiver<Op>,
+) -> Result<()> {
+    let mut first = Ok(());
+    while let Some(op) = rx.recv().await {
+        let r = apply(&*store, &session, op).await;
+        if first.is_ok() {
+            first = r;
+        }
+    }
+    first
+}
+
+async fn apply(store: &dyn SessionStore, session: &str, op: Op) -> Result<()> {
+    match op {
+        Op::Open(m) => store.append_message(session, m).await.map(drop),
+        Op::Block(m, b) => store.append_block(&m, b).await,
+        Op::Complete(m, status, usage) => store.complete_message(&m, status, &usage).await,
+        Op::Ref(r) => store.set_provider_ref(session, Some(&r)).await,
+        Op::Status(s) => store.set_status(session, s).await,
+        Op::Retract(ids) => {
+            // simplify: truncates from the earliest retracted message, so it
+            // can't drop a session's first message and also drops anything
+            // after it. Fallback retraction only ever targets the turn's tail,
+            // which follows the user prompt. Needs a delete-messages store
+            // call to do better.
+            let t = store.transcript(session).await?;
+            match t.iter().position(|m| ids.contains(&m.id)) {
+                Some(i) if i > 0 => store.truncate_after(session, &t[i - 1].id).await,
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+impl EventSink for Recorder {
+    fn emit(&self, ev: AgentEvent) {
+        let mut s = self.state();
+        if s.tx.is_some() {
+            s.event(ev);
+        }
+    }
+}
+
+impl State {
+    fn send(&self, op: Op) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(op);
+        }
+    }
+
+    fn event(&mut self, ev: AgentEvent) {
+        match ev {
+            AgentEvent::Init { session_id, .. } => self.set_ref(session_id),
+            AgentEvent::Text { text, uuid, parent } => {
+                self.ensure(Role::Assistant);
+                self.note_uuid(&uuid);
+                self.append(ContentBlock::text(&text).with_parent(&parent));
+            }
+            AgentEvent::ThinkingTokens {
+                tokens,
+                uuid,
+                parent,
+            } => {
+                let id = uuid.trim();
+                if !id.is_empty() && parent.is_empty() && id != self.think_token_uuid {
+                    self.think_tokens.insert(String::new(), 0);
+                    self.think_token_uuid = id.to_owned();
+                }
+                let cur = self.think_tokens.entry(parent).or_insert(0);
+                *cur = (*cur).max(tokens);
+            }
+            AgentEvent::Thinking {
+                text,
+                signature,
+                uuid,
+                parent,
+            } => {
+                let tok = self.think_tokens.remove(&parent).unwrap_or(0);
+                self.ensure(Role::Assistant);
+                self.note_uuid(&uuid);
+                self.append(ContentBlock::thinking(&text, &signature, tok).with_parent(&parent));
+                if parent.is_empty() {
+                    self.think_token_uuid.clear();
+                }
+            }
+            AgentEvent::Step(st) => {
+                // A re-emitted tool_use with a known id would mint an orphan
+                // block; blank ids cannot be correlated and are never deduped.
+                if !st.id.is_empty() && self.tool_ids.contains_key(&st.id) {
+                    return;
+                }
+                self.ensure(Role::Assistant);
+                self.note_uuid(&st.uuid);
+                let internal = uuid::Uuid::now_v7().to_string();
+                if !st.id.is_empty() {
+                    self.tool_ids.insert(st.id.clone(), internal.clone());
+                }
+                self.append(ContentBlock::tool_use_nested(
+                    &internal, &st.id, &st.parent, &st.name, &st.input,
+                ));
+            }
+            AgentEvent::ToolResult(r) => {
+                self.ensure(Role::User);
+                self.note_uuid(&r.uuid);
+                let internal = self
+                    .tool_ids
+                    .get(&r.id)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| r.id.clone());
+                self.append(ContentBlock::truncated_tool_result(
+                    &internal,
+                    &r.text,
+                    r.is_error,
+                    r.truncated,
+                ));
+            }
+            AgentEvent::Compact {
+                status,
+                trigger,
+                summary,
+                pre_tokens,
+                uuid,
+                parent,
+            } => {
+                // started is live-only; the done marker persists.
+                if status != COMPACT_DONE {
+                    return;
+                }
+                self.ensure(Role::Assistant);
+                self.note_uuid(&uuid);
+                self.append(
+                    ContentBlock::compact(&status, &trigger, &summary, pre_tokens)
+                        .with_parent(&parent),
+                );
+            }
+            AgentEvent::User {
+                text,
+                display,
+                live_steer,
+            } => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                self.close(StreamStatus::Complete, TokenUsage::default());
+                // A follow-up that started a new provider run may reuse call
+                // ids; a live delivered steer keeps outstanding tools running.
+                if !live_steer {
+                    self.tool_ids.clear();
+                }
+                self.ensure(Role::User);
+                self.append(ContentBlock::text_display(&text, &display));
+            }
+            AgentEvent::Fallback {
+                from_model,
+                to_model,
+                retracted_uuids,
+                uuid,
+            } => {
+                self.retract(&retracted_uuids);
+                let (from, to) = (from_model.trim(), to_model.trim());
+                if to.is_empty() || to == self.last_fallback_to {
+                    return;
+                }
+                self.last_fallback_to = to.to_owned();
+                self.model = to.to_owned();
+                if self.cur_role == Some(Role::Assistant) {
+                    self.close(StreamStatus::Complete, TokenUsage::default());
+                }
+                self.ensure(Role::Assistant);
+                self.note_uuid(&uuid);
+                self.append(ContentBlock::fallback(from, to));
+            }
+            AgentEvent::TurnEnd(r) => {
+                self.set_ref(r.session_id);
+                let status = if r.is_error {
+                    StreamStatus::Error
+                } else {
+                    StreamStatus::Complete
+                };
+                self.close(status, r.usage);
+            }
+            AgentEvent::TextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::Usage(_)
+            | AgentEvent::Notice { .. }
+            | AgentEvent::PlanProposal { .. } => {}
+        }
+    }
+
+    fn set_ref(&mut self, r: String) {
+        if !r.is_empty() && r != self.provider_ref {
+            self.provider_ref = r.clone();
+            self.send(Op::Ref(r));
+        }
+    }
+
+    fn append(&self, b: ContentBlock) {
+        self.send(Op::Block(self.cur_msg.clone(), b));
+    }
+
+    fn ensure(&mut self, role: Role) {
+        if self.cur_role == Some(role) {
+            return;
+        }
+        self.close(StreamStatus::Complete, TokenUsage::default());
+        let id = uuid::Uuid::now_v7().to_string();
+        self.send(Op::Open(NewMessage {
+            id: id.clone(),
+            role,
+            model: if role == Role::Assistant {
+                self.model.clone()
+            } else {
+                String::new()
+            },
+            provider: self.provider.clone(),
+            stream_status: StreamStatus::Streaming,
+            ..Default::default()
+        }));
+        if !self.streaming {
+            self.streaming = true;
+            self.send(Op::Status(SessionStatus::Streaming));
+        }
+        self.cur_msg = id;
+        self.cur_role = Some(role);
+    }
+
+    fn close(&mut self, status: StreamStatus, usage: TokenUsage) {
+        if self.cur_role.take().is_some() {
+            let id = std::mem::take(&mut self.cur_msg);
+            self.send(Op::Complete(id, status, usage));
+        }
+    }
+
+    fn note_uuid(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() || self.cur_role.is_none() {
+            return;
+        }
+        let ids = self.uuid_msgs.entry(id.to_owned()).or_default();
+        if !ids.contains(&self.cur_msg) {
+            ids.push(self.cur_msg.clone());
+        }
+    }
+
+    fn retract(&mut self, uuids: &[String]) {
+        if uuids.iter().any(|u| u.trim() == self.think_token_uuid) {
+            self.think_tokens.remove("");
+            self.think_token_uuid.clear();
+        }
+        let mut seen = HashSet::new();
+        let ids: Vec<String> = uuids
+            .iter()
+            .filter_map(|u| self.uuid_msgs.get(u.trim()))
+            .flatten()
+            .filter(|m| seen.insert((*m).clone()))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if seen.contains(&self.cur_msg) {
+            self.cur_msg.clear();
+            self.cur_role = None;
+        }
+        self.send(Op::Retract(ids));
+        self.uuid_msgs.retain(|_, mids| {
+            mids.retain(|m| !seen.contains(m));
+            !mids.is_empty()
+        });
+    }
+}
+
+/// A [`HistorySource`] over a [`SessionStore`]. History is rebuilt after the
+/// last message holding a finished compaction with a summary.
+pub struct StoreHistory(pub Arc<dyn SessionStore>);
+
+#[async_trait]
+impl HistorySource for StoreHistory {
+    async fn transcript(&self, session_id: &str) -> Vec<Message> {
+        self.0.transcript(session_id).await.unwrap_or_default()
+    }
+
+    async fn history_after(&self, session_id: &str) -> String {
+        let t = self.transcript(session_id).await;
+        t.iter()
+            .rev()
+            .find(|m| {
+                m.content.iter().any(|b| {
+                    b.as_compact()
+                        .is_some_and(|c| c.status == COMPACT_DONE && !c.summary.trim().is_empty())
+                })
+            })
+            .map(|m| m.id.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryStore;
+    use crate::{NewSession, Session};
+    use saddler_core::testing::ScriptedProvider;
+    use saddler_core::{Provider, ToolResultEvent, ToolStep, TurnContext, TurnRequest, TurnResult};
+    use tokio_util::sync::CancellationToken;
+
+    async fn setup() -> (Arc<MemoryStore>, Session) {
+        let store = Arc::new(MemoryStore::new());
+        let s = store
+            .create_session(NewSession {
+                scope: "t".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .append_message(
+                &s.id,
+                NewMessage {
+                    role: Role::User,
+                    stream_status: StreamStatus::Complete,
+                    content: vec![ContentBlock::text("go")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        (store, s)
+    }
+
+    /// Runs `events` through a scripted provider into a recorder.
+    async fn record(
+        store: &Arc<MemoryStore>,
+        session: &str,
+        events: Vec<AgentEvent>,
+    ) -> Result<()> {
+        let rec = Arc::new(Recorder::new(store.clone(), session, "scripted", "m1"));
+        let cx = TurnContext::new(CancellationToken::new(), rec.clone());
+        ScriptedProvider::from_events(events)
+            .run_turn(TurnRequest::default(), cx)
+            .await
+            .unwrap();
+        rec.finish().await
+    }
+
+    fn text(t: &str, uuid: &str) -> AgentEvent {
+        AgentEvent::Text {
+            text: t.into(),
+            uuid: uuid.into(),
+            parent: String::new(),
+        }
+    }
+
+    fn step(id: &str) -> AgentEvent {
+        AgentEvent::Step(ToolStep {
+            id: id.into(),
+            name: "Bash".into(),
+            input: r#"{"command":"ls"}"#.into(),
+            ..Default::default()
+        })
+    }
+
+    fn result(id: &str) -> AgentEvent {
+        AgentEvent::ToolResult(ToolResultEvent {
+            id: id.into(),
+            text: format!("out {id}"),
+            ..Default::default()
+        })
+    }
+
+    fn shape(t: &[Message]) -> Vec<(Role, Vec<&str>)> {
+        t.iter()
+            .map(|m| {
+                (
+                    m.role,
+                    m.content.iter().map(|b| b.r#type.as_str()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn steps_alternate_and_turn_end_completes() {
+        let (store, s) = setup().await;
+        let usage = TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            context_window: 1000,
+            ..Default::default()
+        };
+        record(
+            &store,
+            &s.id,
+            vec![
+                AgentEvent::Init {
+                    session_id: "prov-sess".into(),
+                    model: "m1".into(),
+                    mcp_servers: vec![],
+                },
+                AgentEvent::TextDelta {
+                    text: "Look".into(),
+                    parent: String::new(),
+                },
+                AgentEvent::ThinkingTokens {
+                    tokens: 12,
+                    uuid: "u0".into(),
+                    parent: String::new(),
+                },
+                AgentEvent::Thinking {
+                    text: String::new(),
+                    signature: "sig".into(),
+                    uuid: "u0".into(),
+                    parent: String::new(),
+                },
+                text("Looking", "u1"),
+                step("t1"),
+                step("t2"),
+                step("t1"),
+                result("t1"),
+                result("t2"),
+                text("Done.", "u2"),
+                AgentEvent::TurnEnd(TurnResult {
+                    session_id: "prov-sess".into(),
+                    subtype: "success".into(),
+                    duration_ms: 5,
+                    usage: usage.clone(),
+                    ..Default::default()
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (
+                    Role::Assistant,
+                    vec!["thinking", "text", "tool_use", "tool_use"]
+                ),
+                (Role::User, vec!["tool_result", "tool_result"]),
+                (Role::Assistant, vec!["text"]),
+            ]
+        );
+        assert_eq!(t[1].content[0].as_thinking().unwrap().estimated_tokens, 12);
+        for i in 0..2 {
+            let tu = t[1].content[2 + i].as_tool_use().unwrap();
+            let tr = t[2].content[i].as_tool_result().unwrap();
+            assert_eq!(tu.provider_tool_use_id, format!("t{}", i + 1));
+            assert_ne!(tu.id, tu.provider_tool_use_id, "internal id is minted");
+            assert_eq!(tr.tool_use_id, tu.id, "result answers the internal id");
+        }
+        assert_eq!(
+            (t[1].model.as_str(), t[1].provider.as_str()),
+            ("m1", "scripted")
+        );
+        assert!(t[2].model.is_empty());
+        assert!(
+            t[1..]
+                .iter()
+                .all(|m| m.stream_status == StreamStatus::Complete)
+        );
+        assert_eq!(t[3].usage, usage);
+        assert_eq!(t[1].usage, TokenUsage::default());
+
+        let sess = store.get_session(&s.id).await.unwrap().unwrap();
+        assert_eq!(sess.provider_ref.as_deref(), Some("prov-sess"));
+        assert_eq!(sess.status, SessionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn user_rows_error_and_unfinished_turns() {
+        let (store, s) = setup().await;
+        record(
+            &store,
+            &s.id,
+            vec![
+                text("a", ""),
+                AgentEvent::User {
+                    text: "steer".into(),
+                    display: "Steer".into(),
+                    live_steer: true,
+                },
+                text("b", ""),
+                AgentEvent::TurnEnd(TurnResult {
+                    is_error: true,
+                    ..Default::default()
+                }),
+                text("after end", ""),
+            ],
+        )
+        .await
+        .unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(
+            t.iter().map(|m| m.role).collect::<Vec<_>>(),
+            [
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant,
+                Role::Assistant
+            ]
+        );
+        assert_eq!(t[2].content[0].as_text().unwrap().display_text, "Steer");
+        assert_eq!(t[3].stream_status, StreamStatus::Error);
+        assert_eq!(
+            t[4].stream_status,
+            StreamStatus::Complete,
+            "finish closes the open message"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_retracts_refused_frames() {
+        let (store, s) = setup().await;
+        record(
+            &store,
+            &s.id,
+            vec![
+                text("refused", "u1"),
+                step("t1"),
+                result("t1"),
+                text("more refused", "u1"),
+                AgentEvent::Fallback {
+                    from_model: "m1".into(),
+                    to_model: "m2".into(),
+                    retracted_uuids: vec!["u1".into()],
+                    uuid: "u2".into(),
+                },
+                text("answer", "u2"),
+                AgentEvent::TurnEnd(TurnResult::default()),
+            ],
+        )
+        .await
+        .unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (Role::Assistant, vec!["fallback", "text"]),
+            ]
+        );
+        assert_eq!(t[1].model, "m2");
+    }
+
+    #[tokio::test]
+    async fn finish_returns_first_error() {
+        let store = Arc::new(MemoryStore::new());
+        let err = record(&store, "missing", vec![text("x", "")]).await;
+        assert!(matches!(err, Err(StoreError::NotFound("session", _))));
+    }
+
+    #[tokio::test]
+    async fn history_after_last_summarized_compaction() {
+        let (store, s) = setup().await;
+        let compact = |summary: &str| AgentEvent::Compact {
+            status: COMPACT_DONE.into(),
+            trigger: "auto".into(),
+            summary: summary.into(),
+            pre_tokens: 0,
+            uuid: String::new(),
+            parent: String::new(),
+        };
+        record(
+            &store,
+            &s.id,
+            vec![compact("sum"), step("t1"), result("t1"), compact("")],
+        )
+        .await
+        .unwrap();
+        let h = StoreHistory(store.clone());
+        let t = h.transcript(&s.id).await;
+        assert_eq!(t.len(), 4);
+        assert_eq!(h.history_after(&s.id).await, t[1].id);
+        assert_eq!(h.history_after("missing").await, "");
+    }
+}
