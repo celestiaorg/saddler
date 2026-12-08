@@ -4,89 +4,23 @@
 //! (`SADDLER_LIVE=1`) against a signed-in `opencode` / `agy`.
 #![cfg(feature = "acp")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
     AgentEvent, ErrorKind, HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision,
-    PermissionMode, PermissionRequest, Provider, ProviderError, TurnContext, TurnRequest,
-    TurnResult, UserImage,
+    PermissionMode, PermissionRequest, Provider, TurnContext, TurnRequest, TurnResult, UserImage,
 };
 use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent, find_binary};
 use tokio_util::sync::CancellationToken;
 
-/// `id_of` reads a request id; `reply ID JSON` answers it; `upd JSON` sends a
-/// session/update; `next` reads and logs one line. The prelude answers
-/// `initialize` with `$INIT`.
-const PRELUDE: &str = r#"id_of() { printf '%s' "$1" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p'; }
-reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
-upd() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":%s}}\n' "$1"; }
-next() { read -r line || exit 0; printf '%s\n' "$line" >> "$LOG"; }
-next; reply "$(id_of "$line")" "$INIT"
-"#;
-
-const CAPS: &str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"close":{}}},"agentInfo":{"name":"Fake","version":"9.9.9"}}"#;
+#[path = "support/acp.rs"]
+mod fake_agent;
+use fake_agent::*;
 
 const OPTIONS: &str = r#"{"sessionId":"s1","configOptions":[{"id":"model","category":"model","currentValue":"fake/a","options":[{"value":"fake/a","name":"Fake A"},{"value":"fake/b","name":"Fake B"}]},{"id":"effort","name":"Effort","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","category":"mode","currentValue":"build","options":[{"value":"build","name":"build"},{"value":"plan","name":"plan"}]}]}"#;
-
-const PERMISSION_OPTIONS: &str =
-    r#"[{"optionId":"once","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]"#;
-
-/// An OpenCode provider whose agent is `sh <dir>/agent.sh`.
-fn fake(dir: &Path, caps: &str, body: &str) -> AcpProvider {
-    fake_as("opencode", dir, caps, body)
-}
-
-fn fake_as(id: &str, dir: &Path, caps: &str, body: &str) -> AcpProvider {
-    let script = dir.join("agent.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "LOG='{}'\nINIT='{caps}'\n{PRELUDE}{body}",
-            dir.join("log").display()
-        ),
-    )
-    .unwrap();
-    let mut agent = builtin_agent(id).unwrap();
-    agent.args = vec![script.to_string_lossy().into_owned()];
-    AcpProvider::new(AcpConfig {
-        agent,
-        bin: Some("/bin/sh".into()),
-        cache_dir: Some(dir.join("cache")),
-        env_scrub: Vec::new(),
-    })
-}
-
-fn logged(dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(dir.join("log"))
-        .unwrap_or_default()
-        .lines()
-        .map(String::from)
-        .collect()
-}
-
-fn find(log: &[String], method: &str) -> String {
-    log.iter()
-        .find(|l| l.contains(&format!(r#""method":"{method}""#)))
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn answered(log: &[String], id: &str, option: &str) -> bool {
-    log.contains(&format!(
-        r#"{{"id":{id},"jsonrpc":"2.0","result":{{"outcome":{{"optionId":"{option}","outcome":"selected"}}}}}}"#
-    ))
-}
-
-/// A shell snippet: ask permission for `tool_call` as request `id`, then
-/// wait for the answer.
-fn ask(id: u32, tool_call: &str) -> String {
-    format!(
-        "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"s1\",\"toolCall\":{tool_call},\"options\":{PERMISSION_OPTIONS}}}}}'\nnext\n"
-    )
-}
 
 #[derive(Default)]
 struct Approver {
@@ -113,16 +47,6 @@ fn host(url: &str) -> Option<HostMcp> {
         name: "app".into(),
         url: url.into(),
     })
-}
-
-async fn run(
-    p: &AcpProvider,
-    req: TurnRequest,
-    cx: TurnContext,
-) -> Result<TurnResult, ProviderError> {
-    tokio::time::timeout(Duration::from_secs(10), p.run_turn(req, cx))
-        .await
-        .expect("turn hung")
 }
 
 #[tokio::test]
@@ -305,7 +229,11 @@ while next; do :; done
         system_prompt: "You are the Coder.".into(),
         prompt: "look".into(),
         host_mcp: host("http://127.0.0.1:1/t/mcp"),
-        allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
+        allowed_tools: Some(vec![
+            "Read".into(),
+            "Grep".into(),
+            "mcp__app__report_finding".into(),
+        ]),
         permission_mode: PermissionMode::Ask,
         resume_session: "opencode:s1".into(),
         cwd: dir.path().into(),
@@ -327,7 +255,7 @@ while next; do :; done
     assert!(answered(&log, "900", "no"), "edits rejected");
     assert!(
         answered(&log, "902", "once"),
-        "the host server's tools are approved without asking"
+        "allowlisted host tools are approved without asking"
     );
     assert!(answered(&log, "903", "once"), "allowed tools pre-approved");
 }
@@ -349,7 +277,7 @@ while next; do :; done
         ),
         ask(
             901,
-            r#"{"toolCallId":"t2","title":"app_list_tables","kind":"other","rawInput":{}}"#
+            r#"{"toolCallId":"t2","title":"app_report_finding","kind":"other","rawInput":{}}"#
         ),
         ask(
             902,

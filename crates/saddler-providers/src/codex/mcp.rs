@@ -16,6 +16,9 @@ pub struct McpServer {
     pub env: BTreeMap<String, String>,
     /// Streamable-HTTP headers (Linear, custom). Never log.
     pub http_headers: BTreeMap<String, String>,
+    /// Codex's `enabled_tools`: the only tools it exposes from this server.
+    /// `None` exposes all.
+    pub enabled_tools: Option<Vec<String>>,
 }
 
 /// Drops Codex's own skill catalog, for apps that serve skills themselves.
@@ -63,13 +66,11 @@ pub fn config_overrides(servers: &[McpServer]) -> Vec<String> {
                 escape_toml_string(&s.command)
             ));
             if !s.args.is_empty() {
-                let parts: Vec<String> = s
-                    .args
-                    .iter()
-                    .map(|a| format!(r#""{}""#, escape_toml_string(a)))
-                    .collect();
-                out.push(format!("{prefix}.args=[{}]", parts.join(",")));
+                out.push(format!("{prefix}.args={}", toml_array(&s.args)));
             }
+        }
+        if let Some(tools) = &s.enabled_tools {
+            out.push(format!("{prefix}.enabled_tools={}", toml_array(tools)));
         }
         for (k, v) in &s.http_headers {
             let k = k.trim();
@@ -120,6 +121,14 @@ pub fn escape_toml_string(s: &str) -> String {
     b
 }
 
+fn toml_array(items: &[String]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|a| format!(r#""{}""#, escape_toml_string(a)))
+        .collect();
+    format!("[{}]", parts.join(","))
+}
+
 /// Interleaved `-c`, `key=value` argv pairs.
 pub fn config_args(overrides: &[String]) -> Vec<String> {
     overrides
@@ -152,9 +161,28 @@ mod tests {
             assert!(joined.contains(want), "missing {want}\n{joined}");
         }
         assert!(!joined.contains("network_access") && !joined.contains("skills."));
+        assert!(!joined.contains("enabled_tools"), "unrestricted by default");
         let args = config_args(&ov);
         assert_eq!(args.len(), ov.len() * 2);
         assert!(args.iter().step_by(2).all(|a| a == "-c"));
+    }
+
+    #[test]
+    fn enabled_tools() {
+        let joined = config_overrides(&[McpServer {
+            name: "app".into(),
+            url: "http://127.0.0.1:9/tok/mcp".into(),
+            enabled_tools: Some(vec!["ok".into(), "list".into()]),
+            ..Default::default()
+        }])
+        .join("\n");
+        assert!(joined.contains(r#"mcp_servers.app.enabled_tools=["ok","list"]"#));
+        let none = config_overrides(&[McpServer {
+            name: "app".into(),
+            enabled_tools: Some(Vec::new()),
+            ..Default::default()
+        }]);
+        assert!(none.contains(&"mcp_servers.app.enabled_tools=[]".to_owned()));
     }
 
     #[test]

@@ -20,15 +20,18 @@
 //! Codex has no per-tool allowlist. The app's Claude-syntax list is read
 //! for one bit: a non-empty list without `Edit`, `Write` or `NotebookEdit`
 //! runs in the read-only sandbox; anything else gets `workspace-write` (or
-//! `danger-full-access` under bypass). Rule syntax (`Bash(git diff:*)`) and
-//! `mcp__*` globs are ignored: MCP tools are auto-approved through each
-//! server's `default_tools_approval_mode`, and sandbox exceptions reach the
-//! human as approval requests.
+//! `danger-full-access` under bypass). Rule syntax (`Bash(git diff:*)`) is
+//! ignored and sandbox exceptions reach the human as approval requests. The
+//! host server's `mcp__<host>__<tool>` entries become its `enabled_tools`
+//! ([`saddler_core::permission::server_tools`]), so Codex only sees the
+//! allowed tools; the host server refuses the rest too. MCP tools are
+//! auto-approved through each server's `default_tools_approval_mode`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use saddler_core::permission::server_tools;
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, Flags, McpServerStatus, PermissionMode,
     ProviderError, TurnContext, TurnRequest, TurnResult, standing_in_user_prompt,
@@ -534,7 +537,7 @@ pub fn elapsed_ms(started: Instant) -> i64 {
         .max(1)
 }
 
-/// The host MCP (required) and the extra servers.
+/// The host MCP (required, scoped to the allowlist) and the extra servers.
 pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
     let mut out = Vec::new();
     if let Some(h) = req
@@ -542,10 +545,13 @@ pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
         .as_ref()
         .filter(|h| !h.url.is_empty() && !h.name.trim().is_empty())
     {
+        let name = h.name.trim();
         out.push(McpServer {
-            name: h.name.trim().into(),
+            name: name.into(),
             url: h.url.clone(),
             required: true,
+            enabled_tools: server_tools(name, req.allowed_tools.as_deref())
+                .map(|t| t.into_iter().collect()),
             ..Default::default()
         });
     }
@@ -562,6 +568,7 @@ pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
             env: u.env.clone(),
             http_headers: u.headers.clone(),
             required: false,
+            enabled_tools: None,
         });
     }
     out
@@ -932,5 +939,19 @@ mod tests {
         let got = mcp_servers_for(&r);
         let names: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.required)).collect();
         assert_eq!(names, [("app", true), ("linear", false)]);
+        assert!(got.iter().all(|s| s.enabled_tools.is_none()));
+        let scoped = mcp_servers_for(&TurnRequest {
+            allowed_tools: Some(vec![
+                "Read".into(),
+                "mcp__app__ok".into(),
+                "mcp__linear__x".into(),
+            ]),
+            ..r
+        });
+        assert_eq!(scoped[0].enabled_tools, Some(vec!["ok".to_owned()]));
+        assert_eq!(
+            scoped[1].enabled_tools, None,
+            "only the host server is scoped"
+        );
     }
 }

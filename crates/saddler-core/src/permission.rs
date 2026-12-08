@@ -3,6 +3,8 @@
 //! prompt tool, Codex approvals, ACP permission requests, the compatible
 //! Bash gate).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,6 +17,22 @@ pub fn prompt_tool(server: &str) -> String {
 
 /// The bare name of the permission prompt tool on the host MCP server.
 pub const PROMPT_TOOL_NAME: &str = "permission_request";
+
+/// The bare tool names a turn's allowlist
+/// ([`crate::TurnRequest::allowed_tools`]) grants on the MCP server `server`:
+/// its `mcp__<server>__<tool>` entries. `None` stays unrestricted; `Some` is
+/// always a (possibly empty) restriction. Every harness gates the host
+/// server's tools with this one rule.
+pub fn server_tools(server: &str, allowed_tools: Option<&[String]>) -> Option<BTreeSet<String>> {
+    let prefix = format!("mcp__{server}__");
+    allowed_tools.map(|a| {
+        a.iter()
+            .filter_map(|t| t.strip_prefix(&prefix))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+}
 
 /// How tool permission prompts are handled for a turn. Defaults to `Deny`
 /// (fail closed).
@@ -142,6 +160,30 @@ fn truncate_line(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_tools_scopes() {
+        let allowed = [
+            "Read",
+            "mcp__app__list_findings",
+            "mcp__app__list_skills",
+            "mcp__other__done",
+        ]
+        .map(String::from);
+        assert_eq!(
+            server_tools("app", Some(&allowed)),
+            Some(BTreeSet::from([
+                "list_findings".into(),
+                "list_skills".into()
+            ]))
+        );
+        assert_eq!(server_tools("app", None), None);
+        assert_eq!(
+            server_tools("app", Some(&["Read".into(), "mcp__app__".into()])),
+            Some(BTreeSet::new()),
+            "no mcp__app__ names: scope to nothing, not unrestricted"
+        );
+    }
 
     #[test]
     fn labels() {
