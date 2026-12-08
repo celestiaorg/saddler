@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
-    AgentEvent, ErrorKind, HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision,
-    PermissionMode, PermissionRequest, Provider, TurnContext, TurnRequest, TurnResult, UserImage,
+    AgentEvent, ErrorKind, HostMcp, OutputSchema, PermissionAbandoned, PermissionAsker,
+    PermissionDecision, PermissionMode, PermissionRequest, Provider, TurnContext, TurnRequest,
+    TurnResult, UserImage,
 };
 use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent, find_binary};
 use tokio_util::sync::CancellationToken;
@@ -464,6 +465,32 @@ next; echo 'panic: boom' >&2; exit 1
     );
     assert_eq!(err.partial.stderr, "panic: boom");
     assert!(rec.take().iter().all(|e| e.kind() != "result"));
+}
+
+/// ACP has no schema option, so a schema turn fails before the agent spawns.
+#[tokio::test]
+async fn output_schema_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = fake(dir.path(), CAPS, "while next; do :; done\n");
+    let req = TurnRequest {
+        prompt: "x".into(),
+        cwd: dir.path().into(),
+        output_schema: Some(OutputSchema::default()),
+        ..Default::default()
+    };
+    let err = p
+        .run_turn(req, cx(&EventRecorder::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (
+            ErrorKind::Unavailable,
+            "OpenCode does not support structured output (output_schema)"
+        )
+    );
+    assert!(!p.caps().structured_output);
+    assert!(logged(dir.path()).is_empty(), "spawned the agent");
 }
 
 #[tokio::test]

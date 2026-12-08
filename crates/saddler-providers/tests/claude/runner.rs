@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
-    AgentEvent, ErrorKind, HostMcp, Provider, ProviderError, Steer, SteerInbox, TurnContext,
-    TurnRequest, TurnResult, UserImage,
+    AgentEvent, ErrorKind, HostMcp, OutputSchema, Provider, ProviderError, Steer, SteerInbox,
+    TurnContext, TurnRequest, TurnResult, UserImage,
 };
 use saddler_providers::claude::input::user_message_line;
 use saddler_providers::claude::{ClaudeConfig, ClaudeProvider};
@@ -506,4 +506,53 @@ async fn no_result_errors() {
         err.message,
         r#"start claude: exec: "saddler-no-such-claude": executable file not found in $PATH"#
     );
+}
+
+/// `--json-schema` carries the schema; the result frame's
+/// `structured_output` (captured from Claude Code 2.1.322) becomes the
+/// result's.
+#[tokio::test]
+async fn structured_output_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let argv = dir.path().join("argv.txt");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude/structured_output.jsonl");
+    let body = format!(
+        r#"for a in "$@"; do printf '%s\n' "$a"; done > '{}'
+cat '{}'
+"#,
+        argv.display(),
+        fixture.display()
+    );
+    let bin = fake(dir.path(), &body);
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+    });
+    let r = TurnRequest {
+        output_schema: Some(OutputSchema {
+            name: "sum".into(),
+            schema: schema.clone(),
+        }),
+        ..req("2+3?", dir.path())
+    };
+    let (turn, cx) = Turn::new(false);
+    let res = run(&provider(&bin), r, cx, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.structured_output,
+        Some(serde_json::json!({"answer": 5}))
+    );
+    let args = std::fs::read_to_string(&argv).unwrap();
+    assert!(
+        args.contains(&format!("\n--json-schema\n{schema}\n")),
+        "{args}"
+    );
+    let end = turn.rec.take().into_iter().find_map(|e| match e {
+        AgentEvent::TurnEnd(r) => Some(r),
+        _ => None,
+    });
+    assert_eq!(end.unwrap().structured_output, res.structured_output);
 }

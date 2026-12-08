@@ -44,6 +44,8 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
+    // simplify: sdk.v1 `SendOptions.output_schema` needs cursor-sdk 1.5.6+;
+    // wire it when PINNED_SDK_VERSION moves past that.
     structured_output: false,
 };
 
@@ -322,6 +324,7 @@ impl Provider for CursorProvider {
         req: TurnRequest,
         mut cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
+        CAPS.check(&req, self.label())?;
         let first = self.run_once(&req, &mut cx).await.map_err(unavailable)?;
         let fail = match first {
             Ok(r) => return Ok(r),

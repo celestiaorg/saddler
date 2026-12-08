@@ -286,6 +286,7 @@ impl Provider for AcpProvider {
         req: TurnRequest,
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
+        CAPS.check(&req, self.label())?;
         let a = &self.cfg.agent;
         let unavailable = |e: String| ProviderError::new(ErrorKind::Unavailable, e);
         let bin = self.locate().map_err(unavailable)?;

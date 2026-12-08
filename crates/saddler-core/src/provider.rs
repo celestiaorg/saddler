@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::catalog::ModelChoice;
-use crate::error::ProviderError;
+use crate::error::{ErrorKind, ProviderError};
 use crate::event::TurnResult;
 use crate::turn::{TurnContext, TurnRequest};
 
@@ -132,6 +132,20 @@ pub struct ProviderCaps {
     pub structured_output: bool,
 }
 
+impl ProviderCaps {
+    /// Fails a request that needs a capability `label` lacks, so it is not
+    /// silently ignored. Call first in [`Provider::run_turn`].
+    pub fn check(&self, req: &TurnRequest, label: &str) -> Result<(), ProviderError> {
+        if req.output_schema.is_some() && !self.structured_output {
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                format!("{label} does not support structured output (output_schema)"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionRoute {
     /// The app's MCP server serves [`crate::permission::prompt_tool`] and the
@@ -210,4 +224,43 @@ pub struct ProviderStatus {
     pub login_hint: String,
     /// A user-facing reason when not ready.
     pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::OutputSchema;
+
+    #[test]
+    fn check_rejects_an_unenforced_schema() {
+        let caps = ProviderCaps {
+            permission: PermissionRoute::None,
+            steer: SteerSupport::None,
+            history: HistoryMode::Native,
+            tool_transport: ToolTransport::Mcp,
+            native_fork: false,
+            images: false,
+            can_disable_tools: false,
+            max_turns: false,
+            partials: false,
+            user_mcp: McpTransports::default(),
+            structured_output: false,
+        };
+        let schema = TurnRequest {
+            output_schema: Some(OutputSchema::default()),
+            ..Default::default()
+        };
+        assert!(caps.check(&TurnRequest::default(), "X").is_ok());
+        let err = caps.check(&schema, "X").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unavailable);
+        assert_eq!(
+            err.message,
+            "X does not support structured output (output_schema)"
+        );
+        let on = ProviderCaps {
+            structured_output: true,
+            ..caps
+        };
+        assert!(on.check(&schema, "X").is_ok());
+    }
 }

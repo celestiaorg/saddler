@@ -104,7 +104,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
-    structured_output: false,
+    structured_output: true,
 };
 
 impl CodexProvider {
@@ -234,6 +234,7 @@ impl Provider for CodexProvider {
         req: TurnRequest,
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
+        CAPS.check(&req, self.label())?;
         let bin = locate::locate(&self.cfg.bin)
             .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
         let env = self.cfg.probe_env();

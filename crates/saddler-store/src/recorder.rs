@@ -4,6 +4,11 @@
 //! thinking, text and tool_use blocks accrue into an assistant message;
 //! tool_result blocks accrue into a following user message. A tool result
 //! closes the current step and the next assistant block opens a new message.
+//!
+//! A turn's `structured_output` is stored as a plain `text` block holding the
+//! JSON unless the last text already is that JSON (Codex, Cursor), so the
+//! answer survives in the transcript (Claude delivers it through a tool call)
+//! and every [`HistorySource`] consumer replays it as ordinary assistant text.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -60,6 +65,8 @@ struct State {
     last_fallback_to: String,
     /// Provider frame uuid → messages written under it.
     uuid_msgs: HashMap<String, Vec<String>>,
+    /// The latest top-level assistant text.
+    last_text: String,
 }
 
 impl Recorder {
@@ -167,6 +174,9 @@ impl State {
                 self.ensure(Role::Assistant);
                 self.note_uuid(&uuid);
                 self.append(ContentBlock::text(&text).with_parent(&parent));
+                if parent.is_empty() {
+                    self.last_text = text;
+                }
             }
             AgentEvent::ThinkingTokens {
                 tokens,
@@ -293,6 +303,16 @@ impl State {
             }
             AgentEvent::TurnEnd(r) => {
                 self.set_ref(r.session_id);
+                let last = std::mem::take(&mut self.last_text);
+                if let Some(v) = r.structured_output.filter(|v| {
+                    serde_json::from_str::<serde_json::Value>(&last)
+                        .ok()
+                        .as_ref()
+                        != Some(v)
+                }) {
+                    self.ensure(Role::Assistant);
+                    self.append(ContentBlock::text(&v.to_string()));
+                }
                 let status = if r.is_error {
                     StreamStatus::Error
                 } else {
@@ -714,6 +734,54 @@ mod tests {
             ]
         );
         assert_eq!(t[1].model, "m2");
+    }
+
+    /// Claude answers through a tool call, so the JSON lands as a text block;
+    /// Codex's last text already is the JSON, so nothing is added.
+    #[tokio::test]
+    async fn structured_output_lands_as_text_once() {
+        let answer = serde_json::json!({"answer": 5});
+        let end = || {
+            AgentEvent::TurnEnd(TurnResult {
+                structured_output: Some(answer.clone()),
+                ..Default::default()
+            })
+        };
+        let texts = |t: &[Message]| -> Vec<String> {
+            t.iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|b| b.as_text())
+                .map(|p| p.text)
+                .collect()
+        };
+
+        let (store, s) = setup().await;
+        record(
+            &store,
+            &s.id,
+            vec![text("Adding.", "u1"), step("t"), result("t"), end()],
+        )
+        .await
+        .unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (Role::Assistant, vec!["text", "tool_use"]),
+                (Role::User, vec!["tool_result"]),
+                (Role::Assistant, vec!["text"]),
+            ]
+        );
+        assert_eq!(texts(&t), ["go", "Adding.", r#"{"answer":5}"#]);
+        assert_eq!(t[3].stream_status, StreamStatus::Complete);
+
+        let (store, s) = setup().await;
+        record(&store, &s.id, vec![text("{ \"answer\": 5 }", "u1"), end()])
+            .await
+            .unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(texts(&t), ["go", "{ \"answer\": 5 }"]);
     }
 
     #[tokio::test]

@@ -65,3 +65,33 @@ async fn live_status_and_file_edit() {
         "cwd must not contain .codex/"
     );
 }
+
+#[tokio::test]
+async fn live_structured_output() {
+    if !crate::support::live("codex") {
+        eprintln!("skipped: set SADDLER_LIVE=1 with codex installed");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let p = CodexProvider::new(CodexConfig {
+        home: home.path().into(),
+        ..Default::default()
+    });
+    let wt = tempfile::tempdir().unwrap();
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let req = TurnRequest {
+        cwd: wt.path().into(),
+        prompt: "What is 2+3? Do not run any tools.".into(),
+        output_schema: Some(crate::support::sum_schema()),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(180), p.run_turn(req, cx))
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}\nstderr: {}", e.partial.stderr));
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        res.structured_output,
+        Some(serde_json::json!({"answer": 5}))
+    );
+}
