@@ -105,7 +105,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         http: true,
         stdio: true,
     },
-    structured_output: false,
+    structured_output: true,
 };
 
 impl ClaudeProvider {
@@ -196,6 +196,7 @@ impl Provider for ClaudeProvider {
         req: TurnRequest,
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
+        CAPS.check(&req, self.label())?;
         runner::run(&self.cfg, req, cx).await
     }
 

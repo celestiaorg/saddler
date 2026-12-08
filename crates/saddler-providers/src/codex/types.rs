@@ -2,6 +2,7 @@
 //! app-server's expected shape.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 fn is_false(b: &bool) -> bool {
@@ -187,6 +188,9 @@ pub struct TurnStartParams {
     pub service_tier: String,
     #[serde(rename = "collaborationMode", skip_serializing_if = "Option::is_none")]
     pub collaboration: Option<Box<RawValue>>,
+    /// Constrains the turn's final agent message to this JSON Schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 /// `turn/steer` params.

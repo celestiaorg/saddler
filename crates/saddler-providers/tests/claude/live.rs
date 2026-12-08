@@ -47,3 +47,32 @@ async fn live_status_and_one_shot() {
     assert_eq!(kinds.first(), Some(&"init"), "{kinds:?}");
     assert_eq!(kinds.last(), Some(&"result"), "{kinds:?}");
 }
+
+#[tokio::test]
+async fn live_structured_output() {
+    if !crate::support::live("claude") {
+        eprintln!("skipped: set SADDLER_LIVE=1 with claude installed");
+        return;
+    }
+    let p = ClaudeProvider::new(ClaudeConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let req = TurnRequest {
+        prompt: "What is 2+3?".into(),
+        model: "haiku".into(),
+        tools: Some(String::new()),
+        skip_thinking: true,
+        cwd: dir.path().into(),
+        output_schema: Some(crate::support::sum_schema()),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(120), p.run_turn(req, cx))
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}\nstderr: {}", e.partial.stderr));
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        res.structured_output,
+        Some(serde_json::json!({"answer": 5}))
+    );
+}

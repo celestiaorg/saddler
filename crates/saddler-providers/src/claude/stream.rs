@@ -9,7 +9,8 @@
 //! - `assistant`: message.content[] with text, thinking, tool_use and
 //!   fallback blocks
 //! - `user`: message.content[] with tool_result blocks
-//! - `result`: success carries `result`; error subtypes have none
+//! - `result`: success carries `result` (and `structured_output` under
+//!   `--json-schema`); error subtypes have none
 //! - `stream_event`: `--include-partial-messages` deltas
 //!
 //! Lines carrying `parent_tool_use_id` belong to a Task subagent multiplexed
@@ -31,6 +32,7 @@ use saddler_core::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 /// A line that is not valid JSON for its type's shape.
@@ -814,6 +816,7 @@ fn parse_result(line: &str) -> Result<Vec<AgentEvent>, ParseError> {
         deferred_tool_use: Option<Box<RawValue>>,
         #[serde(deserialize_with = "nd")]
         origin: Origin,
+        structured_output: Option<Value>,
     }
     #[derive(Default, Deserialize)]
     #[serde(default)]
@@ -882,6 +885,7 @@ fn parse_result(line: &str) -> Result<Vec<AgentEvent>, ParseError> {
     }
     if r.subtype == "success" {
         r.text = m.result;
+        r.structured_output = m.structured_output;
     } else {
         // Any non-success subtype is an error even without is_error, so the
         // app never advances on a failed turn. Keep whatever message the

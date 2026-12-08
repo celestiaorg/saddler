@@ -28,3 +28,17 @@ pub fn live(bin: &str) -> bool {
     std::env::var("SADDLER_LIVE").is_ok_and(|v| v == "1")
         && saddler_providers::discover::find_binary(bin).is_some()
 }
+
+/// A strict schema both Claude and OpenAI accept, answered `{"answer":5}`
+/// for "2+3".
+pub fn sum_schema() -> saddler_core::OutputSchema {
+    saddler_core::OutputSchema {
+        name: "sum".into(),
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}},
+            "required": ["answer"],
+            "additionalProperties": false,
+        }),
+    }
+}

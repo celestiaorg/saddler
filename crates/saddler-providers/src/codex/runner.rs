@@ -388,6 +388,7 @@ async fn consume_turn(
                 effort: req.flags.get("effort").cloned().unwrap_or_default(),
                 service_tier: service_tier_from_flags(&req.flags),
                 collaboration: None,
+                output_schema: req.output_schema.as_ref().map(|s| s.schema.clone()),
             },
         )
         .await;
@@ -494,9 +495,9 @@ async fn consume_turn(
     };
     settle_steers(steer_task).await;
 
-    let mut res = {
+    let (mut res, last_message) = {
         let st = state.lock();
-        TurnResult {
+        let res = TurnResult {
             session_id: thread_id.into(),
             subtype: "success".into(),
             text: st.final_text.clone(),
@@ -504,7 +505,8 @@ async fn consume_turn(
             usage: turn_usage(&st.usage_last, &st.usage_turn, st.context_window),
             total: st.turn_total(),
             ..Default::default()
-        }
+        };
+        (res, st.last_message.clone())
     };
     let status = done.status.to_lowercase();
     if !status.is_empty() && status != "completed" && status != "success" {
@@ -513,6 +515,8 @@ async fn consume_turn(
         if !done.error.is_empty() {
             res.text = done.error;
         }
+    } else if req.output_schema.is_some() {
+        structured_answer(&mut res, &last_message);
     }
     res.duration_ms = elapsed_ms(started);
     conn.on_notification(None);
@@ -527,6 +531,22 @@ async fn consume_turn(
     }
     emitter.finish(AgentEvent::TurnEnd(res.clone()));
     Ok(res)
+}
+
+/// Parses the schema-bound final message into `structured_output`; an answer
+/// that is not JSON fails the turn rather than passing as free text.
+pub fn structured_answer(res: &mut TurnResult, last_message: &str) {
+    match serde_json::from_str(last_message.trim()) {
+        Ok(v) => {
+            res.structured_output = Some(v);
+            res.text = last_message.to_owned();
+        }
+        Err(e) => {
+            res.is_error = true;
+            res.subtype = "error_structured_output".into();
+            res.text = format!("codex: final message is not JSON ({e}): {last_message}");
+        }
+    }
 }
 
 /// Wall time since `started`, floored at 1 ms: a 0 would skip

@@ -163,7 +163,8 @@ pub fn stream_input(req: &TurnRequest, steerable: bool) -> bool {
 ///   [--include-partial-messages] [--resume id [--fork-session]] [--model m]
 ///   [--effort e] [--thinking adaptive --thinking-display summarized]
 ///   [--append-system-prompt p] [--allowedTools …] [--disallowedTools …]
-///   [--tools …] [--max-turns n] [--mcp-config json --strict-mcp-config]
+///   [--tools …] [--max-turns n] [--json-schema s]
+///   [--mcp-config json --strict-mcp-config]
 ///   --permission-mode … [--permission-prompt-tool …]
 /// ```
 ///
@@ -245,6 +246,9 @@ pub fn build(req: &TurnRequest, stream_input: bool, deny_builtins: &[String]) ->
     }
     if req.max_turns > 0 {
         args.extend(["--max-turns".into(), req.max_turns.to_string()]);
+    }
+    if let Some(s) = &req.output_schema {
+        args.extend(["--json-schema".into(), s.schema.to_string()]);
     }
     let mcp = mcp_config_json(req);
     if !mcp.is_empty() {

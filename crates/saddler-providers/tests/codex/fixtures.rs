@@ -496,6 +496,7 @@ fn request_encodings_match_fixture() {
                 effort: "high".into(),
                 service_tier: "priority".into(),
                 collaboration: None,
+                output_schema: None,
             }),
             "turnStartMin" => enc(&TurnStartParams {
                 thread_id: "thr".into(),

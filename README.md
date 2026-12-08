@@ -92,6 +92,26 @@ disk.
 Cursor has no system prompt API, so the system prompt goes into the first
 user message of each agent.
 
+## Structured output
+
+Set `TurnRequest.output_schema` to an `OutputSchema { name, schema }` and the
+parsed answer comes back as `TurnResult.structured_output` (also on the
+`TurnEnd` event). Check `provider.caps().structured_output` first: a provider
+without it fails the turn with an `Unavailable` error instead of ignoring the
+schema.
+
+| Provider | Cap | How |
+| --- | --- | --- |
+| Claude Code | yes | `--json-schema`; the `result` frame's `structured_output`. |
+| Codex | yes | `turn/start` `outputSchema`; the last agent message is parsed as JSON. A non-JSON answer fails the turn (`error_structured_output`). |
+| Cursor | no | `sdk.v1` added `SendOptions.output_schema` in cursor-sdk 1.5.6; the pinned 1.5.0 bridge lacks it. |
+| ACP | no | `session/prompt` has no schema option. |
+
+OpenAI requires a strict schema (`additionalProperties: false`, every
+property `required`). The `Recorder` stores the answer as a `text` block
+when no assistant text already holds it, so stored transcripts and history
+rebuilds include it.
+
 ## Quick start
 
 ```sh

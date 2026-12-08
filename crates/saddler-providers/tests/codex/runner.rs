@@ -9,8 +9,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
-    AgentEvent, ErrorKind, HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision,
-    PermissionMode, PermissionRequest, Steer, SteerInbox, TurnContext, TurnRequest,
+    AgentEvent, ErrorKind, HostMcp, OutputSchema, PermissionAbandoned, PermissionAsker,
+    PermissionDecision, PermissionMode, PermissionRequest, Steer, SteerInbox, TurnContext,
+    TurnRequest,
 };
 use saddler_providers::codex::runner::{RunConfig, run};
 use saddler_providers::codex::status::{ProbeEnv, probe};
@@ -400,4 +401,60 @@ while next; do :; done
         probe(&env, &bin.to_string_lossy(), "sk").await.unwrap_err(),
         "not authenticated: run `codex login` or set an API key"
     );
+}
+
+/// `turn/start` carries `outputSchema`; the last completed agent message,
+/// not the streamed commentary before it, is the answer.
+#[tokio::test]
+async fn output_schema_parses_the_final_message() {
+    let item = |id: &str, text: &str| {
+        let p = serde_json::json!({"item": {"type": "agentMessage", "id": id, "text": text}});
+        format!(
+            "echo '{}'\n",
+            serde_json::json!({"method": "item/completed", "params": p})
+        )
+    };
+    let turn = |answer: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            "{THREAD_START}{}{}{}while next; do :; done\n",
+            item("m1", "Adding them up."),
+            item("m2", answer),
+            r#"echo '{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}'
+"#,
+        );
+        let bin = fake(dir.path(), &body);
+        let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+        let req = TurnRequest {
+            prompt: "2+3?".into(),
+            cwd: dir.path().into(),
+            output_schema: Some(OutputSchema {
+                name: "sum".into(),
+                schema: serde_json::json!({"type": "object"}),
+            }),
+            ..Default::default()
+        };
+        (dir, bin, req, cx)
+    };
+
+    let (dir, bin, req, cx) = turn(r#"{"answer":5}"#);
+    let res = run(rc(dir.path(), &bin), req, cx).await.unwrap();
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        res.structured_output,
+        Some(serde_json::json!({"answer": 5}))
+    );
+    assert_eq!(res.text, r#"{"answer":5}"#);
+    let log = logged(dir.path());
+    let start = log.iter().find(|l| l.contains("\"turn/start\"")).unwrap();
+    assert!(
+        start.contains(r#""outputSchema":{"type":"object"}"#),
+        "{start}"
+    );
+
+    let (dir, bin, req, cx) = turn("five");
+    let res = run(rc(dir.path(), &bin), req, cx).await.unwrap();
+    assert!(res.is_error);
+    assert_eq!(res.subtype, "error_structured_output");
+    assert_eq!(res.structured_output, None);
 }

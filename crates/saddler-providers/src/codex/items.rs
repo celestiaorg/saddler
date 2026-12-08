@@ -19,6 +19,8 @@ use crate::codex::types::TokenUsage;
 pub struct TurnState {
     /// Streamed agent text, or the first completed message.
     pub final_text: String,
+    /// The latest completed agent message (the schema-bound answer).
+    pub last_message: String,
     /// The latest single-request footprint (context meter).
     pub usage_last: TokenUsage,
     /// Turn tokens: thread-cumulative total minus the baseline.
@@ -168,6 +170,7 @@ pub fn item_completed(params: &str, st: &mut TurnState) -> Option<AgentEvent> {
             if st.final_text.is_empty() {
                 st.final_text.push_str(&text);
             }
+            st.last_message.clone_from(&text);
             Some(AgentEvent::Text {
                 text,
                 uuid: String::new(),
