@@ -2096,7 +2096,7 @@
     "prompt": "go",
     "model": "",
     "flags": null,
-    "systemPrompt": "You are the Maestro.",
+    "systemPrompt": "You are the orchestrator.",
     "appendSystemPrompt": "  Name the chat.  ",
     "turnAppendPrompt": "The operator is looking at PR #3.",
     "refreshStanding": false,
