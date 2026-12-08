@@ -200,6 +200,10 @@ pub struct ToolResultPayload {
     /// The PROVIDER clipped this result for size.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "null_default")]
     pub truncated: bool,
+    /// Raw JSON arguments the provider only reported on completion (Codex
+    /// MCP calls), when the `tool_use` block has none. Empty is omitted.
+    #[serde(skip_serializing_if = "String::is_empty", with = "crate::json::raw")]
+    pub input: String,
 }
 
 /// An `image` block for a user-pasted chat attachment. Path is relative to
@@ -345,8 +349,14 @@ impl ContentBlock {
                 result: result.to_owned(),
                 is_error,
                 truncated,
+                input: String::new(),
             },
         )
+    }
+
+    /// A block of any type from a serializable payload.
+    pub fn from_payload<T: Serialize>(typ: &str, payload: &T) -> Self {
+        block(typ, payload)
     }
 
     /// An image block for a chat attachment.

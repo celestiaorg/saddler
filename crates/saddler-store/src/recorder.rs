@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use saddler_core::event::COMPACT_DONE;
+use saddler_core::message::{BLOCK_TOOL_RESULT, ToolResultPayload};
 use saddler_core::{
     AgentEvent, ContentBlock, EventSink, HistorySource, Message, Role, StreamStatus,
 };
@@ -50,6 +51,8 @@ struct State {
     cur_role: Option<Role>,
     /// Provider tool-use id → the internal id minted for it.
     tool_ids: HashMap<String, String>,
+    /// Provider tool-use ids whose step carried no arguments.
+    argless: HashSet<String>,
     /// The running redacted-thinking estimate per parent ("" = parent turn).
     think_tokens: HashMap<String, i64>,
     /// The provider frame that last raised the parent-turn estimate.
@@ -203,6 +206,9 @@ impl State {
                 let internal = uuid::Uuid::now_v7().to_string();
                 if !st.id.is_empty() {
                     self.tool_ids.insert(st.id.clone(), internal.clone());
+                    if matches!(st.input.trim(), "" | "{}") {
+                        self.argless.insert(st.id.clone());
+                    }
                 }
                 self.append(ContentBlock::tool_use_nested(
                     &internal, &st.id, &st.parent, &st.name, &st.input,
@@ -217,11 +223,16 @@ impl State {
                     .filter(|s| !s.is_empty())
                     .cloned()
                     .unwrap_or_else(|| r.id.clone());
-                self.append(ContentBlock::truncated_tool_result(
-                    &internal,
-                    &r.text,
-                    r.is_error,
-                    r.truncated,
+                let late = self.argless.remove(&r.id) && !matches!(r.input.trim(), "" | "{}");
+                self.append(ContentBlock::from_payload(
+                    BLOCK_TOOL_RESULT,
+                    &ToolResultPayload {
+                        tool_use_id: internal,
+                        result: r.text,
+                        is_error: r.is_error,
+                        truncated: r.truncated,
+                        input: if late { r.input } else { String::new() },
+                    },
                 ));
             }
             AgentEvent::Compact {
@@ -493,6 +504,47 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn late_tool_args_ride_on_the_result() {
+        let (store, s) = setup().await;
+        let step = |id: &str, input: &str| {
+            AgentEvent::Step(ToolStep {
+                id: id.into(),
+                name: "mcp__app__q".into(),
+                input: input.into(),
+                ..Default::default()
+            })
+        };
+        let done = |id: &str| {
+            AgentEvent::ToolResult(ToolResultEvent {
+                id: id.into(),
+                input: r#"{"q":1}"#.into(),
+                text: "ok".into(),
+                ..Default::default()
+            })
+        };
+        record(
+            &store,
+            &s.id,
+            vec![
+                step("a", "{}"),
+                done("a"),
+                step("b", r#"{"q":1}"#),
+                done("b"),
+            ],
+        )
+        .await
+        .unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        let results: Vec<_> = t
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| b.as_tool_result())
+            .map(|r| r.input)
+            .collect();
+        assert_eq!(results, [r#"{"q":1}"#, ""]);
     }
 
     #[tokio::test]
