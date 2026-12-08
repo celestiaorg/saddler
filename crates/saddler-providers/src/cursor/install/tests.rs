@@ -12,7 +12,7 @@ fn pinned_sdk_version_in_pypi_url() {
     // The attribution anchors were validated against this release: bump the
     // pin, the anchors and this hardcode together.
     assert_eq!(
-        PINNED_SDK_VERSION, "1.5.0",
+        PINNED_SDK_VERSION, "1.5.6",
         "update this test (and the attribution anchors) deliberately when bumping"
     );
 }
@@ -86,6 +86,22 @@ fn platform_tags_match_real_filenames_exactly_once() {
     assert!(platform_tags_for("linux", "riscv64").is_err());
     let (os_tag, arch_tags) = platform_tags().expect("this platform is supported");
     assert!(!os_tag.is_empty() && !arch_tags.is_empty());
+}
+
+#[test]
+fn pinned_sha256_wins_over_pypi() {
+    let w = |name: &str, sum: &str| Wheel {
+        filename: name.into(),
+        digests: Digests { sha256: sum.into() },
+        ..Default::default()
+    };
+    for (name, sum) in PINNED_WHEEL_SHA256 {
+        assert!(name.contains(&format!("-{PINNED_SDK_VERSION}-")), "{name}");
+        assert_eq!(sum.len(), 64);
+        assert_eq!(expected_sha256(&w(name, "00")), *sum);
+    }
+    assert_eq!(expected_sha256(&w("other.whl", "AB")), "ab");
+    assert_eq!(expected_sha256(&w("other.whl", "")), "");
 }
 
 #[test]

@@ -213,6 +213,7 @@ async fn send_includes_images() {
             data: "AAAA".into(),
             mime_type: "image/png".into(),
         }],
+        None,
         |_| {},
     )
     .await
@@ -230,10 +231,25 @@ async fn send_enables_deltas() {
     let (payload, handler) = capture_send();
     let srv = serve(handler).await;
     let cl = Client::new(&srv.url, "test-token");
-    cl.send(&tok(), "agent-1", "hi", &[], |_| {}).await.unwrap();
+    cl.send(&tok(), "agent-1", "hi", &[], None, |_| {})
+        .await
+        .unwrap();
     let p = payload.lock();
     assert_eq!(p["options"]["enableDeltas"], true);
+    assert_eq!(p["options"].get("outputSchema"), None);
     assert_eq!(p["message"].get("images"), None);
+}
+
+#[tokio::test]
+async fn send_passes_output_schema() {
+    let (payload, handler) = capture_send();
+    let srv = serve(handler).await;
+    let cl = Client::new(&srv.url, "test-token");
+    let schema = serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+    cl.send(&tok(), "agent-1", "hi", &[], Some(&schema), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(payload.lock()["options"]["outputSchema"], schema);
 }
 
 #[tokio::test]
@@ -249,7 +265,9 @@ async fn send_skips_unparseable_frames_and_logs_status_errors() {
     let cl =
         Client::new(&srv.url, "").with_log(Arc::new(move |s: &str| l.lock().push(s.to_owned())));
     let mut n = 0;
-    cl.send(&tok(), "a", "x", &[], |_| n += 1).await.unwrap();
+    cl.send(&tok(), "a", "x", &[], None, |_| n += 1)
+        .await
+        .unwrap();
     assert_eq!(n, 1);
     assert_eq!(
         *logged.lock(),

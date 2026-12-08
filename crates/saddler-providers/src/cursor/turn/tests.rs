@@ -35,6 +35,7 @@ fn spec(model: &str, partials: bool) -> TurnSpec {
         model: model.into(),
         flags: Default::default(),
         include_partials: partials,
+        output_schema: None,
     }
 }
 

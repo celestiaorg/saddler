@@ -168,6 +168,7 @@ impl CursorRunner {
                 model: req.model.clone(),
                 flags: req.flags.clone(),
                 include_partials: req.include_partials,
+                output_schema: req.output_schema.as_ref().map(|s| s.schema.clone()),
             },
             Some(sink),
             &agent_id,
@@ -458,7 +459,9 @@ impl CursorRunner {
         st: &Arc<Turn>,
     ) -> Result<(), Error> {
         let res = cl
-            .send(tok, agent_id, prompt, images, |ev| st.on_event(ev))
+            .send(tok, agent_id, prompt, images, st.output_schema(), |ev| {
+                st.on_event(ev)
+            })
             .await;
         match res {
             Err(e) if e.active_run_conflict() && !tok.is_cancelled() => {
@@ -509,7 +512,9 @@ impl CursorRunner {
                     Ok(()) => {
                         st.clear_steer_target();
                         let res = cl
-                            .send(ctx, agent_id, prompt, images, |ev| st.on_event(ev))
+                            .send(ctx, agent_id, prompt, images, st.output_schema(), |ev| {
+                                st.on_event(ev)
+                            })
                             .await;
                         // Observe EOF is not proof the store cleared activeRunId.
                         match res {
@@ -568,8 +573,10 @@ impl CursorRunner {
             Ok(Ok(_)) => {}
         }
         st.clear_steer_target();
-        cl.send(ctx, agent_id, prompt, images, |ev| st.on_event(ev))
-            .await
+        cl.send(ctx, agent_id, prompt, images, st.output_schema(), |ev| {
+            st.on_event(ev)
+        })
+        .await
     }
 
     /// Waits for an existing run to finish without emitting into this turn.

@@ -34,20 +34,31 @@ fn marker(f: &Fixture, name: &str, body: &str) {
     std::fs::write(f.data.path().join("cursor-bridge/bin").join(name), body).unwrap();
 }
 
+fn turn_req(wt: &Path) -> TurnRequest {
+    TurnRequest {
+        cwd: wt.to_path_buf(),
+        model: "composer-2.5".into(),
+        prompt: "go".into(),
+        ..Default::default()
+    }
+}
+
+async fn turn_with(
+    p: &CursorProvider,
+    req: TurnRequest,
+    cancel: CancellationToken,
+) -> (Result<TurnResult, ProviderError>, Vec<AgentEvent>) {
+    let rec = Rec::default();
+    let res = p.run_turn(req, TurnContext::new(cancel, rec.sink())).await;
+    (res, rec.all())
+}
+
 async fn turn(
     p: &CursorProvider,
     wt: &Path,
     cancel: CancellationToken,
 ) -> (Result<TurnResult, ProviderError>, Vec<AgentEvent>) {
-    let rec = Rec::default();
-    let req = TurnRequest {
-        cwd: wt.to_path_buf(),
-        model: "composer-2.5".into(),
-        prompt: "go".into(),
-        ..Default::default()
-    };
-    let res = p.run_turn(req, TurnContext::new(cancel, rec.sink())).await;
-    (res, rec.all())
+    turn_with(p, turn_req(wt), cancel).await
 }
 
 #[test]
@@ -169,6 +180,49 @@ async fn run_turn_through_the_pool() {
     drop(p);
     f.p.shutdown().await;
     assert!(f.p.pool.state.lock().await.entries.is_empty());
+}
+
+/// The schema rides SendOptions.outputSchema; RunResult.structuredOutput
+/// becomes the turn's structured output, and a finished run without one
+/// (reply did not match) fails the turn.
+#[tokio::test]
+async fn structured_output_through_the_bridge() {
+    let f = fixture(true, "sk-test");
+    let wt = tempfile::tempdir().unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+    });
+    let req = || TurnRequest {
+        output_schema: Some(saddler_core::OutputSchema {
+            name: "answer".into(),
+            schema: schema.clone(),
+        }),
+        ..turn_req(wt.path())
+    };
+    let want = serde_json::json!({ "schema": schema });
+
+    let (res, evs) = turn_with(&f.p, req(), CancellationToken::new()).await;
+    let r = res.unwrap();
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(r.structured_output.as_ref(), Some(&want));
+    let end = evs.iter().find_map(|e| match e {
+        AgentEvent::TurnEnd(r) => Some(r),
+        _ => None,
+    });
+    assert_eq!(end.and_then(|r| r.structured_output.as_ref()), Some(&want));
+
+    let (res, _) = turn(&f.p, wt.path(), CancellationToken::new()).await;
+    assert_eq!(res.unwrap().structured_output, None);
+
+    marker(&f, "send-mode", "nomatch");
+    let (res, _) = turn_with(&f.p, req(), CancellationToken::new()).await;
+    let r = res.unwrap();
+    assert!(r.is_error);
+    assert_eq!(r.subtype, "error_structured_output");
+    assert_eq!(r.structured_output, None);
+    f.p.shutdown().await;
 }
 
 /// A bridge whose port dies before anything streamed (CreateAgent refused)

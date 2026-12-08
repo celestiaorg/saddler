@@ -79,7 +79,8 @@ bridge in this order:
 2. `$CURSOR_SDK_BRIDGE_BIN`, Cursor's documented override. A standalone
    `cursor/sdk-bridge` release binary works here.
 3. `<install_dir>/cursor-bridge`, written by `CursorProvider::install`. It
-   downloads the pinned `cursor-sdk` wheel from PyPI and checks its sha256.
+   downloads the pinned `cursor-sdk` wheel (1.5.6) from PyPI and checks it
+   against the sha256 recorded at pin time.
 
 The `install_dir` bridge is always patched so that `attribute_commits` and
 `attribute_prs` switch Cursor's commit and PR attribution trailers (off by
@@ -137,7 +138,7 @@ schema.
 | --- | --- | --- |
 | Claude Code | yes | `--json-schema`; the `result` frame's `structured_output`. |
 | Codex | yes | `turn/start` `outputSchema`; the last agent message is parsed as JSON. A non-JSON answer fails the turn (`error_structured_output`). |
-| Cursor | no | `sdk.v1` added `SendOptions.output_schema` in cursor-sdk 1.5.6; the pinned 1.5.0 bridge lacks it. |
+| Cursor | yes | `sdk.v1` `SendOptions.output_schema`; the run result's `structured_output`. A finished run without one (the reply did not match) fails the turn (`error_structured_output`). Needs a cursor-sdk 1.5.6+ bridge. |
 | ACP | no | `session/prompt` has no schema option. |
 | OpenAI-compatible | yes | Strict `json_schema` (Responses `text.format`, Chat Completions `response_format`); the final reply is parsed as JSON. |
 

@@ -230,6 +230,7 @@ async fn run_with_inline_mcp_smoke() {
             &agent,
             "Call the magic_number tool and reply with only the number it returns. Do not use the shell.",
             &[],
+            None,
             |ev| {
                 if let Some(r) = ev.result.and_then(|r| r.result) {
                     last = Some(r);

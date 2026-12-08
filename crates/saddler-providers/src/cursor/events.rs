@@ -468,6 +468,9 @@ pub struct RunResult {
     #[serde(deserialize_with = "flex_int")]
     pub duration_ms: i64,
     pub usage: Option<TokenUsage>,
+    /// Set when the run had `SendOptions.output_schema` and the reply
+    /// matched it.
+    pub structured_output: Option<serde_json::Value>,
 }
 
 /// The terminal failure detail.
