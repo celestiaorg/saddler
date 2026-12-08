@@ -3,6 +3,8 @@
 //! apps never compare provider ids. Each provider takes its own config
 //! struct at construction; nothing here reads app settings.
 
+use std::path::Path;
+
 use crate::catalog::ModelChoice;
 use crate::error::ProviderError;
 use crate::event::TurnResult;
@@ -83,6 +85,12 @@ pub trait Provider: Send + Sync + 'static {
             name: name.to_owned(),
             input: input.to_owned(),
         }
+    }
+
+    /// A working directory is going away: drop pooled processes and
+    /// provider-side state bound to it.
+    async fn release_cwd(&self, _cwd: &Path) -> Result<(), ProviderError> {
+        Ok(())
     }
 
     /// Stops pooled processes.

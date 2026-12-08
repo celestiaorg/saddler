@@ -1,8 +1,8 @@
 # saddler
 
 saddler is a Rust SDK for apps that drive local coding agents. It runs Claude
-Code, Codex, ACP agents (OpenCode, Antigravity, Grok) and OpenAI-compatible
-endpoints behind one `Provider` trait. It also serves the app's own tools to
+Code, Codex, Cursor, ACP agents (OpenCode, Antigravity, Grok) and
+OpenAI-compatible endpoints behind one `Provider` trait. It also serves the app's own tools to
 those agents over MCP, limits each turn to an allowlist of tools, streams
 normalized events, and stores session transcripts. Apps keep their own UI,
 prompts, tools and domain storage.
@@ -12,7 +12,7 @@ prompts, tools and domain storage.
 | Crate | What it holds |
 |---|---|
 | `saddler-core` | Types and traits, no I/O: `Provider`, `TurnRequest`, `TurnContext`, `AgentEvent`, `EventSink`, `ToolHost`, `PermissionAsker`, `HistorySource`, `Message`/`ContentBlock`. |
-| `saddler-providers` | The harnesses: `claude`, `codex`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
+| `saddler-providers` | The harnesses: `claude`, `codex`, `cursor`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
 | `saddler-mcp` | An MCP server on 127.0.0.1 that serves an app's `ToolHost` to harnesses, with an allowlist for each turn and permission routing. |
 | `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite` and `memory` engines, and a conformance suite. |
 | `examples/minimal` | One turn with a real harness, one custom tool and a memory store. |
@@ -21,7 +21,7 @@ prompts, tools and domain storage.
 
 ```
             TurnRequest + TurnContext
- app ───────────────────────────────────────▶ Provider (claude/codex/acp/compatible)
+ app ───────────────────────────────────────▶ Provider (claude/codex/cursor/acp/compatible)
   │                                               │ spawns the CLI, parses its stream
   │                                               ▼
   │                                           AgentEvent ──▶ EventSink
@@ -35,7 +35,7 @@ prompts, tools and domain storage.
 ```
 
 - **Events.** A provider turns the harness's output (stream-json, the Codex
-  app-server, ACP) into `AgentEvent`s and emits them to `cx.sink` in order.
+  app-server, the Cursor bridge's run stream, ACP) into `AgentEvent`s and emits them to `cx.sink` in order.
   The sink can be any `Fn(AgentEvent)`. `saddler_store::Recorder` is a sink
   that writes events into a `SessionStore` as messages and blocks. The app
   writes the user message itself, then calls `Recorder::finish` after the
@@ -52,17 +52,45 @@ prompts, tools and domain storage.
   - Claude passes the list through as `--allowedTools`, and denies the edit
     builtins plus a fixed set of unsafe builtins.
   - Codex picks a read-only sandbox when the list is read-only.
+  - Cursor has no per-run allowlist. A list without Edit/Write/NotebookEdit
+    runs Cursor's plan mode; the MCP server still enforces the host tools.
   - ACP pre-approves matching permission requests.
   - `compatible` exposes only the listed tools.
 
   Anything not on the list follows `permission_mode`. The default, `Deny`,
   refuses it. `Ask` sends the request to the `PermissionAsker`.
-- **History.** Claude, Codex and ACP keep the conversation themselves; store
+- **History.** Claude, Codex, Cursor and ACP keep the conversation themselves; store
   the `TurnResult.session_id` and pass it back as `resume_session`.
   `compatible` rebuilds input from the transcript each turn, so give it
   `cx.history = Some(Arc::new(StoreHistory(store)))`. It also runs tools in
   the same process through `cx.tools` instead of over MCP. Check
   `provider.caps()` instead of comparing provider ids.
+- **Pooled processes.** Cursor keeps one bridge process per working
+  directory. Call `provider.release_cwd(dir)` before deleting a directory and
+  `provider.shutdown()` on exit.
+
+## Cursor
+
+The `cursor` provider drives Cursor through the `cursor-sdk` bridge, a local
+Connect server that ships inside Cursor's Python SDK wheel. It finds the
+bridge in this order:
+
+1. `CursorConfig::bridge_path`, a launcher or bridge root.
+2. `$CURSOR_SDK_BRIDGE_BIN`, Cursor's documented override. A standalone
+   `cursor/sdk-bridge` release binary works here.
+3. `<install_dir>/cursor-bridge`, written by `CursorProvider::install`. It
+   downloads the pinned `cursor-sdk` wheel from PyPI and checks its sha256.
+
+`CursorConfig::patch_sdk` patches the installed SDK bundle. With the patch,
+`attribute_commits` and `attribute_prs` control Cursor's attribution
+trailers, `getAgentSkills` returns no skills, and compaction summaries
+stream as `AgentEvent::Compact`. The patch matches the pinned wheel's
+minified code, so it only applies to the `install_dir` bridge. Bridges from
+steps 1 and 2 run unpatched, with Cursor's defaults: attribution trailers on
+and skills loaded from disk.
+
+Cursor has no system prompt API, so the system prompt goes into the first
+user message of each agent.
 
 ## Quick start
 
@@ -163,8 +191,8 @@ Code calls it through `--permission-prompt-tool`. For Codex and ACP, also set
 
 | Crate | Feature | Default | Enables |
 |---|---|---|---|
-| `saddler-providers` | `claude`, `codex`, `acp`, `compatible` | all | each harness |
-| `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript`, `CodexProvider::remember_models` |
+| `saddler-providers` | `claude`, `codex`, `cursor`, `acp`, `compatible` | all | each harness |
+| `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript`, `CodexProvider::remember_models`, `CursorProvider::remember_models` |
 | `saddler-store` | `sqlite` | yes | `sqlite::SqliteStore` (bundled SQLite) |
 | `saddler-store` | `memory` | no | `memory::MemoryStore` |
 | `saddler-store` | `conformance` | no | `conformance::run` |
@@ -180,6 +208,8 @@ logged in:
 SADDLER_LIVE=1 cargo test -p saddler-providers --test claude -- live
 SADDLER_LIVE=1 cargo test -p saddler-providers --test codex -- live
 SADDLER_LIVE=1 cargo test -p saddler-providers --test acp -- live
+SADDLER_LIVE=1 CURSOR_API_KEY=... CURSOR_SDK_BRIDGE_BIN=... \
+  cargo test -p saddler-providers --test cursor -- live
 SADDLER_LIVE=1 SADDLER_COMPATIBLE_BASE_URL=... SADDLER_COMPATIBLE_MODEL=... \
   cargo test -p saddler-providers --test compatible -- live
 ```

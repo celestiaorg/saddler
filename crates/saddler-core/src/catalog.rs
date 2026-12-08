@@ -58,6 +58,7 @@ use crate::json::{is_false, is_zero};
 
 pub const PROVIDER_CLAUDE_CODE: &str = "claude-code";
 pub const PROVIDER_CODEX: &str = "codex";
+pub const PROVIDER_CURSOR: &str = "cursor";
 
 /// A model selection: which provider runs the turn and which of its models.
 /// Stored as `provider/id`. Ids may contain `/`: [`parse_model_ref`] splits

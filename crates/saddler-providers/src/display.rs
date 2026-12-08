@@ -14,6 +14,34 @@ pub fn summarize_display_input(provider: &dyn Provider, name: &str, input: &str)
     summarize_tool_input(&d.name, &d.input)
 }
 
+/// Cursor and Codex tool names in the common vocabulary; unknown names pass
+/// through, so a tool added after this build renders with its raw name.
+pub fn canonical_tool(name: &str) -> &str {
+    match name {
+        "shell" => "Bash",
+        "read" => "Read",
+        "edit" => "Edit",
+        "write" => "Write",
+        "glob" => "Glob",
+        "grep" => "Grep",
+        "delete" => "Delete",
+        "updateTodos" => "TodoWrite",
+        "task" => "Task",
+        "createPlan" => "CreatePlan",
+        _ => name,
+    }
+}
+
+/// The plan markdown of a Cursor `createPlan` input; empty when missing,
+/// malformed, or not yet filled in (Cursor streams a first `{"plan":""}`
+/// frame).
+pub fn create_plan_body(raw: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("plan")?.as_str().map(|p| p.trim().to_owned()))
+        .unwrap_or_default()
+}
+
 /// Claude Code renamed `Task` to `Agent` in v2.1.63; the common vocabulary
 /// keeps `Task`.
 pub fn canonical_claude_tool(name: &str) -> &str {
