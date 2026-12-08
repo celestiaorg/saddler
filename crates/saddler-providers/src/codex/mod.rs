@@ -1,0 +1,300 @@
+//! OpenAI Codex provider (`codex app-server` JSON-RPC over stdio).
+//!
+//! The allowlist translation is documented on [`runner`]. App-server is spawned
+//! per turn (the MCP URL is per turn), so there is no warm pool; thread
+//! history persists in the provider's `CODEX_HOME`.
+
+pub mod approvals;
+pub mod catalog;
+pub mod client;
+pub mod display;
+pub mod items;
+pub mod locate;
+pub mod login;
+pub mod mcp;
+mod proc;
+pub mod rpc;
+pub mod runner;
+pub mod server;
+pub mod status;
+pub mod types;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use parking_lot::Mutex;
+use saddler_core::catalog::PROVIDER_CODEX;
+use saddler_core::{
+    Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute,
+    Provider, ProviderCaps, ProviderError, ProviderStatus, SteerSupport, ToolDisplay,
+    ToolTransport, TurnContext, TurnRequest, TurnResult,
+};
+
+/// The command that logs Codex in.
+pub const LOGIN_HINT: &str = "codex login";
+
+/// How the provider finds its binary, home and credentials.
+#[derive(Debug, Clone, Default)]
+pub struct CodexConfig {
+    /// The native `codex` binary; empty = found by [`locate::locate`].
+    pub bin: String,
+    /// The `CODEX_HOME` this provider owns (auth, threads, project trust);
+    /// empty = `<temp>/saddler-codex-home`. Use a durable dir so threads
+    /// resume across restarts. `~/.codex` is only ever read (auth seed).
+    pub home: PathBuf,
+    /// `CODEX_API_KEY`; empty = the ChatGPT login, seeded from
+    /// `seed_auth_from` or a browser sign-in ([`CodexProvider::start_login`]).
+    pub api_key: String,
+    /// The machine login copied into `home`; `None` = `~/.codex/auth.json`.
+    pub seed_auth_from: Option<PathBuf>,
+    /// `sandbox_workspace_write.network_access` on writable turns.
+    pub network_access: bool,
+    /// Extra environment for every spawned app-server.
+    pub env: BTreeMap<String, String>,
+    /// Environment variables spawned app-servers must not inherit (secrets),
+    /// for probes and turns; turns add [`TurnRequest::env_scrub`].
+    pub env_scrub: Vec<String>,
+    /// Extra `-c key=value` overrides for turns, e.g. [`mcp::NO_SKILLS`] and
+    /// [`mcp::NO_SUBAGENTS`] when the app serves skills or delegation itself.
+    pub config_overrides: Vec<String>,
+}
+
+impl CodexConfig {
+    fn home(&self) -> PathBuf {
+        if self.home.as_os_str().is_empty() {
+            std::env::temp_dir().join("saddler-codex-home")
+        } else {
+            self.home.clone()
+        }
+    }
+
+    fn probe_env(&self) -> status::ProbeEnv {
+        status::ProbeEnv {
+            home: self.home(),
+            cwd: std::env::temp_dir(),
+            env: self.env.clone(),
+            env_scrub: self.env_scrub.clone(),
+            seed_auth_from: self
+                .seed_auth_from
+                .clone()
+                .or_else(server::default_seed_auth_path),
+        }
+    }
+}
+
+/// The production Codex provider.
+pub struct CodexProvider {
+    cfg: CodexConfig,
+    /// The last good `model/list` (offline fallback for slot remaps).
+    last_models: Mutex<Option<Vec<types::Model>>>,
+    logins: login::Logins,
+}
+
+const CAPS: ProviderCaps = ProviderCaps {
+    permission: PermissionRoute::Callback,
+    steer: SteerSupport::Live,
+    history: HistoryMode::Native,
+    tool_transport: ToolTransport::Mcp,
+    native_fork: false,
+    images: false,
+    can_disable_tools: true,
+    max_turns: false,
+    partials: true,
+    user_mcp: McpTransports {
+        http: true,
+        stdio: true,
+    },
+};
+
+impl CodexProvider {
+    pub fn new(cfg: CodexConfig) -> Self {
+        Self {
+            cfg,
+            last_models: Mutex::default(),
+            logins: login::Logins::default(),
+        }
+    }
+
+    /// Starts a ChatGPT browser sign-in. Credentials land in the provider's
+    /// `CODEX_HOME`, never `~/.codex`.
+    pub async fn start_login(&self) -> Result<login::CodexLogin, String> {
+        let bin = locate::locate(&self.cfg.bin)?;
+        let env = self.cfg.probe_env();
+        self.logins
+            .start(server::ServerConfig {
+                bin,
+                home: env.home,
+                cwd: env.cwd,
+                env: env.env,
+                // Persist in this CODEX_HOME, independent of any global keyring config.
+                config_overrides: vec![r#"cli_auth_credentials_store="file""#.into()],
+                env_scrub: env.env_scrub,
+                ..Default::default()
+            })
+            .await
+    }
+
+    /// Waits for the sign-in and remembers the models it listed.
+    pub async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, String> {
+        let out = self.logins.wait(login_id).await?;
+        self.remember(out.models);
+        Ok(out.status)
+    }
+
+    pub async fn cancel_login(&self, login_id: &str) {
+        self.logins.cancel(login_id).await;
+    }
+
+    /// Seeds the cache a successful live list fills.
+    #[cfg(feature = "testing")]
+    pub fn remember_models(&self, models: Vec<types::Model>) {
+        self.remember(Some(models));
+    }
+
+    fn remember(&self, models: Option<Vec<types::Model>>) {
+        if models.is_some() {
+            *self.last_models.lock() = models;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for CodexProvider {
+    fn id(&self) -> &str {
+        PROVIDER_CODEX
+    }
+
+    fn label(&self) -> &str {
+        "Codex"
+    }
+
+    fn caps(&self) -> &ProviderCaps {
+        &CAPS
+    }
+
+    fn availability(&self) -> Availability {
+        match locate::locate(&self.cfg.bin) {
+            Ok(_) => Availability::Ready,
+            Err(e) => Availability::Unavailable(e),
+        }
+    }
+
+    async fn status(&self) -> ProviderStatus {
+        let bin = locate::locate(&self.cfg.bin);
+        let (st, models) = status::status(bin, &self.cfg.api_key, &self.cfg.probe_env()).await;
+        self.remember(models);
+        st
+    }
+
+    /// The live list; a failed probe is an error (keep the cache).
+    async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
+        let listed = match locate::locate(&self.cfg.bin) {
+            Ok(bin) => status::list_models(&bin, &self.cfg.api_key, &self.cfg.probe_env()).await,
+            Err(e) => Err(e),
+        };
+        match listed {
+            Ok(models) => {
+                let rows = catalog::catalog_models(&models);
+                self.remember(Some(models));
+                Ok(rows)
+            }
+            Err(e) => Err(ProviderError::new(ErrorKind::Unavailable, e)),
+        }
+    }
+
+    fn cached_models(&self) -> Vec<ModelChoice> {
+        self.last_models
+            .lock()
+            .as_deref()
+            .map(catalog::catalog_models)
+            .unwrap_or_default()
+    }
+
+    fn resolve_model(&self, model: &str, _flags: &Flags) -> String {
+        model.to_owned()
+    }
+
+    /// Codex reports its window on every usage frame
+    /// (`modelContextWindow`); nothing is known up front.
+    fn context_window(&self, _model: &str, _flags: &Flags) -> i64 {
+        0
+    }
+
+    fn model_label(&self, model: &str) -> String {
+        catalog::friendly_model_label("", model)
+    }
+
+    fn oneshot_flags(&self, _model: &str) -> Flags {
+        Flags::from([("effort".to_owned(), "low".to_owned())])
+    }
+
+    async fn run_turn(
+        &self,
+        req: TurnRequest,
+        cx: TurnContext,
+    ) -> Result<TurnResult, ProviderError> {
+        let bin = locate::locate(&self.cfg.bin)
+            .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
+        let env = self.cfg.probe_env();
+        let rc = runner::RunConfig {
+            bin,
+            api_key: self.cfg.api_key.trim().to_owned(),
+            home: env.home,
+            network_access: self.cfg.network_access,
+            env: env.env,
+            env_scrub: env.env_scrub,
+            seed_auth_from: env.seed_auth_from,
+            config_overrides: self.cfg.config_overrides.clone(),
+        };
+        runner::run(rc, req, cx).await
+    }
+
+    /// Codex persists UUIDs; `agent-` ids belong to another harness.
+    fn resume_handle_fits(&self, handle: &str) -> bool {
+        let h = handle.trim();
+        h.is_empty() || !h.starts_with("agent-")
+    }
+
+    fn display_tool(&self, name: &str, input: &str) -> ToolDisplay {
+        ToolDisplay {
+            name: display::canonical_tool(name).to_owned(),
+            input: display::tool_input(name, input),
+        }
+    }
+
+    /// Joins any sign-in so its callback listener cannot outlive the app.
+    async fn shutdown(&self) {
+        self.logins.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_and_availability() {
+        let p = CodexProvider::new(CodexConfig::default());
+        assert_eq!((p.id(), p.label()), ("codex", "Codex"));
+        assert_eq!(p.caps().permission, PermissionRoute::Callback);
+        assert_eq!(
+            p.availability() == Availability::Ready,
+            locate::locate("").is_ok()
+        );
+    }
+
+    #[test]
+    fn display_and_handles() {
+        let p = CodexProvider::new(CodexConfig::default());
+        let d = p.display_tool("shell", r#"{"command":"ls"}"#);
+        assert_eq!(
+            (d.name.as_str(), d.input.as_str()),
+            ("Bash", r#"{"command":"ls"}"#)
+        );
+        assert!(p.resume_handle_fits("019a-uuid"));
+        assert!(!p.resume_handle_fits("agent-x"));
+        assert_eq!(p.model_label("gpt-5.6-sol"), "GPT-5.6 Sol");
+        assert_eq!(p.context_window("gpt-5.6-sol", &Flags::new()), 0);
+        assert!(p.cached_models().is_empty());
+    }
+}
