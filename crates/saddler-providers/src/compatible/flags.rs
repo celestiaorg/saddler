@@ -1,9 +1,9 @@
-//! Flag dimensions onto Responses request JSON paths.
+//! Flag dimensions onto request JSON paths.
 
 use saddler_core::Flags;
 use serde_json::{Map, Value, json};
 
-use super::config::CompatibleFlagDim;
+use super::config::{CompatibleApi, CompatibleFlagDim};
 
 /// A flag value JSON cannot encode (`json: unsupported value`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -11,16 +11,18 @@ use super::config::CompatibleFlagDim;
 pub struct UnsupportedValue(pub String);
 
 /// Writes selected flag values into `dst` at each dimension's wire path.
-/// Unknown or empty wires are skipped; nested objects are created as needed.
+/// Empty wires and wires of the other API are skipped; nested objects are
+/// created as needed.
 /// Reasoning without a summary gets `summary: auto`, text without a format
 /// gets `format: {type: text}`.
 pub fn apply_flags(
     dst: &mut Map<String, Value>,
+    api: CompatibleApi,
     dims: &[CompatibleFlagDim],
     flags: &Flags,
 ) -> Result<(), UnsupportedValue> {
     for d in dims {
-        if d.wire.is_empty() {
+        if !api.accepts_wire(&d.wire) {
             continue;
         }
         let val = flags.get(&d.id).map_or("", |v| v.trim());
@@ -53,7 +55,7 @@ fn coerce_wire_value(wire: &str, val: &str) -> Result<Value, UnsupportedValue> {
             Ok(f) => Ok(f.into()),
             Err(_) => Ok(Value::String(val.into())),
         },
-        "max_output_tokens" => Ok(val
+        "max_output_tokens" | "max_tokens" | "max_completion_tokens" => Ok(val
             .parse::<i64>()
             .map_or_else(|_| Value::String(val.into()), Value::from)),
         _ => Ok(Value::String(val.into())),
@@ -110,7 +112,7 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        apply_flags(&mut dst, &dims, &flags).unwrap();
+        apply_flags(&mut dst, CompatibleApi::Responses, &dims, &flags).unwrap();
         assert_eq!(
             dst["reasoning"],
             json!({"effort": "high", "summary": "auto"})
@@ -132,7 +134,38 @@ mod tests {
             ..Default::default()
         }];
         let flags: Flags = [("t".to_owned(), "inf".to_owned())].into_iter().collect();
-        let err = apply_flags(&mut Map::new(), &dims, &flags).unwrap_err();
+        let err =
+            apply_flags(&mut Map::new(), CompatibleApi::Responses, &dims, &flags).unwrap_err();
         assert_eq!(err.to_string(), "json: unsupported value: +Inf");
+    }
+
+    #[test]
+    fn chat_wires_skip_responses_paths() {
+        let dim = |id: &str, wire: &str| CompatibleFlagDim {
+            id: id.into(),
+            wire: wire.into(),
+            ..Default::default()
+        };
+        let dims = [
+            dim("effort", "reasoning_effort"),
+            dim("max", "max_completion_tokens"),
+            dim("temp", "temperature"),
+            dim("old", "reasoning.effort"),
+        ];
+        let flags: Flags = [
+            ("effort", "low"),
+            ("max", "64"),
+            ("temp", "1"),
+            ("old", "high"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let mut dst = Map::new();
+        apply_flags(&mut dst, CompatibleApi::ChatCompletions, &dims, &flags).unwrap();
+        assert_eq!(
+            Value::Object(dst),
+            json!({"reasoning_effort": "low", "max_completion_tokens": 64, "temperature": 1.0})
+        );
     }
 }

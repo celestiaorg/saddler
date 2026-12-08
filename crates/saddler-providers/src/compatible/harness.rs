@@ -1,6 +1,6 @@
-//! The in-process agent loop over `POST /v1/responses`: rounds of model
-//! output and tool calls, read-only tools in parallel, halting tools, steers
-//! between rounds.
+//! The in-process agent loop over `POST /v1/responses` or
+//! `/v1/chat/completions`: rounds of model output and tool calls, read-only
+//! tools in parallel, halting tools, steers between rounds.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -9,16 +9,17 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use saddler_core::permission::PROMPT_TOOL_NAME;
 use saddler_core::{
-    AgentEvent, ContextUsageTracker, EventSink, HistorySource, ProviderError, TokenUsage,
-    ToolCallMeta, ToolHost, ToolOutcome, ToolResultEvent, ToolStep, TurnContext, TurnRequest,
-    TurnResult,
+    AgentEvent, ContextUsageTracker, EventSink, HistorySource, OutputSchema, ProviderError,
+    TokenUsage, ToolCallMeta, ToolHost, ToolOutcome, ToolResultEvent, ToolStep, TurnContext,
+    TurnRequest, TurnResult,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use super::chat::chat_body;
 use super::client::{Client, ClientError};
-use super::config::CompatibleProvider;
+use super::config::{CompatibleApi, CompatibleProvider};
 use super::flags::apply_flags;
 use super::history::{harness_history, harness_instructions};
 use super::sse::valid;
@@ -127,6 +128,7 @@ impl Harness<'_> {
         let mut text = String::new();
         let mut last_id = String::new();
         let mut rounds: u32 = 0;
+        let mut final_text = None;
 
         emitter.emit(AgentEvent::Init {
             session_id: req.session_id.clone(),
@@ -205,6 +207,7 @@ impl Harness<'_> {
             let steers = cx.steer.as_mut().map(|s| s.drain()).unwrap_or_default();
             if steers.is_empty() {
                 if round.calls.is_empty() {
+                    final_text = Some(round.text);
                     break;
                 }
                 continue;
@@ -227,7 +230,20 @@ impl Harness<'_> {
             }
         }
 
-        let res = self.result(&req, start, &text, usage, total, &last_id);
+        let mut res = self.result(&req, start, &text, usage, total, &last_id);
+        if req.output_schema.is_some()
+            && let Some(answer) = final_text
+        {
+            match serde_json::from_str(answer.trim()) {
+                Ok(v) => res.structured_output = Some(v),
+                Err(e) => {
+                    return Err(ProviderError::failed(format!(
+                        "structured output: the reply is not valid JSON ({e})"
+                    ))
+                    .with_partial(res));
+                }
+            }
+        }
         emitter.emit(AgentEvent::TurnEnd(res.clone()));
         Ok(res)
     }
@@ -265,26 +281,35 @@ impl Harness<'_> {
         tools: &[Tool],
         emitter: &TurnEmitter,
     ) -> Result<Round, RoundError> {
-        let body = Request {
-            model: model.into(),
-            instructions: instructions.into(),
-            input: input.to_vec(),
-            tools: tools.to_vec(),
-            tool_choice: "auto".into(),
-            stream: true,
-            store: false,
-            parallel_tool_calls: true,
-            ..Default::default()
+        let api = self.provider.api;
+        let mut body = match api {
+            CompatibleApi::Responses => serde_json::to_value(Request {
+                model: model.into(),
+                instructions: instructions.into(),
+                input: input.to_vec(),
+                tools: tools.to_vec(),
+                tool_choice: "auto".into(),
+                stream: true,
+                store: false,
+                parallel_tool_calls: true,
+                ..Default::default()
+            })
+            .map_err(|e| RoundError::Failed(e.to_string()))?,
+            CompatibleApi::ChatCompletions => chat_body(model, instructions, input, tools),
         };
-        let mut body =
-            serde_json::to_value(&body).map_err(|e| RoundError::Failed(e.to_string()))?;
+        if let Some(schema) = &req.output_schema {
+            set_output_schema(&mut body, api, schema);
+        }
         if let (Some(m), Value::Object(map)) = (self.provider.model_by_id(model), &mut body) {
-            apply_flags(map, &m.flags, &req.flags)
+            apply_flags(map, api, &m.flags, &req.flags)
                 .map_err(|e| RoundError::Failed(e.to_string()))?;
         }
         let payload = body.to_string();
 
-        let mut st = RoundState::default();
+        let mut st = RoundState {
+            label: api.label(),
+            ..Default::default()
+        };
         let streamed = self
             .client
             .stream_json(cancel, payload, &mut |ev| {
@@ -300,7 +325,7 @@ impl Harness<'_> {
             Err(ClientError::Failed(e)) => return Err(RoundError::Failed(e)),
             Ok(()) => {}
         }
-        terminal_response_error(&st.status, st.saw_completed).map_err(RoundError::Failed)?;
+        terminal_error(st.label, &st.status, st.saw_completed).map_err(RoundError::Failed)?;
         if !text.is_empty() {
             emitter.emit(AgentEvent::Text {
                 text: text.clone(),
@@ -392,16 +417,39 @@ pub fn responses_fresh_input(u: Usage) -> i64 {
 
 /// A round only counts when the response reached a terminal success state.
 pub fn terminal_response_error(status: &str, saw_completed: bool) -> Result<(), String> {
+    terminal_error(CompatibleApi::Responses.label(), status, saw_completed)
+}
+
+fn terminal_error(label: &str, status: &str, saw_completed: bool) -> Result<(), String> {
     match status {
         "failed" | "cancelled" | "canceled" | "incomplete" => {
-            return Err(format!("responses status {status}"));
+            return Err(format!("{label} status {status}"));
         }
         _ => {}
     }
     if saw_completed || status == "completed" {
         return Ok(());
     }
-    Err("responses: stream ended before completion".into())
+    Err(format!("{label}: stream ended before completion"))
+}
+
+/// Constrains the reply to `schema`: Responses `text.format`, Chat
+/// Completions `response_format`. OpenAI requires a name.
+fn set_output_schema(body: &mut Value, api: CompatibleApi, schema: &OutputSchema) {
+    let name = match schema.name.trim() {
+        "" => "output",
+        n => n,
+    };
+    match api {
+        CompatibleApi::Responses => {
+            body["text"] = json!({"format": {"type": "json_schema", "name": name,
+                "schema": schema.schema, "strict": true}});
+        }
+        CompatibleApi::ChatCompletions => {
+            body["response_format"] = json!({"type": "json_schema", "json_schema": {
+                "name": name, "schema": schema.schema, "strict": true}});
+        }
+    }
 }
 
 enum RoundError {
@@ -427,6 +475,7 @@ struct HarnessItem {
 
 #[derive(Default)]
 struct RoundState {
+    label: &'static str,
     pending: HashMap<String, FunctionCall>,
     order: Vec<String>,
     items: HashMap<String, HarnessItem>,
@@ -476,7 +525,7 @@ impl RoundState {
             } else {
                 &ev.error_message
             };
-            self.fail = Some(format!("responses: {msg}"));
+            self.fail = Some(format!("{}: {msg}", self.label));
             return;
         }
         let t = ev.r#type.as_str();

@@ -1,5 +1,6 @@
-//! The `POST {base}/v1/responses` client: streamed turns with a
-//! JSON fallback, and the status ping.
+//! The endpoint client: streamed `POST {base}/v1/responses` or
+//! `/v1/chat/completions` turns with a JSON fallback, the status ping, and
+//! `GET {base}/v1/models`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -7,8 +8,10 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio_util::sync::CancellationToken;
 
-use super::config::CompatibleProvider;
-use super::sse::{SseParser, decode_response, parse_sse};
+use super::catalog::parse_models;
+use super::chat::{ChatStream, decode_chat_completion};
+use super::config::{CompatibleApi, CompatibleModel, CompatibleProvider};
+use super::sse::{SseParser, decode_event, decode_response};
 use super::types::{Event, Request, user_text};
 
 const MAX_ERROR_BODY: usize = 1 << 20;
@@ -43,6 +46,7 @@ pub struct Client {
     pub base_url: String,
     pub api_key: String,
     pub extra_headers: BTreeMap<String, String>,
+    pub api: CompatibleApi,
     http: reqwest::Client,
 }
 
@@ -52,6 +56,7 @@ impl Client {
             base_url: p.base_url.clone(),
             api_key: p.api_key.clone(),
             extra_headers: p.extra_headers.clone(),
+            api: p.api,
             http: default_http(),
         }
     }
@@ -62,14 +67,18 @@ impl Client {
         self
     }
 
-    /// The Responses URL for this client.
+    /// The turn URL of the selected API.
     pub fn endpoint(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
-        format!("{base}/v1/responses")
+        self.url(self.api.path())
     }
 
-    /// POSTs `req` with `stream: true` and calls `emit` for each parsed event.
-    /// A JSON (non-SSE) answer is decoded into the same events.
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url.trim().trim_end_matches('/'))
+    }
+
+    /// POSTs a Responses `req` with `stream: true` and calls `emit` for each
+    /// parsed event. A JSON (non-SSE) answer is decoded into the same events.
+    /// Chat Completions bodies go through [`Client::stream_json`].
     pub async fn stream(
         &self,
         cancel: &CancellationToken,
@@ -83,7 +92,8 @@ impl Client {
         self.stream_json(cancel, body, emit).await
     }
 
-    /// POSTs a pre-built JSON body (after flag wiring) as a stream.
+    /// POSTs a pre-built JSON body (after flag wiring) to the selected API
+    /// and calls `emit` with Responses-shaped events.
     pub async fn stream_json(
         &self,
         cancel: &CancellationToken,
@@ -103,6 +113,7 @@ impl Client {
         emit: &mut (dyn FnMut(Event) + Send),
     ) -> Result<(), String> {
         let url = self.endpoint();
+        let label = self.api.label();
         let mut headers = self.headers()?;
         headers.insert(
             reqwest::header::ACCEPT,
@@ -115,7 +126,7 @@ impl Client {
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("responses POST: {}", url_error("Post", &url, &e)))?;
+            .map_err(|e| format!("{label} POST: {}", url_error("Post", &url, &e)))?;
         let status = resp.status();
         if !status.is_success() {
             let raw = read_limited(&mut resp, MAX_ERROR_BODY)
@@ -128,7 +139,7 @@ impl Client {
                 msg
             };
             return Err(format!(
-                "responses {}: {}",
+                "{label} {}: {}",
                 status_text(status),
                 clip(&msg, 800)
             ));
@@ -139,46 +150,68 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        let mut parser = SseParser::default();
+        let mut chat = ChatStream::default();
+        let api = self.api;
+        let mut on_payload = |p: &str, emit: &mut (dyn FnMut(Event) + Send)| match api {
+            CompatibleApi::Responses => decode_event(p).into_iter().for_each(&mut *emit),
+            CompatibleApi::ChatCompletions => chat.push(p, emit),
+        };
         if ct.contains("text/event-stream") {
-            let mut parser = SseParser::default();
             loop {
                 match resp.chunk().await {
-                    Ok(Some(chunk)) => parser.push(&chunk, emit),
+                    Ok(Some(chunk)) => parser.push_data(&chunk, &mut |p| on_payload(p, emit)),
                     Ok(None) => break,
                     Err(e) => return Err(err_chain(&e)),
                 }
             }
-            parser.finish(emit);
+            parser.finish_data(&mut |p| on_payload(p, emit));
+            chat.finish(emit);
             return Ok(());
         }
         let raw = read_limited(&mut resp, MAX_JSON_BODY)
             .await
-            .map_err(|e| format!("responses read: {e}"))?;
+            .map_err(|e| format!("{label} read: {e}"))?;
         if looks_like_sse(&raw) {
-            parse_sse(&raw, emit);
+            parser.push_data(&raw, &mut |p| on_payload(p, emit));
+            parser.finish_data(&mut |p| on_payload(p, emit));
+            chat.finish(emit);
             return Ok(());
         }
-        let evs = decode_response(&raw).map_err(|e| format!("responses decode: {e}"))?;
+        let evs = match api {
+            CompatibleApi::Responses => decode_response(&raw),
+            CompatibleApi::ChatCompletions => decode_chat_completion(&raw),
+        }
+        .map_err(|e| format!("{label} decode: {e}"))?;
         for ev in evs {
             emit(ev);
         }
         Ok(())
     }
 
-    /// Sends a tiny non-tool request to verify the endpoint speaks Responses.
-    /// A token-capped probe that comes back incomplete still passes.
+    /// Sends a tiny non-tool request to verify the endpoint speaks the
+    /// selected API. A token-capped probe that comes back incomplete still
+    /// passes.
     pub async fn ping(&self, model: &str) -> Result<(), String> {
         let model = model.trim();
         if model.is_empty() {
             return Err("model is required".into());
         }
-        let req = Request {
-            model: model.into(),
-            input: vec![user_text("ping")],
-            max_output_tokens: 16,
-            ..Default::default()
+        let body = match self.api {
+            CompatibleApi::Responses => serde_json::to_string(&Request {
+                model: model.into(),
+                input: vec![user_text("ping")],
+                max_output_tokens: 16,
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?,
+            CompatibleApi::ChatCompletions => serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_completion_tokens": 16,
+            })
+            .to_string(),
         };
-        let body = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let url = self.endpoint();
         let mut resp = self
             .http
@@ -202,6 +235,14 @@ impl Client {
                 msg.to_owned()
             };
             return Err(format!("{}: {}", status_text(status), clip(&msg, 800)));
+        }
+        if self.api == CompatibleApi::ChatCompletions {
+            let evs = decode_chat_completion(&raw)
+                .map_err(|_| format!("not a Chat Completions body: {}", clip(&text, 800)))?;
+            return match evs.iter().find(|e| !e.error_message.is_empty()) {
+                Some(e) => Err(e.error_message.clone()),
+                None => Ok(()),
+            };
         }
         let evs = decode_response(&raw)
             .map_err(|_| format!("not a Responses body: {}", clip(&text, 800)))?;
@@ -228,6 +269,32 @@ impl Client {
             return Err(format!("not a Responses body: {}", clip(&text, 800)));
         }
         Ok(())
+    }
+
+    /// `GET {base}/v1/models`, sorted by id. Errors read like [`Client::ping`]'s.
+    pub async fn list_models(&self) -> Result<Vec<CompatibleModel>, String> {
+        let url = self.url("/v1/models");
+        let mut resp = self
+            .http
+            .get(&url)
+            .headers(self.headers()?)
+            .timeout(PING_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| url_error("Get", &url, &e))?;
+        let status = resp.status();
+        let raw = read_limited(&mut resp, MAX_JSON_BODY)
+            .await
+            .map_err(|e| format!("models read: {e}"))?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw);
+            let msg = match text.trim() {
+                "" => status_text(status),
+                t => t.to_owned(),
+            };
+            return Err(format!("{}: {}", status_text(status), clip(&msg, 800)));
+        }
+        parse_models(&raw)
     }
 
     /// Content type, bearer key, then extra headers (which may override).

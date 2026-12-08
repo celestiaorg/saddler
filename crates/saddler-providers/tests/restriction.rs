@@ -12,7 +12,7 @@ use saddler_core::{
 };
 use saddler_mcp::{Registration, Server};
 use saddler_providers::compatible::{
-    CompatibleConfig, CompatibleHarness, CompatibleModel, CompatibleProvider,
+    CompatibleApi, CompatibleConfig, CompatibleHarness, CompatibleModel, CompatibleProvider,
 };
 use saddler_providers::{claude, codex, cursor};
 use serde_json::{Value, json};
@@ -217,17 +217,18 @@ while next; do :; done
     assert!(answered(&log, "902", "once"), "allowlisted host tool");
 }
 
-#[tokio::test]
-async fn compatible_answers_secret_with_an_error() {
-    let body = json!({"id": "resp-1", "status": "completed", "output": [
-        {"type": "function_call", "call_id": "call_1", "name": "secret", "arguments": "{}"}
-    ]})
-    .to_string();
-    let (base, seen) = http::serve(move |_, _| (200, "application/json", body.clone())).await;
+/// The model calls `secret` (outside the allowlist) over either wire API.
+async fn compatible_refuses_secret(api: CompatibleApi, body: String) {
+    let ct = match api {
+        CompatibleApi::Responses => "application/json",
+        CompatibleApi::ChatCompletions => "text/event-stream",
+    };
+    let (base, seen) = http::serve(move |_, _| (200, ct, body.clone())).await;
     let p = CompatibleHarness::new(CompatibleConfig {
         provider: CompatibleProvider {
             id: "fake".into(),
             base_url: base,
+            api,
             models: vec![CompatibleModel {
                 id: "m".into(),
                 ..Default::default()
@@ -245,12 +246,37 @@ async fn compatible_answers_secret_with_an_error() {
         ..request(None)
     };
     p.run_turn(req, cx).await.unwrap();
-    let sent = &seen.lock()[0].body;
+    let sent = &seen.lock()[0];
+    assert_eq!(sent.path, api.path());
     assert!(
-        sent.contains(r#""name":"ok""#) && !sent.contains("secret"),
-        "{sent}"
+        sent.body.contains(r#""name":"ok""#) && !sent.body.contains("secret"),
+        "{}",
+        sent.body
     );
     assert!(tools.calls().is_empty(), "secret never reaches the host");
     assert!(rec.take().iter().any(|e| matches!(e,
         AgentEvent::ToolResult(r) if r.is_error && r.text == "tool not allowed: secret")));
+}
+
+#[tokio::test]
+async fn compatible_answers_secret_with_an_error() {
+    let body = json!({"id": "resp-1", "status": "completed", "output": [
+        {"type": "function_call", "call_id": "call_1", "name": "secret", "arguments": "{}"}
+    ]})
+    .to_string();
+    compatible_refuses_secret(CompatibleApi::Responses, body).await;
+}
+
+#[tokio::test]
+async fn compatible_chat_answers_secret_with_an_error() {
+    let body = [
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0,
+            "id": "call_1", "type": "function", "function": {"name": "secret", "arguments": "{}"}}]},
+            "finish_reason": null}]}),
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ]
+    .iter()
+    .map(|c| format!("data: {c}\n\n"))
+    .collect();
+    compatible_refuses_secret(CompatibleApi::ChatCompletions, body).await;
 }
