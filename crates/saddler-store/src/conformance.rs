@@ -5,7 +5,7 @@
 use saddler_core::{ContentBlock, Message, Role, StreamStatus, TokenUsage};
 use serde_json::json;
 
-use crate::{NewMessage, NewSession, SessionStatus, SessionStore, StoreError};
+use crate::{Completion, NewMessage, NewSession, SessionStatus, SessionStore, StoreError};
 
 pub async fn run(store: &dyn SessionStore) {
     sessions(store).await;
@@ -203,17 +203,32 @@ async fn complete_with_usage(store: &dyn SessionStore) {
         cache_read_tokens: 40,
         context_window: 200_000,
     };
+    let total = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 200,
+        ..Default::default()
+    };
     store
-        .complete_message(&m.id, StreamStatus::Complete, &usage)
+        .complete_message(
+            &m.id,
+            Completion {
+                status: StreamStatus::Complete,
+                usage: usage.clone(),
+                total: total.clone(),
+                duration_ms: 1234,
+            },
+        )
         .await
         .expect("complete_message");
     let t = store.transcript(&s.id).await.unwrap();
     assert_eq!(t[0].stream_status, StreamStatus::Complete);
     assert_eq!(t[0].usage, usage);
+    assert_eq!(t[0].total, total);
+    assert_eq!(t[0].duration_ms, 1234);
     assert!(t[0].completed_at > 0);
     assert!(matches!(
         store
-            .complete_message("conf-missing", StreamStatus::Error, &usage)
+            .complete_message("conf-missing", Completion::default())
             .await,
         Err(StoreError::NotFound(..))
     ));

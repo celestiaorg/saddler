@@ -104,6 +104,29 @@ pub struct NewSession {
     pub config: Value,
 }
 
+/// How a message ended. See [`SessionStore::complete_message`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Completion {
+    pub status: StreamStatus,
+    /// The context meter's last-request footprint.
+    pub usage: TokenUsage,
+    /// Tokens billed across the turn this message ended.
+    pub total: TokenUsage,
+    /// The wall time of the turn this message ended; 0 when it did not end
+    /// one.
+    pub duration_ms: i64,
+}
+
+impl Completion {
+    /// `Complete` with no usage (a message that did not end the turn).
+    pub fn complete() -> Self {
+        Self {
+            status: StreamStatus::Complete,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewMessage {
     /// Empty mints a UUIDv7.
@@ -138,13 +161,9 @@ pub trait SessionStore: Send + Sync {
     /// Appends a block to the end of a message. An empty block id is minted;
     /// a zero `created_at` is the write time.
     async fn append_block(&self, message: &str, b: ContentBlock) -> Result<()>;
-    /// Sets the final status, usage and `completed_at`.
-    async fn complete_message(
-        &self,
-        message: &str,
-        status: StreamStatus,
-        usage: &TokenUsage,
-    ) -> Result<()>;
+    /// Sets the final status, usage, turn totals, duration and
+    /// `completed_at`.
+    async fn complete_message(&self, message: &str, c: Completion) -> Result<()>;
 
     /// The session's messages in order, each with its blocks in order.
     async fn transcript(&self, session: &str) -> Result<Vec<Message>>;

@@ -14,8 +14,8 @@ use saddler_core::{ContentBlock, Message, Role, StreamStatus, TokenUsage};
 use serde_json::Value;
 
 use crate::{
-    NewMessage, NewSession, Result, Session, SessionStatus, SessionStore, StoreError, merge_patch,
-    new_message, new_session, now_ms, stamp,
+    Completion, NewMessage, NewSession, Result, Session, SessionStatus, SessionStore, StoreError,
+    merge_patch, new_message, new_session, now_ms, stamp,
 };
 
 /// `{p}` is the table prefix.
@@ -48,6 +48,11 @@ CREATE TABLE {p}message (
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
     context_window        INTEGER NOT NULL DEFAULT 0,
+    total_input_tokens          INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens         INTEGER NOT NULL DEFAULT 0,
+    total_cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+    duration_ms           INTEGER NOT NULL DEFAULT 0,
     created_at            INTEGER NOT NULL,
     completed_at          INTEGER NOT NULL DEFAULT 0
 );
@@ -195,6 +200,14 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
         },
         created_at: r.get(11)?,
         completed_at: r.get(12)?,
+        total: TokenUsage {
+            input_tokens: r.get(13)?,
+            output_tokens: r.get(14)?,
+            cache_creation_tokens: r.get(15)?,
+            cache_read_tokens: r.get(16)?,
+            context_window: 0,
+        },
+        duration_ms: r.get(17)?,
         ..Default::default()
     })
 }
@@ -386,30 +399,32 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn complete_message(
-        &self,
-        message: &str,
-        status: StreamStatus,
-        usage: &TokenUsage,
-    ) -> Result<()> {
-        let (message, u) = (message.to_owned(), usage.clone());
+    async fn complete_message(&self, message: &str, done: Completion) -> Result<()> {
+        let message = message.to_owned();
         self.call(move |c, p| {
             let n = c.execute(
                 &q(
                     p,
                     "UPDATE {p}message SET stream_status = ?2, input_tokens = ?3,
                      output_tokens = ?4, cache_creation_tokens = ?5, cache_read_tokens = ?6,
-                     context_window = ?7, completed_at = ?8 WHERE id = ?1",
+                     context_window = ?7, completed_at = ?8, total_input_tokens = ?9,
+                     total_output_tokens = ?10, total_cache_creation_tokens = ?11,
+                     total_cache_read_tokens = ?12, duration_ms = ?13 WHERE id = ?1",
                 ),
                 params![
                     message,
-                    status.as_str(),
-                    u.input_tokens,
-                    u.output_tokens,
-                    u.cache_creation_tokens,
-                    u.cache_read_tokens,
-                    u.context_window,
-                    now_ms()
+                    done.status.as_str(),
+                    done.usage.input_tokens,
+                    done.usage.output_tokens,
+                    done.usage.cache_creation_tokens,
+                    done.usage.cache_read_tokens,
+                    done.usage.context_window,
+                    now_ms(),
+                    done.total.input_tokens,
+                    done.total.output_tokens,
+                    done.total.cache_creation_tokens,
+                    done.total.cache_read_tokens,
+                    done.duration_ms
                 ],
             )?;
             if n == 0 {
@@ -431,7 +446,9 @@ impl SessionStore for SqliteStore {
                 "SELECT m.id, m.origin_session_id, m.role, m.model_id, m.provider,
                         m.stream_status, m.input_tokens, m.output_tokens,
                         m.cache_creation_tokens, m.cache_read_tokens, m.context_window,
-                        m.created_at, m.completed_at
+                        m.created_at, m.completed_at, m.total_input_tokens,
+                        m.total_output_tokens, m.total_cache_creation_tokens,
+                        m.total_cache_read_tokens, m.duration_ms
                  FROM {p}session_message sm JOIN {p}message m ON m.id = sm.message_id
                  WHERE sm.session_id = ?1 ORDER BY sm.idx",
             ))?;

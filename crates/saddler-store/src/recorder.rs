@@ -11,17 +11,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use saddler_core::event::COMPACT_DONE;
 use saddler_core::{
-    AgentEvent, ContentBlock, EventSink, HistorySource, Message, Role, StreamStatus, TokenUsage,
+    AgentEvent, ContentBlock, EventSink, HistorySource, Message, Role, StreamStatus,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
-use crate::{NewMessage, Result, SessionStatus, SessionStore, StoreError};
+use crate::{Completion, NewMessage, Result, SessionStatus, SessionStore, StoreError};
 
 enum Op {
     Open(NewMessage),
     Block(String, ContentBlock),
-    Complete(String, StreamStatus, TokenUsage),
+    Complete(String, Completion),
     Ref(String),
     Status(SessionStatus),
     /// Drop these messages (provider fallback retraction).
@@ -88,7 +88,7 @@ impl Recorder {
             if s.tx.is_none() {
                 return Ok(());
             }
-            s.close(StreamStatus::Complete, TokenUsage::default());
+            s.close(Completion::complete());
             s.send(Op::Status(SessionStatus::Idle));
             s.tx = None;
         }
@@ -123,7 +123,7 @@ async fn apply(store: &dyn SessionStore, session: &str, op: Op) -> Result<()> {
     match op {
         Op::Open(m) => store.append_message(session, m).await.map(drop),
         Op::Block(m, b) => store.append_block(&m, b).await,
-        Op::Complete(m, status, usage) => store.complete_message(&m, status, &usage).await,
+        Op::Complete(m, c) => store.complete_message(&m, c).await,
         Op::Ref(r) => store.set_provider_ref(session, Some(&r)).await,
         Op::Status(s) => store.set_status(session, s).await,
         Op::Retract(ids) => {
@@ -251,7 +251,7 @@ impl State {
                 if text.trim().is_empty() {
                     return;
                 }
-                self.close(StreamStatus::Complete, TokenUsage::default());
+                self.close(Completion::complete());
                 // A follow-up that started a new provider run may reuse call
                 // ids; a live delivered steer keeps outstanding tools running.
                 if !live_steer {
@@ -274,7 +274,7 @@ impl State {
                 self.last_fallback_to = to.to_owned();
                 self.model = to.to_owned();
                 if self.cur_role == Some(Role::Assistant) {
-                    self.close(StreamStatus::Complete, TokenUsage::default());
+                    self.close(Completion::complete());
                 }
                 self.ensure(Role::Assistant);
                 self.note_uuid(&uuid);
@@ -287,7 +287,12 @@ impl State {
                 } else {
                     StreamStatus::Complete
                 };
-                self.close(status, r.usage);
+                self.close(Completion {
+                    status,
+                    usage: r.usage,
+                    total: r.total,
+                    duration_ms: r.duration_ms,
+                });
             }
             AgentEvent::TextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
@@ -312,7 +317,7 @@ impl State {
         if self.cur_role == Some(role) {
             return;
         }
-        self.close(StreamStatus::Complete, TokenUsage::default());
+        self.close(Completion::complete());
         let id = uuid::Uuid::now_v7().to_string();
         self.send(Op::Open(NewMessage {
             id: id.clone(),
@@ -334,10 +339,10 @@ impl State {
         self.cur_role = Some(role);
     }
 
-    fn close(&mut self, status: StreamStatus, usage: TokenUsage) {
+    fn close(&mut self, c: Completion) {
         if self.cur_role.take().is_some() {
             let id = std::mem::take(&mut self.cur_msg);
-            self.send(Op::Complete(id, status, usage));
+            self.send(Op::Complete(id, c));
         }
     }
 
@@ -410,6 +415,7 @@ mod tests {
     use super::*;
     use crate::memory::MemoryStore;
     use crate::{NewSession, Session};
+    use saddler_core::TokenUsage;
     use saddler_core::testing::ScriptedProvider;
     use saddler_core::{Provider, ToolResultEvent, ToolStep, TurnContext, TurnRequest, TurnResult};
     use tokio_util::sync::CancellationToken;
@@ -573,6 +579,7 @@ mod tests {
                 .all(|m| m.stream_status == StreamStatus::Complete)
         );
         assert_eq!(t[3].usage, usage);
+        assert_eq!(t[3].duration_ms, 5);
         assert_eq!(t[1].usage, TokenUsage::default());
 
         let sess = store.get_session(&s.id).await.unwrap().unwrap();

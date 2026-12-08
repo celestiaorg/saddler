@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use saddler_core::{ContentBlock, Message, StreamStatus, TokenUsage};
+use saddler_core::{ContentBlock, Message};
 use serde_json::Value;
 
 use crate::{
-    NewMessage, NewSession, Result, Session, SessionStatus, SessionStore, StoreError, merge_patch,
-    new_message, new_session, now_ms, stamp,
+    Completion, NewMessage, NewSession, Result, Session, SessionStatus, SessionStore, StoreError,
+    merge_patch, new_message, new_session, now_ms, stamp,
 };
 
 #[derive(Default)]
@@ -131,16 +131,13 @@ impl SessionStore for MemoryStore {
         Ok(())
     }
 
-    async fn complete_message(
-        &self,
-        message: &str,
-        status: StreamStatus,
-        usage: &TokenUsage,
-    ) -> Result<()> {
+    async fn complete_message(&self, message: &str, c: Completion) -> Result<()> {
         let mut g = self.lock();
         let m = g.message(message)?;
-        m.stream_status = status;
-        m.usage = usage.clone();
+        m.stream_status = c.status;
+        m.usage = c.usage;
+        m.total = c.total;
+        m.duration_ms = c.duration_ms;
         m.completed_at = now_ms();
         Ok(())
     }

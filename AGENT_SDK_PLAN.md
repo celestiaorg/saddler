@@ -82,7 +82,7 @@ pub trait SessionStore: Send + Sync {
 
     async fn append_message(&self, session: &str, m: NewMessage) -> Result<Message>;
     async fn append_block(&self, message: &str, b: ContentBlock) -> Result<()>;
-    async fn complete_message(&self, message: &str, status: StreamStatus, usage: &TokenUsage) -> Result<()>;
+    async fn complete_message(&self, message: &str, c: Completion) -> Result<()>; // status, usage, turn total, duration
 
     async fn transcript(&self, session: &str) -> Result<Vec<Message>>;
     async fn truncate_after(&self, session: &str, message: &str) -> Result<()>;
