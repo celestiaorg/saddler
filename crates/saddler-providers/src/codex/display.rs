@@ -6,23 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-/// Cursor and Codex tool names in the common vocabulary;
-/// unknown names pass through.
-pub fn canonical_tool(name: &str) -> &str {
-    match name {
-        "shell" => "Bash",
-        "read" => "Read",
-        "edit" => "Edit",
-        "write" => "Write",
-        "glob" => "Glob",
-        "grep" => "Grep",
-        "delete" => "Delete",
-        "updateTodos" => "TodoWrite",
-        "task" => "Task",
-        "createPlan" => "CreatePlan",
-        _ => name,
-    }
-}
+pub use crate::display::canonical_tool;
 
 /// Codex tool arguments in the common card shape (`command`, `file_path`,
 /// `content`); anything unrecognized passes through.

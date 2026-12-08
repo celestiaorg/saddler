@@ -28,12 +28,7 @@ pub enum ClientError {
 /// back to an empty root store, so plain HTTP (local servers) still works
 /// and HTTPS fails with a certificate error.
 pub fn default_http() -> reqwest::Client {
-    reqwest::Client::builder().build().unwrap_or_else(|_| {
-        reqwest::Client::builder()
-            .tls_certs_only([])
-            .build()
-            .expect("a client with an empty root store builds")
-    })
+    crate::http::client(|b| b)
 }
 
 /// Talks to one OpenAI-compatible endpoint.

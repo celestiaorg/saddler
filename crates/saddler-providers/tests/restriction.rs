@@ -14,7 +14,7 @@ use saddler_mcp::{Registration, Server};
 use saddler_providers::compatible::{
     CompatibleConfig, CompatibleHarness, CompatibleModel, CompatibleProvider,
 };
-use saddler_providers::{claude, codex};
+use saddler_providers::{claude, codex, cursor};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -154,6 +154,23 @@ async fn codex_enables_only_ok() {
     assert!(
         overrides.contains(&r#"mcp_servers.app.enabled_tools=["ok"]"#.to_owned()),
         "{overrides:?}"
+    );
+    assert_server_refuses_secret(&mcp, &tools).await;
+}
+
+/// Cursor has no per-run allowlist: the host server goes inline unfiltered,
+/// a list without Edit/Write runs in plan mode, and the server itself
+/// refuses `secret`.
+#[tokio::test]
+async fn cursor_relies_on_the_server_allowlist() {
+    let (_server, tools, mcp, _reg) = serve_tools().await;
+    let req = request(Some(mcp.clone()));
+    let servers = cursor::mcp_servers_for(&req);
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["app"]);
+    assert_eq!(servers["app"].http.as_ref().unwrap().url, mcp.url);
+    assert!(
+        cursor::read_only_allowlist(&req),
+        "no Edit/Write: plan mode"
     );
     assert_server_refuses_secret(&mcp, &tools).await;
 }

@@ -31,7 +31,7 @@ Working copies:
 | Recording | engine's event mirroring | `src/recorder.rs` (`TurnRecorder` block ordering) |
 | Session schema | `crates/store/migrations/0002_sessions.sql` (+ later message columns) | `V2__llm_messages.sql`, `V10__…` (forks, `provider_session_ref`) |
 
-recur is the main source because its layer is more complete. cursor and chatgpt providers are left out of v1.
+recur is the main source because its layer is more complete. The chatgpt provider is left out of v1; cursor was added after phase 5.
 
 ## Crates
 
@@ -39,7 +39,7 @@ One cargo workspace:
 
 ```
 saddler-core       types + traits, no I/O
-saddler-providers  claude, codex, acp, openai-compatible (one feature each)
+saddler-providers  claude, codex, cursor, acp, openai-compatible (one feature each)
 saddler-mcp        in-process HTTP MCP server, tool registry, allowlist/permission routing
 saddler-store      SessionStore trait, recorder, conformance tests
   features: sqlite (default), memory
@@ -56,7 +56,7 @@ examples/minimal   one provider, one tool, memory store
 - `ProviderError` / `ErrorKind`, model catalog types (`ModelChoice`, `ModelRef`).
 
 ### saddler-providers
-- claude, codex, acp, compatible.
+- claude, codex, cursor, acp, compatible.
 - ACP agent table (`AcpAgent`, built-in agents, blocked tools) as data apps can extend.
 - Binary discovery + login hints.
 - Recorded CLI output fixtures per harness; parser tests run against them.
@@ -159,6 +159,12 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 ### Phase 4: mcp
 - [x] MCP server + tool registry over `ToolHost`.
 - [x] Per-harness tool restriction; tests that a disallowed tool is refused for each harness.
+
+### Phase 4b: cursor
+- [x] Port recur's Cursor provider (cursor-sdk bridge, one pooled bridge per cwd) behind a `cursor` feature with `CursorConfig`.
+- [x] `Provider::release_cwd` (default no-op) to drop per-cwd processes and state; `shutdown` stops all bridges.
+- [x] The SDK patch (attribution, skills stub, summary deltas) is opt-in (`patch_sdk`) and applies only to the PyPI-wheel install; `bridge_path` / `CURSOR_SDK_BRIDGE_BIN` bridges run as is.
+- [x] Unit, golden, runner, turn, pool, install, bridge and Connect tests against a fake bridge; opt-in live smoke; restriction case.
 
 ### Phase 5: example + docs
 - [x] `examples/minimal`: one turn with a real harness, one custom tool, memory store, events printed.
