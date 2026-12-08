@@ -1,0 +1,590 @@
+//! The MCP HTTP server: hand-rolled JSON-RPC 2.0 over the MCP "streamable
+//! HTTP" transport (`POST /<token>/mcp`), request/response only.
+//!
+//! Each turn registers under a random token in the URL, so a call is bound to
+//! its turn's tool host, allowlist and permission asker by the server, never
+//! by ids in the request body. Dropping the [`Registration`] revokes the
+//! token (404).
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use parking_lot::{Mutex, RwLock};
+use saddler_core::permission::{PROMPT_TOOL_NAME, summary};
+use saddler_core::{
+    HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision, PermissionRequest,
+    ToolCallMeta, ToolHost, ToolSpec,
+};
+use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::json::{Shape, Ty, compact, field, unmarshal, unmarshal_ignoring_errors};
+use crate::protocol::*;
+
+/// Caps one request body (a runaway client); sized for base64 images. Longer
+/// bodies are cut off.
+const MAX_BODY: usize = 32 << 20;
+const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+const PROMPT_TOOL_DESCRIPTION: &str = "Permission broker. Claude Code calls this itself via \
+--permission-prompt-tool when a tool needs approval; do not call it directly.";
+
+const PROMPT_TOOL_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "tool_name": {"type": "string", "description": "The tool awaiting permission"},
+    "input": {"type": "object", "description": "The arguments that tool was called with"},
+    "tool_use_id": {"type": "string", "description": "Correlates with the assistant's tool_use block"}
+  },
+  "required": ["tool_name"]
+}"#;
+
+/// Server start/stop failures.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ServerError(pub String);
+
+/// One registered turn.
+pub(crate) struct Turn {
+    /// The MCP server name the harness knows this server by.
+    pub name: String,
+    pub host: Arc<dyn ToolHost>,
+    /// The turn's allowlist as given, passed to [`ToolHost::tools`].
+    pub allowed_tools: Option<Vec<String>>,
+    /// The bare tool names `allowed_tools` grants on this server.
+    pub allowed: Option<HashSet<String>>,
+    pub asker: Option<Arc<dyn PermissionAsker>>,
+}
+
+impl Turn {
+    pub fn allows(&self, bare: &str) -> bool {
+        self.allowed.as_ref().is_none_or(|a| a.contains(bare))
+    }
+
+    /// `name` without this server's `mcp__<name>__` prefix.
+    fn bare<'a>(&self, name: &'a str) -> &'a str {
+        name.strip_prefix(&format!("mcp__{}__", self.name))
+            .unwrap_or(name)
+    }
+}
+
+/// The bare tool names of `allowed_tools` that target the server `name`
+/// (`mcp__<name>__<tool>`). `None` stays unrestricted; `Some` is always a
+/// (possibly empty) restriction.
+fn bare_allowed(name: &str, allowed_tools: Option<&[String]>) -> Option<HashSet<String>> {
+    let prefix = format!("mcp__{name}__");
+    allowed_tools.map(|a| {
+        a.iter()
+            .filter_map(|t| t.strip_prefix(&prefix))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Inner {
+    port: AtomicU16,
+    turns: RwLock<HashMap<String, Arc<Turn>>>,
+}
+
+struct Running {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+/// An in-process MCP server on 127.0.0.1 that serves each registered turn's
+/// [`ToolHost`]. One per app; providers embed each turn's [`HostMcp`] URL in
+/// the harness's MCP config.
+pub struct Server {
+    inner: Arc<Inner>,
+    addr: Option<String>,
+    running: Mutex<Option<Running>>,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Keeps a turn registered; dropping it revokes the turn's URL.
+#[must_use = "dropping the registration revokes the turn's MCP URL"]
+pub struct Registration {
+    inner: Weak<Inner>,
+    token: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.turns.write().remove(&self.token);
+        }
+    }
+}
+
+impl Server {
+    pub fn new() -> Server {
+        Server {
+            inner: Arc::default(),
+            addr: None,
+            running: Mutex::new(None),
+        }
+    }
+
+    /// Overrides the listen address (default `127.0.0.1:0`, a free port).
+    pub fn with_addr(mut self, addr: impl Into<String>) -> Server {
+        self.addr = Some(addr.into());
+        self
+    }
+
+    /// Binds and serves until [`Server::close`]. Returns once listening, so
+    /// [`Server::port`] and registered URLs work immediately.
+    pub async fn start(&self) -> Result<(), ServerError> {
+        let addr = self.addr.clone().unwrap_or_else(|| "127.0.0.1:0".into());
+        let listener = TcpListener::bind(&addr)
+            .await
+            .map_err(|e| ServerError(format!("mcp listen: listen tcp {addr}: bind: {e}")))?;
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        self.inner.port.store(port, Ordering::SeqCst);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(listener, self.inner.clone(), stop.clone()));
+        *self.running.lock() = Some(Running { stop, task });
+        Ok(())
+    }
+
+    /// Stops accepting, closes idle connections and waits up to 3 s for
+    /// in-flight requests. A timeout leaves those connections running.
+    pub async fn close(&self) -> Result<(), ServerError> {
+        let Some(run) = self.running.lock().take() else {
+            return Ok(());
+        };
+        run.stop.cancel();
+        match tokio::time::timeout(CLOSE_TIMEOUT, run.task).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(ServerError("context deadline exceeded".into())),
+        }
+    }
+
+    /// The bound port (0 before start).
+    pub fn port(&self) -> u16 {
+        self.inner.port.load(Ordering::SeqCst)
+    }
+
+    /// Serves `host` to one turn under the MCP server name `name` (tools
+    /// reach the model as `mcp__<name>__<tool>`). `allowed_tools` means what
+    /// [`saddler_core::TurnRequest::allowed_tools`] means: `None` serves every
+    /// tool, `Some` only the `mcp__<name>__<tool>` entries it lists. With an
+    /// `asker`, the permission prompt tool
+    /// ([`saddler_core::permission::prompt_tool`]) is served too, whatever
+    /// the allowlist says.
+    pub fn register(
+        &self,
+        name: &str,
+        host: Arc<dyn ToolHost>,
+        allowed_tools: Option<Vec<String>>,
+        asker: Option<Arc<dyn PermissionAsker>>,
+    ) -> (HostMcp, Registration) {
+        let token = new_token();
+        let turn = Turn {
+            name: name.into(),
+            host,
+            allowed: bare_allowed(name, allowed_tools.as_deref()),
+            allowed_tools,
+            asker,
+        };
+        self.inner
+            .turns
+            .write()
+            .insert(token.clone(), Arc::new(turn));
+        let mcp = HostMcp {
+            name: name.into(),
+            url: format!("http://127.0.0.1:{}/{token}/mcp", self.port()),
+        };
+        let reg = Registration {
+            inner: Arc::downgrade(&self.inner),
+            token,
+        };
+        (mcp, reg)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup(&self, url: &str) -> Option<Arc<Turn>> {
+        let token = token_from_path(url.rsplit_once("127.0.0.1:")?.1.split_once('/')?.1)?;
+        self.inner.turns.read().get(token).cloned()
+    }
+}
+
+/// 16 random bytes as 32 hex characters: the per-turn URL token.
+fn new_token() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("getrandom failed for MCP token");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+async fn serve(listener: TcpListener, inner: Arc<Inner>, stop: CancellationToken) {
+    let graceful = GracefulShutdown::new();
+    let mut backoff = Duration::ZERO;
+    loop {
+        let accepted = tokio::select! {
+            _ = stop.cancelled() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => {
+                backoff = Duration::ZERO;
+                stream
+            }
+            Err(_) => {
+                // Back off 5 ms doubling to 1 s (e.g. out of fds).
+                backoff = (backoff * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => continue,
+                }
+            }
+        };
+        let inner = inner.clone();
+        let svc = hyper::service::service_fn(move |req| {
+            let inner = inner.clone();
+            async move { Ok::<_, Infallible>(inner.handle(req).await) }
+        });
+        let conn = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(READ_HEADER_TIMEOUT)
+            .serve_connection(TokioIo::new(stream), svc);
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
+    drop(listener);
+    graceful.shutdown().await;
+}
+
+fn text_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::from(format!("{body}\n"))));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    r
+}
+
+fn json_response(resp: &RpcResponse) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::from(resp.encode() + "\n")));
+    r.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r
+}
+
+/// The `<token>` of `/<token>/mcp` (surrounding slashes ignored).
+fn token_from_path(p: &str) -> Option<&str> {
+    let parts: Vec<&str> = p.trim_matches('/').split('/').collect();
+    match parts.as_slice() {
+        [token, "mcp"] if !token.is_empty() => Some(token),
+        _ => None,
+    }
+}
+
+impl Inner {
+    async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        let Some(token) = token_from_path(req.uri().path()) else {
+            return text_response(StatusCode::NOT_FOUND, "404 page not found");
+        };
+        let Some(turn) = self.turns.read().get(token).cloned() else {
+            return text_response(StatusCode::NOT_FOUND, "unknown mcp token");
+        };
+        if req.method() != Method::POST {
+            // No server-initiated stream or session teardown: tools are
+            // request/response only and clients fall back to plain POST.
+            let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            r.headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("POST"));
+            return r;
+        }
+        // The request's lifetime: hyper drops this future when the client goes
+        // away, which cancels a pending tool call or permission wait.
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let body = match read_body(req.into_body()).await {
+            Ok(b) => b,
+            Err(e) => return json_response(&new_error("", CODE_PARSE, format!("read body: {e}"))),
+        };
+        let Ok(rpc) = RpcRequest::parse(&body) else {
+            return json_response(&new_error("", CODE_PARSE, "parse error"));
+        };
+        if rpc.jsonrpc != JSONRPC_VERSION {
+            return json_response(&new_error(
+                &rpc.id,
+                CODE_INVALID_REQUEST,
+                "jsonrpc must be \"2.0\"",
+            ));
+        }
+        match dispatch(&cancel, &rpc, &turn).await {
+            Some(resp) => json_response(&resp),
+            None => {
+                // JSON-RPC notifications get no body.
+                let mut r = Response::new(Full::new(Bytes::new()));
+                *r.status_mut() = StatusCode::ACCEPTED;
+                r
+            }
+        }
+    }
+}
+
+static INITIALIZE_PARAMS: Shape = Shape::anon(&[field("protocolVersion", Ty::Str)]);
+
+static CALL_TOOL_PARAMS: Shape = Shape::anon(&[
+    field("name", Ty::Str),
+    field("arguments", Ty::Raw),
+    field("_meta", Ty::Raw),
+]);
+
+// The provider's tool_use id, under either key clients send it as.
+static CALL_META: Shape = Shape::anon(&[
+    field("claudecode/toolUseId", Ty::Str),
+    field("toolUseId", Ty::Str),
+]);
+
+/// Routes one JSON-RPC method. `None` = notification (no response).
+async fn dispatch(cancel: &CancellationToken, req: &RpcRequest, t: &Turn) -> Option<RpcResponse> {
+    match req.method.as_str() {
+        "initialize" => Some(on_initialize(req, t)),
+        "notifications/initialized" | "initialized" => None,
+        "tools/list" => Some(on_list_tools(req, t)),
+        "tools/call" => Some(on_call_tool(cancel, req, t).await),
+        "ping" => Some(new_result(&req.id, RpcResult::Empty)),
+        _ if req.is_notification() => None,
+        m => Some(new_error(
+            &req.id,
+            CODE_METHOD_NOT_FOUND,
+            format!("method not found: {m}"),
+        )),
+    }
+}
+
+fn on_initialize(req: &RpcRequest, t: &Turn) -> RpcResponse {
+    // Missing or malformed params are tolerated.
+    let p = unmarshal_ignoring_errors(&req.params, &INITIALIZE_PARAMS);
+    let version = match p.str("protocolVersion") {
+        "" => PROTOCOL_VERSION,
+        v => v,
+    };
+    new_result(
+        &req.id,
+        RpcResult::Initialize(InitializeResult {
+            protocol_version: version.into(),
+            capabilities: ServerCapabilities {
+                tools: Some(ToolsCapability {
+                    list_changed: false,
+                }),
+            },
+            server_info: Implementation {
+                name: t.name.clone(),
+                version: SERVER_VERSION.into(),
+            },
+        }),
+    )
+}
+
+fn entry(name: &str, spec: &ToolSpec) -> ToolEntry {
+    let input_schema = match &spec.schema {
+        s @ serde_json::Value::Object(_) => s.to_string(),
+        _ => r#"{"type":"object"}"#.into(),
+    };
+    ToolEntry {
+        name: name.into(),
+        description: spec.description.clone(),
+        input_schema,
+    }
+}
+
+fn on_list_tools(req: &RpcRequest, t: &Turn) -> RpcResponse {
+    let mut tools: Vec<ToolEntry> = t
+        .host
+        .tools(t.allowed_tools.as_deref())
+        .iter()
+        .filter_map(|s| {
+            let bare = t.bare(&s.name);
+            (bare != PROMPT_TOOL_NAME && t.allows(bare)).then(|| entry(bare, s))
+        })
+        .collect();
+    if t.asker.is_some() {
+        tools.push(ToolEntry {
+            name: PROMPT_TOOL_NAME.into(),
+            description: PROMPT_TOOL_DESCRIPTION.into(),
+            input_schema: compact(PROMPT_TOOL_SCHEMA).unwrap_or_default(),
+        });
+    }
+    new_result(&req.id, RpcResult::ListTools(tools))
+}
+
+async fn on_call_tool(cancel: &CancellationToken, req: &RpcRequest, t: &Turn) -> RpcResponse {
+    let Ok(p) = unmarshal(&req.params, &CALL_TOOL_PARAMS) else {
+        return new_error(&req.id, CODE_INVALID_PARAMS, "invalid tools/call params");
+    };
+    let name = p.str("name");
+    let args = p.str("arguments");
+    if name == PROMPT_TOOL_NAME
+        && let Some(asker) = &t.asker
+    {
+        let out = request_permission(cancel, asker.as_ref(), args).await;
+        return new_result(&req.id, RpcResult::CallTool(out));
+    }
+    let Some(spec) = t
+        .host
+        .tools(None)
+        .into_iter()
+        .find(|s| name != PROMPT_TOOL_NAME && t.bare(&s.name) == name)
+    else {
+        // An unknown tool is a protocol error, not a tool result.
+        return new_error(
+            &req.id,
+            CODE_METHOD_NOT_FOUND,
+            format!("unknown tool: {name}"),
+        );
+    };
+    if !t.allows(name) {
+        return new_result(
+            &req.id,
+            RpcResult::CallTool(tool_error(format!("tool not allowed on this turn: {name}"))),
+        );
+    }
+    let meta = unmarshal_ignoring_errors(p.str("_meta"), &CALL_META);
+    let call_id = match meta.str("claudecode/toolUseId") {
+        "" => meta.str("toolUseId"),
+        id => id,
+    };
+    let outcome = t
+        .host
+        .call(
+            &spec.name,
+            if args.is_empty() { "{}" } else { args },
+            ToolCallMeta {
+                call_id: call_id.into(),
+                cancel: cancel.clone(),
+            },
+        )
+        .await;
+    let out = if outcome.is_error {
+        tool_error(outcome.text)
+    } else {
+        tool_text(outcome.text)
+    };
+    new_result(&req.id, RpcResult::CallTool(out))
+}
+
+static PERMISSION_REQUEST_IN: Shape = Shape::anon(&[
+    field("tool_name", Ty::Str),
+    field("input", Ty::Raw),
+    field("tool_use_id", Ty::Str),
+]);
+
+/// Answers Claude Code's `--permission-prompt-tool` call. A refusal is a
+/// successful result; only a failure to reach a decision is a tool error.
+async fn request_permission(
+    cancel: &CancellationToken,
+    asker: &dyn PermissionAsker,
+    args: &str,
+) -> CallToolResult {
+    // Not strict: the payload comes from the CLI, not the model, so a field
+    // added by a future Claude Code must not break every request.
+    let a = match unmarshal(args, &PERMISSION_REQUEST_IN) {
+        Ok(a) => a,
+        Err(e) => return tool_error(format!("{PROMPT_TOOL_NAME}: {e}")),
+    };
+    let tool = a.str("tool_name").trim();
+    if tool.is_empty() {
+        return tool_error(format!("{PROMPT_TOOL_NAME}: tool_name is required"));
+    }
+    let input = match a.str("input") {
+        "" | "null" => "{}",
+        s => s,
+    };
+    let ask = asker.ask(PermissionRequest {
+        id: a.str("tool_use_id").into(),
+        tool: tool.into(),
+        input: input.into(),
+        summary: summary(tool, input),
+    });
+    let decision = tokio::select! {
+        d = ask => d,
+        _ = cancel.cancelled() => Err(PermissionAbandoned),
+    };
+    match decision {
+        Ok(d) => tool_text(marshal_decision(&d, input)),
+        Err(e) => tool_error(format!("{PROMPT_TOOL_NAME}: {e}")),
+    }
+}
+
+#[derive(Serialize)]
+struct Deny<'a> {
+    behavior: &'a str,
+    message: &'a str,
+}
+
+/// The permission JSON document Claude Code reads from
+/// `--permission-prompt-tool`: allow echoes the input untouched
+/// (`updatedInput` is required on allow); deny carries the reason.
+fn marshal_decision(d: &PermissionDecision, input: &str) -> String {
+    let mut reason = d.reason.as_str();
+    if d.allow {
+        match compact(input) {
+            Ok(input) => return format!(r#"{{"behavior":"allow","updatedInput":{input}}}"#),
+            // An un-encodable input cannot be echoed back, and allow without
+            // updatedInput is rejected by the CLI, so fail closed.
+            Err(_) => reason = "could not encode the approved input",
+        }
+    }
+    let mut reason = reason.trim();
+    if reason.is_empty() {
+        reason = "the human denied this tool call";
+    }
+    serde_json::to_string(&Deny {
+        behavior: "deny",
+        message: reason,
+    })
+    .unwrap_or_default()
+}
+
+/// Reads up to `MAX_BODY` bytes; the rest is left unread.
+async fn read_body(mut body: Incoming) -> Result<String, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < MAX_BODY {
+        match body.frame().await {
+            None => break,
+            Some(Err(e)) => return Err(e.to_string()),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    let room = MAX_BODY - buf.len();
+                    buf.extend_from_slice(&data[..data.len().min(room)]);
+                }
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;
