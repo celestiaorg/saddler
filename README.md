@@ -1,0 +1,190 @@
+# saddler
+
+saddler is a Rust SDK for apps that drive local coding agents. It runs Claude
+Code, Codex, ACP agents (OpenCode, Antigravity, Grok) and OpenAI-compatible
+endpoints behind one `Provider` trait. It also serves the app's own tools to
+those agents over MCP, limits each turn to an allowlist of tools, streams
+normalized events, and stores session transcripts. Apps keep their own UI,
+prompts, tools and domain storage.
+
+## Crates
+
+| Crate | What it holds |
+|---|---|
+| `saddler-core` | Types and traits, no I/O: `Provider`, `TurnRequest`, `TurnContext`, `AgentEvent`, `EventSink`, `ToolHost`, `PermissionAsker`, `HistorySource`, `Message`/`ContentBlock`. |
+| `saddler-providers` | The harnesses: `claude`, `codex`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
+| `saddler-mcp` | An MCP server on 127.0.0.1 that serves an app's `ToolHost` to harnesses, with an allowlist for each turn and permission routing. |
+| `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite` and `memory` engines, and a conformance suite. |
+| `examples/minimal` | One turn with a real harness, one custom tool and a memory store. |
+
+## Architecture
+
+```
+            TurnRequest + TurnContext
+ app ───────────────────────────────────────▶ Provider (claude/codex/acp/compatible)
+  │                                               │ spawns the CLI, parses its stream
+  │                                               ▼
+  │                                           AgentEvent ──▶ EventSink
+  │                                                            ├─ app UI
+  │                                                            └─ Recorder ──▶ SessionStore
+  │
+  └─ ToolHost ──▶ saddler_mcp::Server::register ──▶ HostMcp { name, url }
+                                                       │ TurnRequest.host_mcp
+                                                       ▼
+                                      harness calls mcp__<name>__<tool> over HTTP
+```
+
+- **Events.** A provider turns the harness's output (stream-json, the Codex
+  app-server, ACP) into `AgentEvent`s and emits them to `cx.sink` in order.
+  The sink can be any `Fn(AgentEvent)`. `saddler_store::Recorder` is a sink
+  that writes events into a `SessionStore` as messages and blocks. The app
+  writes the user message itself, then calls `Recorder::finish` after the
+  turn.
+- **Tools.** The app implements `ToolHost` and registers it on a
+  `saddler_mcp::Server` for each turn. `register` returns a `HostMcp` (the
+  server name and a URL with a per-turn token) and a `Registration`. Dropping
+  the `Registration` revokes the URL. Providers put `host_mcp` into the
+  harness's MCP config. The model sees the tools as `mcp__<name>__<tool>`.
+- **Allowlist.** `TurnRequest.allowed_tools` is a single list, and each
+  harness applies it in its own way:
+  - The MCP server lists and runs only the `mcp__<name>__*` entries. Other
+    calls fail with "tool not allowed on this turn".
+  - Claude passes the list through as `--allowedTools`, and denies the edit
+    builtins plus a fixed set of unsafe builtins.
+  - Codex picks a read-only sandbox when the list is read-only.
+  - ACP pre-approves matching permission requests.
+  - `compatible` exposes only the listed tools.
+
+  Anything not on the list follows `permission_mode`. The default, `Deny`,
+  refuses it. `Ask` sends the request to the `PermissionAsker`.
+- **History.** Claude, Codex and ACP keep the conversation themselves; store
+  the `TurnResult.session_id` and pass it back as `resume_session`.
+  `compatible` rebuilds input from the transcript each turn, so give it
+  `cx.history = Some(Arc::new(StoreHistory(store)))`. It also runs tools in
+  the same process through `cx.tools` instead of over MCP. Check
+  `provider.caps()` instead of comparing provider ids.
+
+## Quick start
+
+```sh
+cargo run -p minimal                 # Claude Code
+cargo run -p minimal -- codex
+cargo run -p minimal -- opencode "What is 19 + 23? Use the add tool."
+```
+
+The example in [`examples/minimal/src/main.rs`](examples/minimal/src/main.rs)
+does the following:
+
+1. Serves an `add` tool through `saddler-mcp`.
+2. Allows only `mcp__demo__add`.
+3. Runs one turn and prints events as they arrive.
+4. Records the turn into a `MemoryStore` and prints the stored transcript.
+
+If the CLI is missing, the example prints the provider's install message. If
+the CLI isn't logged in, it prints the login command.
+
+## Writing a store engine
+
+Implement `saddler_store::SessionStore`. The trait covers sessions, appending
+messages and blocks, completion, transcript, truncate, fork and delete. Keep
+to its rules:
+
+- Each call is atomic.
+- Message order is an explicit index.
+- Forks share their prefix messages with the parent session.
+- Only `truncate_after` and `patch_config` change existing data.
+
+Then run the conformance suite from your tests on a fresh, empty store:
+
+```toml
+[dev-dependencies]
+saddler-store = { version = "0.0", default-features = false, features = ["conformance"] }
+```
+
+```rust
+#[tokio::test]
+async fn conformance() {
+    let store = MyStore::new();
+    saddler_store::conformance::run(&store).await;
+}
+```
+
+`run` panics on the first violation. `memory.rs` is the reference
+implementation. `SqliteStore::open(conn, prefix)` accepts an existing
+`Arc<Mutex<rusqlite::Connection>>`, so an app can keep the SDK's tables in its
+own database.
+
+## Writing a tool host
+
+```rust
+use saddler_core::{ToolCallMeta, ToolHost, ToolOutcome, ToolSpec};
+
+struct MyTools;
+
+#[async_trait::async_trait]
+impl ToolHost for MyTools {
+    fn tools(&self, _allowed: Option<&[String]>) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "lookup".into(),
+            description: "Looks a key up.".into(),
+            schema: serde_json::json!({"type": "object", "properties": {"key": {"type": "string"}}}),
+        }]
+    }
+
+    async fn call(&self, name: &str, args: &str, _meta: ToolCallMeta) -> ToolOutcome {
+        ToolOutcome { text: format!("{name}({args})"), ..Default::default() }
+    }
+}
+```
+
+Start one server per app, then register the host for each turn:
+
+```rust
+let server = saddler_mcp::Server::new();
+server.start().await?;
+
+let allowed = Some(vec!["mcp__app__lookup".to_string()]);
+let (host_mcp, _registration) = server.register("app", Arc::new(MyTools), allowed.clone(), None);
+let req = TurnRequest {
+    prompt: "...".into(),
+    host_mcp: Some(host_mcp),
+    allowed_tools: allowed,
+    ..Default::default()
+};
+```
+
+Keep `_registration` alive until the turn ends. The server filters by the
+allowlist, so `tools` may ignore `allowed`. To route permission prompts to a
+human, pass a `PermissionAsker` as the last argument of `register`. Claude
+Code calls it through `--permission-prompt-tool`. For Codex and ACP, also set
+`cx.permissions`.
+
+## Feature flags
+
+| Crate | Feature | Default | Enables |
+|---|---|---|---|
+| `saddler-providers` | `claude`, `codex`, `acp`, `compatible` | all | each harness |
+| `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript`, `CodexProvider::remember_models` |
+| `saddler-store` | `sqlite` | yes | `sqlite::SqliteStore` (bundled SQLite) |
+| `saddler-store` | `memory` | no | `memory::MemoryStore` |
+| `saddler-store` | `conformance` | no | `conformance::run` |
+| `saddler-core` | `testing` | no | `testing` test doubles (scripted provider, event recorder) |
+
+## Live smoke tests
+
+The normal test run uses only recorded CLI fixtures. Live tests run real CLIs
+and are skipped unless `SADDLER_LIVE=1` is set and the CLI is installed and
+logged in:
+
+```sh
+SADDLER_LIVE=1 cargo test -p saddler-providers --test claude -- live
+SADDLER_LIVE=1 cargo test -p saddler-providers --test codex -- live
+SADDLER_LIVE=1 cargo test -p saddler-providers --test acp -- live
+SADDLER_LIVE=1 SADDLER_COMPATIBLE_BASE_URL=... SADDLER_COMPATIBLE_MODEL=... \
+  cargo test -p saddler-providers --test compatible -- live
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
