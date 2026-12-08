@@ -1,0 +1,202 @@
+//! The `Provider` trait: everything an app asks of an agent backend. Every
+//! behavior that depends on the provider is a capability or a method here, so
+//! apps never compare provider ids. Each provider takes its own config
+//! struct at construction; nothing here reads app settings.
+
+use crate::catalog::ModelChoice;
+use crate::error::ProviderError;
+use crate::event::TurnResult;
+use crate::turn::{TurnContext, TurnRequest};
+
+/// Provider-owned model dimensions (effort, context, fast, …). Empty keys
+/// are ignored.
+pub type Flags = std::collections::BTreeMap<String, String>;
+
+#[async_trait::async_trait]
+pub trait Provider: Send + Sync + 'static {
+    /// The persisted slug (`claude-code`, `codex`, an ACP agent id, a
+    /// compatible provider's id).
+    fn id(&self) -> &str;
+    /// The human label (`Claude Code`, `Codex`, …).
+    fn label(&self) -> &str;
+    fn caps(&self) -> &ProviderCaps;
+
+    /// Whether this provider can run turns under its config. Never falls
+    /// back to another provider: `Unavailable` is the visible turn error.
+    fn availability(&self) -> Availability;
+
+    /// Install / login state for a status card.
+    async fn status(&self) -> ProviderStatus;
+
+    /// The live model list; providers without a catalog API return a static
+    /// one.
+    async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError>;
+    /// The last good list (offline fallback).
+    fn cached_models(&self) -> Vec<ModelChoice> {
+        Vec::new()
+    }
+    /// The wire model id from a bare id and flags (Claude `[1m]` suffix).
+    fn resolve_model(&self, model: &str, _flags: &Flags) -> String {
+        model.to_owned()
+    }
+    /// The context window; 0 = unknown.
+    fn context_window(&self, _model: &str, _flags: &Flags) -> i64 {
+        0
+    }
+    /// A human model label.
+    fn model_label(&self, model: &str) -> String {
+        model.to_owned()
+    }
+    /// Flags for cheap one-shot turns (titles, commit messages).
+    fn oneshot_flags(&self, _model: &str) -> Flags {
+        Flags::new()
+    }
+
+    /// One agent turn. Events go to `cx.sink` synchronously and in order, each
+    /// run through a [`crate::ContextUsageTracker`]; every provider result
+    /// frame is also emitted as [`crate::AgentEvent::TurnEnd`]. On cancel the
+    /// provider stops the remote run, emits nothing further, and returns
+    /// [`ProviderError::canceled`] carrying the partial result.
+    async fn run_turn(
+        &self,
+        req: TurnRequest,
+        cx: TurnContext,
+    ) -> Result<TurnResult, ProviderError>;
+
+    /// Starts up before [`TurnContext::ready`] resolves and holds the prompt
+    /// until it does, so turn setup overlaps the CLI's boot. Otherwise the
+    /// app awaits `ready` before [`Provider::run_turn`].
+    fn defers_prompt(&self) -> bool {
+        false
+    }
+
+    /// Whether a stored resume handle belongs to this provider and can still
+    /// resume. False makes the app drop the handle and start fresh.
+    fn resume_handle_fits(&self, _handle: &str) -> bool {
+        true
+    }
+
+    /// A raw tool call in a common vocabulary for display. Default:
+    /// passthrough.
+    fn display_tool(&self, name: &str, input: &str) -> ToolDisplay {
+        ToolDisplay {
+            name: name.to_owned(),
+            input: input.to_owned(),
+        }
+    }
+
+    /// Stops pooled processes.
+    async fn shutdown(&self) {}
+}
+
+/// A tool call renamed into a common vocabulary (`Bash`, `Read`, `Edit`, …).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolDisplay {
+    pub name: String,
+    pub input: String,
+}
+
+/// What a provider supports. Apps read these instead of provider ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderCaps {
+    /// How tool permission prompts reach the human.
+    pub permission: PermissionRoute,
+    /// Mid-turn steering. `None` makes the app queue the steer as a new turn.
+    pub steer: SteerSupport,
+    /// Who owns conversation history across turns.
+    pub history: HistoryMode,
+    /// How app tools reach the agent.
+    pub tool_transport: ToolTransport,
+    /// Native fork of a resumed session (Claude `--fork-session`).
+    pub native_fork: bool,
+    /// Accepts `TurnRequest.images`.
+    pub images: bool,
+    /// `tools = Some("")` really disables tools.
+    pub can_disable_tools: bool,
+    /// Honors `TurnRequest.max_turns`.
+    pub max_turns: bool,
+    /// Streams `ThinkingDelta`/`TextDelta` when `include_partials`.
+    pub partials: bool,
+    /// Extra MCP server transports it can wire.
+    pub user_mcp: McpTransports,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionRoute {
+    /// The app's MCP server serves [`crate::permission::prompt_tool`] and the
+    /// provider passes it as the CLI prompt tool (Claude).
+    McpPromptTool,
+    /// The provider calls `cx.permissions` itself (Codex approvals, ACP
+    /// permission requests, the compatible Bash gate).
+    Callback,
+    /// No prompts.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerSupport {
+    None,
+    /// A steer enters the running turn (Claude stdin after the next
+    /// tool_result, Codex `turn/steer`, compatible between rounds).
+    Live,
+    /// Live when the backend allows, else cancel-and-follow-up inside the
+    /// same `run_turn`.
+    LiveOrRestart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryMode {
+    /// The provider keeps the conversation; a resume handle continues it.
+    Native,
+    /// The provider rebuilds input from the stored transcript every turn
+    /// (compatible).
+    App,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolTransport {
+    /// App tools over the MCP server (`TurnRequest.host_mcp`).
+    Mcp,
+    /// App tools run in-process through `cx.tools` (compatible harness).
+    InProcess,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McpTransports {
+    pub http: bool,
+    pub stdio: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    Ready,
+    /// The exact user-facing reason.
+    Unavailable(String),
+}
+
+/// Install and login state. Each provider fills the fields it has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderStatus {
+    /// The CLI binary was found, or the endpoint is configured.
+    pub installed: bool,
+    /// The resolved binary.
+    pub path: String,
+    pub version: String,
+    /// Logged in / the key works / the ping succeeded.
+    pub authenticated: bool,
+    /// The API provider label (Claude: "Anthropic API").
+    pub provider: String,
+    /// Login or plan label.
+    pub login_method: String,
+    pub organization: String,
+    pub email: String,
+    pub plan: String,
+    /// A short identity (email or API key name).
+    pub account: String,
+    /// How many models the key may use.
+    pub model_count: i64,
+    /// The command that logs in (`claude auth login`), when not logged in.
+    pub login_hint: String,
+    /// A user-facing reason when not ready.
+    pub error: String,
+}

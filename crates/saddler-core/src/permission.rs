@@ -1,0 +1,197 @@
+//! Permission prompts: the request/decision types, the mode, and the
+//! human-facing prompt text shared by every provider that asks (Claude's
+//! prompt tool, Codex approvals, ACP permission requests, the compatible
+//! Bash gate).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The MCP tool Claude Code calls to ask permission under
+/// [`PermissionMode::Ask`], on the host MCP server named `server`. Claude
+/// invokes it itself, so it never appears in a turn's allowlist.
+pub fn prompt_tool(server: &str) -> String {
+    format!("mcp__{server}__{PROMPT_TOOL_NAME}")
+}
+
+/// The bare name of the permission prompt tool on the host MCP server.
+pub const PROMPT_TOOL_NAME: &str = "permission_request";
+
+/// How tool permission prompts are handled for a turn. Defaults to `Deny`
+/// (fail closed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionMode {
+    /// Run every tool without asking.
+    Bypass,
+    /// Ask the human through the provider's permission route.
+    Ask,
+    /// Refuse anything not pre-approved.
+    #[default]
+    Deny,
+}
+
+impl PermissionMode {
+    /// The Claude Code `--permission-mode` value.
+    pub fn claude_flag(self) -> &'static str {
+        match self {
+            Self::Bypass => "bypassPermissions",
+            Self::Ask => "default",
+            Self::Deny => "dontAsk",
+        }
+    }
+}
+
+/// One live "may I run this tool?" question.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub id: String,
+    /// The tool being requested, e.g. "Bash" or "Write".
+    pub tool: String,
+    /// The tool's arguments as raw JSON.
+    pub input: String,
+    /// A one-line human rendering of tool + input ([`summary`]).
+    pub summary: String,
+}
+
+/// The human's answer to a [`PermissionRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionDecision {
+    /// A denial carries `reason` back to the model so it can adapt.
+    pub allow: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// On an allow, approve the tool for the rest of the turn.
+    #[serde(skip_serializing_if = "crate::json::is_false")]
+    pub remember: bool,
+}
+
+/// The human-facing tool name: `mcp__server__tool` names become a spaced
+/// tool segment, everything else (Bash, Write) stays as is.
+pub fn tool_label(tool: &str) -> String {
+    let tool = tool.trim();
+    if tool.is_empty() {
+        return String::new();
+    }
+    if tool.starts_with("mcp__") {
+        return humanize_snake(tool.rsplit("__").next().unwrap_or_default());
+    }
+    tool.to_owned()
+}
+
+fn humanize_snake(s: &str) -> String {
+    let s = s.replace('_', " ");
+    let s = s.trim();
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if f.is_ascii_lowercase() => format!("{}{}", f.to_ascii_uppercase(), c.as_str()),
+        _ => s.to_owned(),
+    }
+}
+
+/// One line per tool call: the label plus the field that tells the human
+/// what will happen, so the yes/no is informed without expanding anything.
+pub fn summary(tool: &str, input: &str) -> String {
+    let label = tool_label(tool);
+    let fields = match serde_json::from_str::<Value>(input) {
+        Ok(Value::Object(m)) if !m.is_empty() => m,
+        _ => return label,
+    };
+    for k in [
+        "command",
+        "file_path",
+        "path",
+        "url",
+        "pattern",
+        "query",
+        "status",
+        "summary",
+        "message",
+        "finding_id",
+        "name",
+        "role",
+        "instruction",
+        "step_id",
+        "plan",
+        "title",
+    ] {
+        if let Some(Value::String(s)) = fields.get(k)
+            && !s.trim().is_empty()
+        {
+            return format!("{label}: {}", truncate_line(s, 160));
+        }
+    }
+    let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    format!("{label} ({})", keys.join(", "))
+}
+
+fn truncate_line(s: &str, max: usize) -> String {
+    let mut s = s.trim().to_owned();
+    if let Some(i) = s.find('\n') {
+        s.truncate(i);
+        s.push_str(" …");
+    }
+    if s.len() > max {
+        return format!("{}…", &s[..s.floor_char_boundary(max)]);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels() {
+        for (tool, want) in [
+            ("Bash", "Bash"),
+            ("mcp__app__list_findings", "List findings"),
+            ("mcp__app__unknown_widget", "Unknown widget"),
+            ("mcp__other__do_thing", "Do thing"),
+            ("  ", ""),
+        ] {
+            assert_eq!(tool_label(tool), want, "{tool}");
+        }
+    }
+
+    #[test]
+    fn summary_shows_the_deciding_detail() {
+        for (tool, input, want) in [
+            (
+                "Bash",
+                r#"{"command":"rm -rf build","description":"clean"}"#,
+                "Bash: rm -rf build",
+            ),
+            (
+                "Write",
+                r#"{"file_path":"/tmp/x.go","content":"package x"}"#,
+                "Write: /tmp/x.go",
+            ),
+            (
+                "WebFetch",
+                r#"{"url":"https://example.com"}"#,
+                "WebFetch: https://example.com",
+            ),
+            ("Weird", r#"{"zeta":1,"alpha":2}"#, "Weird (alpha, zeta)"),
+            ("Broken", "not json", "Broken"),
+            ("Empty", "{}", "Empty"),
+            (
+                "mcp__app__list_findings",
+                r#"{"status":"open"}"#,
+                "List findings: open",
+            ),
+        ] {
+            assert_eq!(summary(tool, input), want, "{tool} {input}");
+        }
+        let got = summary("Bash", r#"{"command":"line one\nline two"}"#);
+        assert_eq!(got, "Bash: line one …");
+    }
+
+    #[test]
+    fn summary_caps_long_values() {
+        let got = summary("Bash", &format!(r#"{{"command":"{}"}}"#, "x".repeat(200)));
+        assert_eq!(got, format!("Bash: {}…", "x".repeat(160)));
+    }
+}
