@@ -138,7 +138,7 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 - [x] Name: `saddler` (`saddler` and `saddler-core` were free on crates.io as of 2026-12-07; optionally publish 0.0.0 placeholders to hold them).
 - [x] Ownership: recur and selekt are Celestia projects, so their code can be ported into saddler as-is.
 - [x] Location: local working copy at `~/Development/celestiaorg/saddler`; remote under the `celestiaorg` GitHub org (repo TBD).
-- [ ] License: dual `MIT OR Apache-2.0` by default (Rust convention; Apache adds a patent grant). Switch to MIT-only if preferred; final before tagging 0.1.
+- [x] License: dual `MIT OR Apache-2.0`.
 - [x] Rust floor: edition 2024 and recur's toolchain (1.100), since the code comes from recur. selekt (2021 / 1.94) bumps when it adopts the SDK.
 
 ### Phase 1: core

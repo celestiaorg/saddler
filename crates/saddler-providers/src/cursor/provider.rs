@@ -364,6 +364,10 @@ impl Provider for CursorProvider {
         display_tool(name, input)
     }
 
+    fn display_tool_result(&self, name: &str, result: &str) -> String {
+        crate::cursor::cursor_tool_result_text(name, result)
+    }
+
     /// Stops the directory's bridge before it goes away, then removes its
     /// `~/.cursor/projects/<slug>` tree.
     async fn release_cwd(&self, cwd: &Path) -> Result<(), ProviderError> {

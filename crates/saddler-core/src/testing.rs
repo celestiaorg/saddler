@@ -229,6 +229,13 @@ impl Provider for ScriptedProvider {
             .is_none_or(|p| p.resume_handle_fits(handle))
     }
 
+    fn display_tool_result(&self, name: &str, result: &str) -> String {
+        self.imitate.as_ref().map_or_else(
+            || result.to_owned(),
+            |p| p.display_tool_result(name, result),
+        )
+    }
+
     fn display_tool(&self, name: &str, input: &str) -> ToolDisplay {
         match &self.imitate {
             Some(p) => p.display_tool(name, input),

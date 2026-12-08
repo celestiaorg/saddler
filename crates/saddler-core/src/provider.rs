@@ -93,6 +93,11 @@ pub trait Provider: Send + Sync + 'static {
         Ok(())
     }
 
+    /// A raw tool result as a transcript shows it. Default: passthrough.
+    fn display_tool_result(&self, _name: &str, result: &str) -> String {
+        result.to_owned()
+    }
+
     /// Stops pooled processes.
     async fn shutdown(&self) {}
 }
