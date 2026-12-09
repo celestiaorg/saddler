@@ -1270,6 +1270,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "saddler"
+version = "0.1.0"
+dependencies = [
+ "saddler-core",
+ "saddler-mcp",
+ "saddler-providers",
+ "saddler-session",
+ "saddler-store",
+]
+
+[[package]]
 name = "saddler-core"
 version = "0.1.0"
 dependencies = [

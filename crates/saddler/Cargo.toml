@@ -1,0 +1,34 @@
+[package]
+name = "saddler"
+description = "Drive local coding agents (Claude Code, Codex, Cursor, ACP agents, OpenAI-compatible endpoints) from Rust: one dependency for the whole saddler SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["claude", "codex", "cursor", "acp", "compatible", "sqlite"]
+claude = ["saddler-providers/claude"]
+codex = ["saddler-providers/codex"]
+cursor = ["saddler-providers/cursor"]
+acp = ["saddler-providers/acp"]
+compatible = ["saddler-providers/compatible"]
+sqlite = ["saddler-store/sqlite"]
+jsonl = ["saddler-store/jsonl"]
+memory = ["saddler-store/memory"]
+conformance = ["saddler-store/conformance"]
+testing = ["saddler-core/testing"]
+
+[dependencies]
+saddler-core.workspace = true
+saddler-mcp.workspace = true
+saddler-providers = { workspace = true, default-features = false }
+saddler-session.workspace = true
+saddler-store = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

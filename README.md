@@ -19,19 +19,19 @@ front page has a compiling example.
 
 | Crate | What it holds |
 |---|---|
+| `saddler` | All of the below in one dependency: core types at the root, the other crates as `providers`, `mcp`, `store` and `session`. Its features pass through to them. |
 | `saddler-core` | Types and traits, no I/O: `Provider`, `TurnRequest`, `TurnContext`, `AgentEvent`, `EventSink`, `ToolHost`, `PermissionAsker`, `HistorySource`, `SteerInbox`, `ProviderError`, `Message`/`ContentBlock`. |
 | `saddler-providers` | The harnesses: `claude`, `codex`, `cursor`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
 | `saddler-mcp` | An MCP server on 127.0.0.1 that serves an app's `ToolHost` to harnesses, with an allowlist for each turn and permission routing. |
 | `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite`, `jsonl` and `memory` engines, and a conformance suite. |
 | `saddler-session` | `Sessions`: turns on a stored session with resume, provider switching (the transcript carries over), fork and rewind. Also `transcript::transcript_xml`, the provider-neutral transcript replay. |
 
-saddler is not on crates.io. Depend on a tag (providers default to all five
-harnesses; pick the ones you need):
+Depend on `saddler` (defaults: every harness and SQLite; pick the ones you
+need), or on the individual crates:
 
 ```toml
 [dependencies]
-saddler-core = { git = "https://github.com/celestiaorg/saddler", tag = "v0.1.0" }
-saddler-providers = { git = "https://github.com/celestiaorg/saddler", tag = "v0.1.0", default-features = false, features = ["claude", "codex"] }
+saddler = { version = "0.1", default-features = false, features = ["claude", "codex", "sqlite"] }
 ```
 
 ## Examples
@@ -882,7 +882,7 @@ Then run the conformance suite from your tests on a fresh, empty store:
 
 ```toml
 [dev-dependencies]
-saddler-store = { git = "https://github.com/celestiaorg/saddler", tag = "v0.1.0", default-features = false, features = ["conformance"] }
+saddler-store = { version = "0.1", default-features = false, features = ["conformance"] }
 ```
 
 ```rust
@@ -899,6 +899,7 @@ async fn conformance() {
 
 | Crate | Feature | Default | Enables |
 |---|---|---|---|
+| `saddler` | every feature below except `testing` (core only) | harnesses + `sqlite` | the same feature on the crate it belongs to |
 | `saddler-providers` | `claude`, `codex`, `cursor`, `acp`, `compatible` | all | each harness |
 | `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript` (plus hidden internals for this crate's own tests) |
 | `saddler-store` | `sqlite` | yes | `sqlite::SqliteStore` (bundled SQLite) |
