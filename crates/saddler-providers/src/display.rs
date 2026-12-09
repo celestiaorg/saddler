@@ -5,7 +5,7 @@ use saddler_core::Provider;
 use serde_json::{Map, Value};
 
 /// Feed summaries stay readable when expanded; collapsed rows clip in the UI.
-pub const FEED_INPUT_LIMIT: usize = 8000;
+pub(crate) const FEED_INPUT_LIMIT: usize = 8000;
 
 /// The feed summary of a raw provider tool call, via the provider's common
 /// vocabulary so wording matches across providers.
@@ -16,7 +16,8 @@ pub fn summarize_display_input(provider: &dyn Provider, name: &str, input: &str)
 
 /// Cursor and Codex tool names in the common vocabulary; unknown names pass
 /// through, so a tool added after this build renders with its raw name.
-pub fn canonical_tool(name: &str) -> &str {
+#[cfg_attr(not(any(feature = "codex", feature = "cursor")), allow(dead_code))]
+pub(crate) fn canonical_tool(name: &str) -> &str {
     match name {
         "shell" => "Bash",
         "read" => "Read",
@@ -35,7 +36,8 @@ pub fn canonical_tool(name: &str) -> &str {
 /// The plan markdown of a Cursor `createPlan` input; empty when missing,
 /// malformed, or not yet filled in (Cursor streams a first `{"plan":""}`
 /// frame).
-pub fn create_plan_body(raw: &str) -> String {
+#[cfg_attr(not(feature = "cursor"), allow(dead_code))]
+pub(crate) fn create_plan_body(raw: &str) -> String {
     serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| v.get("plan")?.as_str().map(|p| p.trim().to_owned()))
@@ -44,7 +46,8 @@ pub fn create_plan_body(raw: &str) -> String {
 
 /// Claude Code renamed `Task` to `Agent` in v2.1.63; the common vocabulary
 /// keeps `Task`.
-pub fn canonical_claude_tool(name: &str) -> &str {
+#[cfg_attr(not(any(feature = "claude", feature = "compatible")), allow(dead_code))]
+pub(crate) fn canonical_claude_tool(name: &str) -> &str {
     match name {
         "Agent" => "Task",
         _ => name,
@@ -53,13 +56,14 @@ pub fn canonical_claude_tool(name: &str) -> &str {
 
 /// Claude Code's background-Task ack. Anchored to the ack prefix so a file
 /// that merely mentions the phrase is not taken for one.
-pub fn is_subagent_launch_meta(s: &str) -> bool {
+#[cfg_attr(not(feature = "claude"), allow(dead_code))]
+pub(crate) fn is_subagent_launch_meta(s: &str) -> bool {
     s.trim().starts_with("Async agent launched successfully")
 }
 
 /// At most `n` bytes plus an ellipsis, cut on a rune start at or before byte
 /// `n - 1`.
-pub fn truncate(s: &str, n: usize) -> String {
+pub(crate) fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_owned();
     }

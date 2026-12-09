@@ -55,12 +55,8 @@ fn cursor_project_root(home: Option<&Path>, dir: &str) -> std::io::Result<Option
 /// especially `terminals/`. Node reports a missing cwd as
 /// `Error: spawn /bin/zsh ENOENT`, which Cursor does not catch: it kills the
 /// whole bridge and leaves the agent with a stuck active run. Directories
-/// the SDK never opened as a project never get them.
-pub fn ensure_cursor_project_dirs(dir: &Path) -> std::io::Result<()> {
-    ensure_cursor_project_dirs_in(None, dir)
-}
-
-/// [`ensure_cursor_project_dirs`] under an explicit home (`None` = `$HOME`).
+/// the SDK never opened as a project never get them. `home` `None` is
+/// `$HOME`.
 pub(crate) fn ensure_cursor_project_dirs_in(
     home: Option<&Path>,
     dir: &Path,
@@ -80,10 +76,6 @@ pub(crate) fn ensure_cursor_project_dirs_in(
 
 /// Deletes the whole `~/.cursor/projects/<slug>/` tree for a working directory being
 /// removed so Cursor metadata does not accumulate. Missing dirs are fine.
-pub fn remove_cursor_project_dirs(dir: &Path) -> std::io::Result<()> {
-    remove_cursor_project_dirs_in(None, dir)
-}
-
 pub(crate) fn remove_cursor_project_dirs_in(
     home: Option<&Path>,
     dir: &Path,

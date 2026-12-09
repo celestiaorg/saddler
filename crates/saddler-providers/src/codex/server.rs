@@ -173,6 +173,7 @@ impl Server {
     }
 
     /// Whether the process is still running.
+    #[cfg(test)]
     pub fn alive(&self) -> bool {
         !*self.reaped.borrow()
     }
@@ -259,7 +260,7 @@ pub fn seed_auth(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// In `CODEX_HOME`, marks `auth.json` as a browser sign-in through
-/// [`crate::codex::login`], so the machine `codex login` must not replace it.
+/// `codex::login`, so the machine `codex login` must not replace it.
 pub const BROWSER_LOGIN_MARKER: &str = "browser-login";
 
 /// Records that `home`'s `auth.json` is a browser sign-in.

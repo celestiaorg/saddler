@@ -256,9 +256,8 @@ impl Session {
 /// [`locate`](crate::codex::locate::locate) accepts only native binaries, so `codex`
 /// is a symlink to `/bin/sh`, which runs `codex app-server …` as the script
 /// `<dir>/app-server`.
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub fn fake_login_server(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
+#[cfg(test)]
+fn fake_login_server(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
     let bin = dir.join("codex");
     std::fs::write(dir.join("mode"), mode).expect("write mode");
     let script = format!(

@@ -21,7 +21,7 @@ const CURSOR_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CursorStatus {
-    /// A bridge was found (see [`crate::cursor::locate`]).
+    /// A bridge was found (see [`CursorConfig::bridge_path`](super::CursorConfig::bridge_path)).
     pub bridge_installed: bool,
     /// The bridge launcher in use.
     pub bridge_path: String,

@@ -87,7 +87,8 @@ impl Client {
     /// POSTs a Responses `req` with `stream: true` and calls `emit` for each
     /// parsed event. A JSON (non-SSE) answer is decoded into the same events.
     /// Chat Completions bodies go through [`Client::stream_json`].
-    pub async fn stream(
+    #[cfg(test)]
+    pub(crate) async fn stream(
         &self,
         cancel: &CancellationToken,
         mut req: Request,
@@ -102,7 +103,7 @@ impl Client {
 
     /// POSTs a pre-built JSON body (after flag wiring) to the selected API
     /// and calls `emit` with Responses-shaped events.
-    pub async fn stream_json(
+    pub(crate) async fn stream_json(
         &self,
         cancel: &CancellationToken,
         body: String,

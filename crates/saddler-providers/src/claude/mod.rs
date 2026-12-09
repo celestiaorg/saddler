@@ -1,18 +1,23 @@
 //! Claude Code provider (headless `claude -p` stream-json).
 //!
-//! The allowlist translation is documented on [`args`].
+//! `TurnRequest::allowed_tools` becomes `--allowedTools`; the edit builtins
+//! are denied when the list omits them, plus [`ALWAYS_DENIED`] and
+//! [`ClaudeConfig::deny_builtins`].
 
-pub mod args;
-pub mod flags;
+mod flags;
 #[cfg(test)]
 mod golden;
-pub mod input;
 mod proc;
 mod runner;
-pub mod status;
-pub mod stream;
+mod status;
 #[cfg(feature = "testing")]
 pub mod testing;
+internal_mods!(args, input, stream);
+
+pub use args::{
+    ALWAYS_DENIED, ASK_USER_BUILTIN, BACKGROUND_BUILTINS, EDIT_BUILTINS, REPORT_FINDINGS_BUILTIN,
+    SKILL_BUILTIN, SUBAGENT_BUILTINS, TODO_BUILTINS,
+};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -40,9 +45,9 @@ pub struct ClaudeConfig {
     /// Environment variables spawned CLIs must not inherit (secrets), for
     /// probes and turns; turns add [`TurnRequest::env_scrub`].
     pub env_scrub: Vec<String>,
-    /// Builtins denied on top of [`args::ALWAYS_DENIED`] whenever builtins
-    /// are visible, e.g. [`args::SKILL_BUILTIN`], [`args::SUBAGENT_BUILTINS`]
-    /// or [`args::TODO_BUILTINS`] when the app serves those itself.
+    /// Builtins denied on top of [`ALWAYS_DENIED`] whenever builtins are
+    /// visible, e.g. [`SKILL_BUILTIN`], [`SUBAGENT_BUILTINS`] or
+    /// [`TODO_BUILTINS`] when the app serves those itself.
     pub deny_builtins: Vec<String>,
     /// Where each running turn records its pid, so the next launch can kill
     /// what a crashed host app left running; empty = untracked.

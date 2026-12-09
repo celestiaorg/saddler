@@ -19,7 +19,6 @@ use saddler_core::{
     ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
 
-pub use turn::display;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use turn::replay;
@@ -157,7 +156,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: false,
 };
 
-pub use crate::discover::find_binary;
+use crate::discover::find_binary;
 
 impl AcpProvider {
     /// A provider for `cfg`. Spawns nothing until a turn or probe runs.

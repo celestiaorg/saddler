@@ -68,7 +68,7 @@ pub struct CursorConfig {
     /// by [`CursorProvider::start_login`]. `None` = no browser sign-in.
     pub auth_file: Option<PathBuf>,
     /// The name of the key minted at sign-in, as the Cursor dashboard lists
-    /// it. Empty = [`crate::cursor::login::DEFAULT_KEY_NAME`].
+    /// it. Empty = `saddler`.
     pub key_name: String,
     /// Cursor's sign-in endpoints.
     pub auth_endpoints: AuthEndpoints,
@@ -160,12 +160,6 @@ impl CursorProvider {
         }
     }
 
-    /// Seeds the cache a successful live list fills.
-    #[cfg(feature = "testing")]
-    pub fn remember_models(&self, models: Vec<Model>) {
-        *self.catalog.lock() = Some(models);
-    }
-
     fn locate(&self) -> Result<PathBuf, String> {
         locate(&self.cfg.install_dir, &self.cfg.bridge_path)
     }
@@ -189,8 +183,8 @@ impl CursorProvider {
     }
 
     /// Starts a browser sign-in and returns the URL to open; a second call
-    /// while one is pending returns the same sign-in. Bounded by
-    /// [`LOGIN_TIMEOUT`].
+    /// while one is pending returns the same sign-in. It expires after 3
+    /// minutes.
     pub async fn start_login(&self) -> Result<CursorLogin, String> {
         let auth = self.auth.clone().ok_or(NO_AUTH_FILE)?;
         self.logins.start(auth, LOGIN_TIMEOUT).await

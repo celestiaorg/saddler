@@ -3,15 +3,15 @@
 //! the app's tools run in-process through `TurnContext::tools`, and history
 //! is rebuilt from `TurnContext::history` every turn.
 
-pub mod catalog;
-pub mod chat;
-pub mod client;
-pub mod config;
-pub mod flags;
+mod catalog;
+mod chat;
+mod client;
+mod config;
+mod flags;
 mod harness;
-pub mod history;
-pub mod sse;
-pub mod types;
+mod history;
+mod sse;
+mod types;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -24,14 +24,16 @@ use saddler_core::{
     TurnContext, TurnRequest, TurnResult,
 };
 
-pub use catalog::{compatible_catalog_models, compatible_flag_dims, parse_models};
-pub use client::{Client, ClientError};
+#[cfg(test)]
+use catalog::compatible_catalog_models;
+pub use client::Client;
 pub use config::{
     CompatibleApi, CompatibleError, CompatibleFlagDim, CompatibleFlagOption, CompatibleModel,
     CompatibleProvider, compatible_flag_preset, normalize_compatible_provider,
     valid_compatible_wire, validate_compatible_providers,
 };
-pub use harness::{
+#[cfg(test)]
+use harness::{
     HARNESS_PARALLEL_LIMIT, responses_fresh_input, terminal_response_error, tool_allowed_on_turn,
 };
 
@@ -40,7 +42,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The harness: in-process tools, live steers between rounds, history from
 /// the app's transcript. The app's [`saddler_core::ToolHost`] does its own
 /// permission checks.
-pub const HARNESS_CAPS: ProviderCaps = ProviderCaps {
+const HARNESS_CAPS: ProviderCaps = ProviderCaps {
     permission: PermissionRoute::None,
     steer: SteerSupport::Live,
     history: HistoryMode::App,
@@ -196,7 +198,7 @@ impl Provider for CompatibleHarness {
     }
 
     fn cached_models(&self) -> Vec<ModelChoice> {
-        compatible_catalog_models(&self.effective())
+        catalog::compatible_catalog_models(&self.effective())
     }
 
     fn context_window(&self, model: &str, _flags: &Flags) -> i64 {

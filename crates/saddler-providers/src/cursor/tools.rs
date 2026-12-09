@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use saddler_core::ToolDisplay;
 
-pub use crate::display::canonical_tool;
+pub(crate) use crate::display::canonical_tool;
 use crate::display::{FEED_INPUT_LIMIT, truncate};
 
 use crate::cursor::events::{TOOL_NAME_MCP, tool_call_args};

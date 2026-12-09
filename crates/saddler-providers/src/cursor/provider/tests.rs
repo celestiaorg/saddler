@@ -384,7 +384,7 @@ async fn release_cwd_drops_bridge_and_project_dirs() {
     let wt = tempfile::tempdir().unwrap();
     let (res, _) = turn(&f.p, wt.path(), CancellationToken::new()).await;
     res.unwrap();
-    let slug = crate::cursor::cursor_project_slug(&wt.path().to_string_lossy());
+    let slug = crate::cursor::projectdirs::cursor_project_slug(&wt.path().to_string_lossy());
     let proj = f.home.path().join(".cursor/projects").join(&slug);
     assert!(proj.join("terminals").is_dir());
     f.p.release_cwd(wt.path()).await.unwrap();

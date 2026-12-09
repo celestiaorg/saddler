@@ -101,7 +101,7 @@ fn slugs_redaction_interactions_errors_match_go() {
     let g = pkg();
     for row in g["slugs"].as_array().unwrap() {
         assert_eq!(
-            crate::cursor::cursor_project_slug(s(&row[0])),
+            crate::cursor::projectdirs::cursor_project_slug(s(&row[0])),
             s(&row[1]),
             "{}",
             row[0]
@@ -265,7 +265,7 @@ fn wire_prompts_match_go() {
         },
     ];
     let r = crate::cursor::runner::CursorRunner::new(
-        crate::cursor::Bridge::bound("http://127.0.0.1:9", "", None),
+        crate::cursor::bridge::Bridge::bound("http://127.0.0.1:9", "", None),
         "",
     );
     for row in g["wire"].as_array().unwrap() {

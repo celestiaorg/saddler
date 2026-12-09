@@ -133,8 +133,8 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
 - **Login.** `claude auth login` (`claude::LOGIN_HINT`). `status()` reports
   the account and plan.
 - **Config.** `env` / `env_scrub` (variables added to or removed from every
-  spawned `claude`), `deny_builtins` (e.g. `args::SKILL_BUILTIN`,
-  `args::SUBAGENT_BUILTINS`, `args::TODO_BUILTINS` when the app serves those
+  spawned `claude`), `deny_builtins` (e.g. `claude::SKILL_BUILTIN`,
+  `claude::SUBAGENT_BUILTINS`, `claude::TODO_BUILTINS` when the app serves those
   itself), `turn_pid_dir` (records each turn's pid; call
   `reap_stale_turns()` at startup to kill what a crash left running) and
   `projects_dir` (Claude's `~/.claude/projects`; lets `resume_handle_fits`
@@ -151,7 +151,9 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
 - **Install and discovery.** `CodexConfig::bin`, else `codex` from
   `find_binary`, then the Homebrew cask locations. The npm JS shim is
   rejected; install the native CLI. `enabled_tools` (the per-turn host tool
-  scoping) needs Codex 0.170 or newer.
+  scoping) needs Codex 0.48 or newer. Older Codex ignores the key and lists
+  every host tool to the model, but the MCP server still lists and runs only
+  the allowlisted ones.
 - **Home.** Codex runs with a provider-owned `CODEX_HOME`
   (`CodexConfig::home`, default `<tmp>/saddler-codex-home`). Use a durable
   dir so threads resume across restarts. `~/.codex` is only read.
@@ -163,7 +165,7 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   the provider's home. `codex::LOGIN_HINT` is `codex login`.
 - **Config.** `network_access` (network for `workspace-write` turns),
   `env` / `env_scrub`, and `config_overrides` (extra `-c key=value`, e.g.
-  `codex::mcp::NO_SKILLS`, `codex::mcp::NO_SUBAGENTS`).
+  `codex::NO_SKILLS`, `codex::NO_SUBAGENTS`).
 - **Quirks.** One `codex app-server` per turn. `system_prompt` becomes
   developer instructions. Sandbox: read-only for a read-only allowlist,
   `workspace-write` otherwise, `danger-full-access` under `Bypass`.
@@ -672,7 +674,7 @@ async fn conformance() {
 | Crate | Feature | Default | Enables |
 |---|---|---|---|
 | `saddler-providers` | `claude`, `codex`, `cursor`, `acp`, `compatible` | all | each harness |
-| `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript`, `CodexProvider::remember_models`, `CursorProvider::remember_models` |
+| `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript` (plus hidden internals for this crate's own tests) |
 | `saddler-store` | `sqlite` | yes | `sqlite::SqliteStore` (bundled SQLite) |
 | `saddler-store` | `memory` | no | `memory::MemoryStore` |
 | `saddler-store` | `jsonl` | no | `jsonl::JsonlStore` (one JSONL log per session) |

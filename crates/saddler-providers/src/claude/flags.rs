@@ -37,13 +37,6 @@ pub fn context_window(model: &str, flags: &Flags) -> i64 {
     200_000
 }
 
-/// Whether a context dimension was set (including legacy `300k`). Apps
-/// resolve a stored message's window from the flags only when a
-/// model or this flag is known.
-pub fn has_context_flag(flags: &Flags) -> bool {
-    flags.contains_key("context")
-}
-
 /// Models that always run with a 1M window on the Anthropic API.
 fn always_1m(model: &str) -> bool {
     let id = bare_model_id(model);
@@ -330,11 +323,9 @@ mod tests {
     }
 
     #[test]
-    fn effort_and_context_flag() {
+    fn effort_flag() {
         assert_eq!(effort(&flags(&[("effort", "high")])), "high");
         assert_eq!(effort(&Flags::new()), "");
-        assert!(has_context_flag(&flags(&[("context", "300k")])));
-        assert!(!has_context_flag(&Flags::new()));
     }
 
     #[test]

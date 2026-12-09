@@ -47,6 +47,7 @@ pub enum PatchError {
 
 impl PatchError {
     /// Whether the bridge is not one saddler knows how to patch.
+    #[cfg(test)]
     pub fn unsupported(&self) -> bool {
         matches!(self, Self::Unsupported(_))
     }

@@ -57,6 +57,19 @@
 
 #![warn(missing_docs)]
 
+/// Declares modules integration tests reach into: `pub` and hidden under the
+/// `testing` feature, private otherwise.
+#[allow(unused_macros)]
+macro_rules! internal_mods {
+    ($($m:ident),* $(,)?) => {$(
+        #[cfg(feature = "testing")]
+        #[doc(hidden)]
+        pub mod $m;
+        #[cfg(not(feature = "testing"))]
+        mod $m;
+    )*};
+}
+
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
 struct ReadmeDoctests;

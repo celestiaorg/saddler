@@ -542,6 +542,7 @@ pub(crate) fn encode_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// A Connect frame for tests and fakes.
+#[cfg(test)]
 pub fn encode_connect_frame(end_stream: bool, payload: &[u8]) -> Vec<u8> {
     encode_frame(if end_stream { END_STREAM_FLAG } else { 0 }, payload)
 }

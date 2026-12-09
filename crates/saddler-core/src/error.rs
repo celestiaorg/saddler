@@ -19,7 +19,7 @@ use crate::event::TurnResult;
 /// Matched case-insensitively against a failure's full text (error + result
 /// subtype + text + stderr tail). Each names a condition expected to clear on
 /// its own or after the user changes a limit.
-pub const TRANSIENT_MARKERS: &[&str] = &[
+pub(crate) const TRANSIENT_MARKERS: &[&str] = &[
     // Spend / usage / quota ceilings.
     "spend limit",
     "monthly spend",
@@ -69,7 +69,7 @@ pub const TRANSIENT_MARKERS: &[&str] = &[
 ];
 
 /// The error detail when Codex's ChatGPT login has expired.
-pub const CODEX_LOGIN_EXPIRED: &str = "Codex login expired: run `codex login`, then retry.";
+pub(crate) const CODEX_LOGIN_EXPIRED: &str = "Codex login expired: run `codex login`, then retry.";
 
 /// How a provider failed, as far as the provider can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +90,7 @@ pub enum ErrorKind {
 }
 
 /// A failed turn. `partial` is whatever result the turn produced before it
-/// failed; its stderr, subtype and text feed [`classify`] and
-/// [`failure_reason`].
+/// failed; its stderr, subtype and text feed [`classify`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct ProviderError {
@@ -169,15 +168,9 @@ pub fn classify(err: Option<&(dyn Error + 'static)>, res: &TurnResult) -> (Strin
     (reason, transient)
 }
 
-/// Whether `s` names a transient condition (scanning a plain phase error).
-pub fn has_transient_marker(s: &str) -> bool {
-    let hay = s.to_lowercase();
-    TRANSIENT_MARKERS.iter().any(|m| hay.contains(m))
-}
-
 /// The message shown for a failed turn: the provider's own text (stderr tail,
 /// then the error, then the result text), falling back to the subtype.
-pub fn failure_reason(err: Option<&(dyn Error + 'static)>, res: &TurnResult) -> String {
+pub(crate) fn failure_reason(err: Option<&(dyn Error + 'static)>, res: &TurnResult) -> String {
     let text = err_text(err);
     let hay = [res.stderr.as_str(), &text, &res.text].join("\n");
     let known = known_agent_error(&hay);
@@ -212,7 +205,7 @@ pub fn failure_reason(err: Option<&(dyn Error + 'static)>, res: &TurnResult) -> 
 
 /// Maps CLI dumps saddler recognizes onto a complete sentence; empty otherwise.
 // simplify: one Codex auth phrase; add rows if another dump needs a sentence.
-pub fn known_agent_error(s: &str) -> &'static str {
+pub(crate) fn known_agent_error(s: &str) -> &'static str {
     let low = strip_vt(s).to_lowercase();
     if low.contains("failed to refresh token")
         || (low.contains("codex_login") && low.contains("401"))
@@ -224,7 +217,7 @@ pub fn known_agent_error(s: &str) -> &'static str {
 
 /// Strips terminal escapes and a CLI log prefix (`2026-…Z ERROR codex::x - `)
 /// from one error line, dropping a trailing JSON dump after such a prefix.
-pub fn tidy(s: &str) -> String {
+pub(crate) fn tidy(s: &str) -> String {
     let stripped = strip_vt(s);
     let s = stripped.trim();
     let t = strip_cli_log_prefix(s);
@@ -264,7 +257,7 @@ fn cli_log_head(head: &str) -> bool {
 
 /// The first non-empty line, trimmed and capped at 300 bytes, so a
 /// multi-page stderr dump does not become a status line.
-pub fn first_line(s: &str) -> String {
+pub(crate) fn first_line(s: &str) -> String {
     const MAX: usize = 300;
     let s = strip_vt(s);
     for ln in s.split('\n') {
@@ -476,7 +469,5 @@ mod tests {
         struct Wrap(#[source] ProviderError);
         let w = Wrap(ProviderError::new(ErrorKind::Transient, "blip"));
         assert!(classify(Some(&w), &TurnResult::default()).1);
-        assert!(has_transient_marker("dial tcp: I/O TIMEOUT"));
-        assert!(!has_transient_marker("merge conflict"));
     }
 }

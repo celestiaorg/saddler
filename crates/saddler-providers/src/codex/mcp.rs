@@ -21,6 +21,8 @@ pub struct McpServer {
     /// Streamable-HTTP headers (Linear, custom). Never log.
     pub http_headers: BTreeMap<String, String>,
     /// Codex's `enabled_tools`: the only tools it exposes from this server.
+    /// Codex before 0.48 ignores it; the host MCP server enforces the
+    /// allowlist either way.
     /// `None` exposes all.
     pub enabled_tools: Option<Vec<String>>,
 }
