@@ -131,11 +131,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rusqlite",
- "saddler-core",
- "saddler-mcp",
- "saddler-providers",
- "saddler-session",
- "saddler-store",
+ "saddler",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -278,9 +274,7 @@ name = "endpoint"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "saddler-core",
- "saddler-providers",
- "saddler-store",
+ "saddler",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -864,10 +858,7 @@ name = "minimal"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "saddler-core",
- "saddler-mcp",
- "saddler-providers",
- "saddler-store",
+ "saddler",
  "serde_json",
  "tokio",
  "tokio-util",

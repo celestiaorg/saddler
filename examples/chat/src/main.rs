@@ -1,5 +1,5 @@
 //! An interactive chat with any provider, stored in SQLite and resumed
-//! across runs. `saddler_session::Sessions` runs the turns, so the chat can
+//! across runs. `saddler::session::Sessions` runs the turns, so the chat can
 //! switch providers, fork and rewind without losing the conversation.
 //!
 //! ```text
@@ -19,19 +19,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use rusqlite::Connection;
-use saddler_core::permission::summary;
-use saddler_core::{
+use saddler::permission::summary;
+use saddler::providers::acp::{AcpConfig, AcpProvider, builtin_agent};
+use saddler::providers::claude::{ClaudeConfig, ClaudeProvider};
+use saddler::providers::codex::{CodexConfig, CodexProvider};
+use saddler::providers::cursor::{CursorConfig, CursorProvider};
+use saddler::session::Sessions;
+use saddler::store::sqlite::SqliteStore;
+use saddler::store::{NewSession, Session, SessionStore};
+use saddler::{
     AgentEvent, Availability, ErrorKind, MessageId, PermissionAbandoned, PermissionAsker,
     PermissionDecision, PermissionMode, PermissionRequest, Provider, TokenUsage, ToolCallMeta,
     ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest, TurnResult, parse_model_ref,
 };
-use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
-use saddler_providers::claude::{ClaudeConfig, ClaudeProvider};
-use saddler_providers::codex::{CodexConfig, CodexProvider};
-use saddler_providers::cursor::{CursorConfig, CursorProvider};
-use saddler_session::Sessions;
-use saddler_store::sqlite::SqliteStore;
-use saddler_store::{NewSession, Session, SessionStore};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -294,7 +294,7 @@ impl View {
             } if !to_model.is_empty() => {
                 self.line(&yellow(format!("↯ {from_model} → {to_model}")));
             }
-            AgentEvent::Compact { status, .. } if status == saddler_core::event::COMPACT_DONE => {
+            AgentEvent::Compact { status, .. } if status == saddler::event::COMPACT_DONE => {
                 self.line(&dim("context compacted"));
             }
             _ => {}
@@ -314,7 +314,7 @@ struct Chat {
     sessions: Sessions,
     store: Arc<dyn SessionStore>,
     session: Session,
-    mcp: saddler_mcp::Server,
+    mcp: saddler::mcp::Server,
     notes: Arc<dyn ToolHost>,
     db: Db,
     asker: Arc<dyn PermissionAsker>,
@@ -670,7 +670,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let store: Arc<dyn SessionStore> = Arc::new(SqliteStore::open(db.clone(), "saddler_").await?);
 
     let last = store.list_sessions(SCOPE).await?.pop();
-    let mcp = saddler_mcp::Server::new();
+    let mcp = saddler::mcp::Server::new();
     mcp.start().await?;
     let lines = stdin_lines();
     let mut chat = Chat {

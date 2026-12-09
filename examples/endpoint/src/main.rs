@@ -16,15 +16,15 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use saddler_core::{
+use saddler::providers::compatible::{
+    Client, CompatibleApi, CompatibleConfig, CompatibleHarness, CompatibleProvider,
+};
+use saddler::store::memory::MemoryStore;
+use saddler::store::{NewMessage, NewSession, Recorder, SessionStore, StoreHistory};
+use saddler::{
     AgentEvent, ContentBlock, EventSink, OutputSchema, Provider, Role, SessionId, StreamStatus,
     ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest, TurnResult,
 };
-use saddler_providers::compatible::{
-    Client, CompatibleApi, CompatibleConfig, CompatibleHarness, CompatibleProvider,
-};
-use saddler_store::memory::MemoryStore;
-use saddler_store::{NewMessage, NewSession, Recorder, SessionStore, StoreHistory};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 

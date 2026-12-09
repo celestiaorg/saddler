@@ -10,15 +10,15 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use saddler_core::{
+use saddler::providers::acp::{AcpConfig, AcpProvider, builtin_agent};
+use saddler::providers::claude::{ClaudeConfig, ClaudeProvider};
+use saddler::providers::codex::{CodexConfig, CodexProvider};
+use saddler::store::memory::MemoryStore;
+use saddler::store::{NewMessage, NewSession, Recorder, SessionStore};
+use saddler::{
     AgentEvent, Availability, ContentBlock, EventSink, Provider, Role, StreamStatus, ToolCallMeta,
     ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
 };
-use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
-use saddler_providers::claude::{ClaudeConfig, ClaudeProvider};
-use saddler_providers::codex::{CodexConfig, CodexProvider};
-use saddler_store::memory::MemoryStore;
-use saddler_store::{NewMessage, NewSession, Recorder, SessionStore};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -95,7 +95,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Serve the tool host to this turn; dropping `_reg` revokes the URL.
-    let mcp = saddler_mcp::Server::new();
+    let mcp = saddler::mcp::Server::new();
     mcp.start().await?;
     let allowed = Some(vec![format!("mcp__{SERVER}__add")]);
     let (host_mcp, _reg) = mcp.register(SERVER, Arc::new(Adder), allowed.clone(), None);

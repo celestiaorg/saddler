@@ -13,6 +13,7 @@ keywords = ["agent", "llm", "claude", "codex", "mcp"]
 categories = ["api-bindings", "asynchronous"]
 
 [workspace.dependencies]
+saddler = { path = "crates/saddler", version = "0.1.0" }
 saddler-core = { path = "crates/saddler-core", version = "0.1.0" }
 saddler-providers = { path = "crates/saddler-providers", version = "0.1.0" }
 saddler-mcp = { path = "crates/saddler-mcp", version = "0.1.0" }

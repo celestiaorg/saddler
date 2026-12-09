@@ -9,11 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-saddler-core.workspace = true
-saddler-mcp.workspace = true
-saddler-providers = { workspace = true, default-features = false, features = ["claude", "codex", "cursor", "acp"] }
-saddler-session.workspace = true
-saddler-store.workspace = true
+saddler = { workspace = true, default-features = false, features = ["claude", "codex", "cursor", "acp", "sqlite"] }
 async-trait.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
