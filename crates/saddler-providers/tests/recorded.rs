@@ -233,6 +233,33 @@ async fn claude_tools_and_thinking() {
 }
 
 #[tokio::test]
+async fn claude_cancelled_mid_stream_keeps_partial_text() {
+    let delta = |t: &str| {
+        json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": t},
+            },
+        })
+        .to_string()
+    };
+    // init, text + Edit, its result, then two deltas and no assistant or
+    // result frame.
+    let mut l = lines(&[0, 3, 21]);
+    l.extend([delta("Hel"), delta("lo")]);
+    let s = claude(&l).await;
+    s.assert_shape(&[
+        GO,
+        (A, &["text", "tool_use"]),
+        (U, &["tool_result"]),
+        (A, &["text"]),
+    ]);
+    assert_eq!(s.texts().last().unwrap(), "Hello");
+}
+
+#[tokio::test]
 async fn claude_parallel_tools() {
     let mut l = lines(&[0, 114]);
     l.push(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"y","content":"reported"},{"type":"tool_result","tool_use_id":"x","content":"ok","is_error":true}]}}"#.into());
