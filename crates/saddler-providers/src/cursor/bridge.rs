@@ -50,10 +50,13 @@ pub const ENV_ATTRIBUTION_PATH: &str = "SADDLER_CURSOR_ATTRIBUTION_PATH";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Discovery {
+    /// The ready-line schema version.
     #[serde(deserialize_with = "null_default")]
     pub schema_version: i64,
+    /// The bridge's version.
     #[serde(deserialize_with = "null_default")]
     pub server_version: String,
+    /// The bridge process id.
     #[serde(deserialize_with = "null_default")]
     pub pid: i64,
     /// "tcp".
@@ -62,18 +65,25 @@ pub struct Discovery {
     /// "connect".
     #[serde(deserialize_with = "null_default")]
     pub protocol: String,
+    /// The listen host.
     #[serde(deserialize_with = "null_default")]
     pub host: String,
+    /// The listen port.
     #[serde(deserialize_with = "null_default")]
     pub port: i64,
+    /// The Connect base URL.
     #[serde(deserialize_with = "null_default")]
     pub url: String,
+    /// The bearer token every request carries.
     #[serde(deserialize_with = "null_default")]
     pub auth_token: String,
+    /// A file holding the token, when the bridge writes it to disk instead.
     #[serde(deserialize_with = "null_default")]
     pub auth_token_file: String,
+    /// The bridge's id for the working directory it serves.
     #[serde(deserialize_with = "null_default")]
     pub workspace_ref: String,
+    /// Where the bridge keeps its state.
     #[serde(deserialize_with = "null_default")]
     pub state_root: String,
 }
@@ -81,7 +91,8 @@ pub struct Discovery {
 /// How to start a bridge. Empty paths mean "not set".
 #[derive(Debug, Clone, Default)]
 pub struct BridgeConfig {
-    /// The `cursor-sdk-bridge` launcher (resolved by [`crate::cursor::locate`]).
+    /// The `cursor-sdk-bridge` launcher (resolved by
+    /// [`crate::cursor::locate`]).
     pub bin: PathBuf,
     /// Exported as CURSOR_API_KEY so runs authenticate without a
     /// `cursor-agent login`.
@@ -284,10 +295,12 @@ impl Bridge {
         self.client.clone()
     }
 
+    /// The bridge's ready-line payload.
     pub fn discovery(&self) -> &Discovery {
         &self.disc
     }
 
+    /// The working directory this bridge serves.
     pub fn cwd(&self) -> &Path {
         &self.cfg.cwd
     }

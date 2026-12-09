@@ -18,13 +18,16 @@ use crate::codex::server::{Server, ServerConfig, mark_browser_login};
 use crate::codex::status::login_method;
 use crate::codex::types::{LoginCompleted, Model, format_plan};
 
+/// How long a browser sign-in may stay pending.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// A pending sign-in and the URL to open in the OS browser.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CodexLogin {
+    /// Pass to `wait_login` / `cancel_login`.
     pub login_id: String,
+    /// The URL to open in the browser.
     pub auth_url: String,
 }
 
@@ -32,7 +35,9 @@ pub struct CodexLogin {
 /// when `model/list` failed).
 #[derive(Debug, Clone, Default)]
 pub struct LoginOutcome {
+    /// The account card after sign-in.
     pub status: ProviderStatus,
+    /// The models the account may use; `None` when `model/list` failed.
     pub models: Option<Vec<Model>>,
 }
 
@@ -252,6 +257,7 @@ impl Session {
 /// is a symlink to `/bin/sh`, which runs `codex app-server …` as the script
 /// `<dir>/app-server`.
 #[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
 pub fn fake_login_server(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
     let bin = dir.join("codex");
     std::fs::write(dir.join("mode"), mode).expect("write mode");

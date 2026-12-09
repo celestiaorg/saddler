@@ -21,7 +21,9 @@ const CURSOR_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CursorStatus {
+    /// A bridge was found (see [`crate::cursor::locate`]).
     pub bridge_installed: bool,
+    /// The bridge launcher in use.
     pub bridge_path: String,
     /// The installed cursor-sdk pin from manifest.json.
     pub bridge_version: String,
@@ -29,14 +31,20 @@ pub struct CursorStatus {
     pub pinned_version: String,
     /// The `install_dir` bridge is behind the pin: offer a reinstall.
     pub update_available: bool,
+    /// The key works (the bridge accepted it).
     pub authenticated: bool,
     /// A short identity for toasts (email or API key name).
     pub account: String,
+    /// The Cursor dashboard name of the key in use.
     #[serde(rename = "apiKeyName")]
     pub api_key_name: String,
+    /// The account email.
     pub email: String,
+    /// The account display name.
     pub name: String,
+    /// How many models the key may use.
     pub model_count: i64,
+    /// Why the bridge or key failed, for display.
     pub error: String,
     /// The key was minted from a browser sign-in.
     pub browser_login: bool,

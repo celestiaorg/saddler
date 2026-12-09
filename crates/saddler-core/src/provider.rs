@@ -14,6 +14,9 @@ use crate::turn::{TurnContext, TurnRequest};
 /// are ignored.
 pub type Flags = std::collections::BTreeMap<String, String>;
 
+/// One agent backend. Build one from its config
+/// (`saddler_providers::claude::ClaudeProvider::new(...)`), keep it for the
+/// app's lifetime, and call [`Provider::run_turn`] per turn.
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync + 'static {
     /// The persisted slug (`claude-code`, `codex`, an ACP agent id, a
@@ -21,6 +24,7 @@ pub trait Provider: Send + Sync + 'static {
     fn id(&self) -> &str;
     /// The human label (`Claude Code`, `Codex`, …).
     fn label(&self) -> &str;
+    /// What this provider supports; branch on these instead of the id.
     fn caps(&self) -> &ProviderCaps;
 
     /// Whether this provider can run turns under its config. Never falls
@@ -67,7 +71,8 @@ pub trait Provider: Send + Sync + 'static {
 
     /// Starts up before [`TurnContext::ready`] resolves and holds the prompt
     /// until it does, so turn setup overlaps the CLI's boot. Otherwise the
-    /// app awaits `ready` before [`Provider::run_turn`].
+    /// app awaits its own readiness before [`Provider::run_turn`]. Leaving
+    /// `ready` unset is always fine: the prompt goes out at once.
     fn defers_prompt(&self) -> bool {
         false
     }
@@ -105,7 +110,11 @@ pub trait Provider: Send + Sync + 'static {
 /// A tool call renamed into a common vocabulary (`Bash`, `Read`, `Edit`, …).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolDisplay {
+    /// The common tool name (`Bash`, `Read`, `Edit`, `Task`, ...), or the
+    /// raw name when there is no mapping.
     pub name: String,
+    /// The input JSON reshaped to that tool's common fields (`command`,
+    /// `file_path`, ...).
     pub input: String,
 }
 
@@ -151,20 +160,25 @@ impl ProviderCaps {
     }
 }
 
+/// How a provider asks the human about a tool call under
+/// [`crate::PermissionMode::Ask`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionRoute {
     /// The app's MCP server serves [`crate::permission::prompt_tool`] and the
     /// provider passes it as the CLI prompt tool (Claude).
     McpPromptTool,
     /// The provider calls `cx.permissions` itself (Codex approvals, ACP
-    /// permission requests, the compatible Bash gate).
+    /// permission requests).
     Callback,
-    /// No prompts.
+    /// No prompts: the allowlist and the app's own tool checks decide
+    /// (Cursor, compatible).
     None,
 }
 
+/// Whether a running turn accepts [`crate::Steer`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteerSupport {
+    /// No steering (ACP): send the follow-up as the next turn.
     None,
     /// A steer enters the running turn (Claude stdin after the next
     /// tool_result, Codex `turn/steer`, compatible between rounds).
@@ -174,6 +188,7 @@ pub enum SteerSupport {
     LiveOrRestart,
 }
 
+/// Who keeps the conversation between turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryMode {
     /// The provider keeps the conversation; a resume handle continues it.
@@ -183,6 +198,7 @@ pub enum HistoryMode {
     App,
 }
 
+/// How the app's tools reach the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolTransport {
     /// App tools over the MCP server (`TurnRequest.host_mcp`).
@@ -191,14 +207,21 @@ pub enum ToolTransport {
     InProcess,
 }
 
+/// Which kinds of [`crate::McpAttach`] servers a provider can wire.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct McpTransports {
+    /// Streamable-HTTP servers (`url`).
     pub http: bool,
+    /// Stdio servers (`command`).
     pub stdio: bool,
 }
 
+/// Whether a provider can run turns right now (cheap, no I/O beyond a
+/// binary lookup).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
+    /// The binary or endpoint is configured. Login is not checked; see
+    /// [`Provider::status`].
     Ready,
     /// The exact user-facing reason.
     Unavailable(String),
@@ -211,6 +234,7 @@ pub struct ProviderStatus {
     pub installed: bool,
     /// The resolved binary.
     pub path: String,
+    /// The CLI or bridge version, when it reports one.
     pub version: String,
     /// Logged in / the key works / the ping succeeded.
     pub authenticated: bool,
@@ -218,8 +242,11 @@ pub struct ProviderStatus {
     pub provider: String,
     /// Login or plan label.
     pub login_method: String,
+    /// The account's organization, when reported.
     pub organization: String,
+    /// The signed-in email, when reported.
     pub email: String,
+    /// The subscription plan, when reported.
     pub plan: String,
     /// A short identity (email or API key name).
     pub account: String,

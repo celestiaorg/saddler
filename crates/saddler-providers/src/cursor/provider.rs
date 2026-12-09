@@ -141,6 +141,8 @@ pub struct CursorProvider {
 }
 
 impl CursorProvider {
+    /// A provider for `cfg`. Starts no bridge until a turn, probe or model list
+    /// needs one.
     pub fn new(cfg: CursorConfig) -> Self {
         let auth = cfg
             .auth_file
@@ -200,6 +202,7 @@ impl CursorProvider {
         Ok(self.status().await)
     }
 
+    /// Stops a pending sign-in started by [`CursorProvider::start_login`].
     pub async fn cancel_login(&self, login_id: &str) {
         self.logins.cancel(Some(login_id)).await;
     }

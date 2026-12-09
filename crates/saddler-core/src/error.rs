@@ -1,4 +1,4 @@
-//! Provider errors and the transient-vs-genuine failure classification (D56).
+//! Provider errors and the transient-vs-genuine failure classification.
 //!
 //! An agent turn fails for two very different reasons. A GENUINE failure (the
 //! engine could not commit, a rail was violated, the agent produced nothing
@@ -78,9 +78,14 @@ pub enum ErrorKind {
     Canceled,
     /// The provider knows this clears on its own (Cursor Connect codes).
     Transient,
+    /// Not logged in or the credentials were refused; see
+    /// [`crate::ProviderStatus::login_hint`].
     Auth,
     /// The provider cannot run (not installed, not configured, bridge down).
     Unavailable,
+    /// Anything else: the harness crashed, the protocol broke, the request
+    /// was refused. [`ProviderError::transient`] may still find a retryable
+    /// cause in the message.
     Failed,
 }
 
@@ -90,12 +95,18 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct ProviderError {
+    /// The provider's classification.
     pub kind: ErrorKind,
+    /// A human-readable reason (also the `Display` text).
     pub message: String,
+    /// What the turn produced before failing: the resume handle
+    /// (`session_id`), partial `text` and usage when known, and the CLI's
+    /// `stderr` tail.
     pub partial: Box<TurnResult>,
 }
 
 impl ProviderError {
+    /// An error with an empty partial result.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -109,15 +120,18 @@ impl ProviderError {
         Self::new(ErrorKind::Canceled, "context canceled")
     }
 
+    /// An [`ErrorKind::Failed`] error.
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Failed, message)
     }
 
+    /// Attaches what the turn produced before failing.
     pub fn with_partial(mut self, partial: TurnResult) -> Self {
         self.partial = Box::new(partial);
         self
     }
 
+    /// Whether the turn was cancelled rather than failed.
     pub fn is_canceled(&self) -> bool {
         self.kind == ErrorKind::Canceled
     }

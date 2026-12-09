@@ -352,6 +352,8 @@ impl Index {
     }
 }
 
+/// A [`SessionStore`] keeping one append-only JSONL log per session in a
+/// directory (see the module docs). Clones share the index.
 #[derive(Clone)]
 pub struct JsonlStore(Arc<Mutex<Index>>);
 

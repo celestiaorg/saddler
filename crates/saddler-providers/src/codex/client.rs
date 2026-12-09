@@ -11,6 +11,7 @@ use crate::codex::types::{
     TurnInterruptParams, TurnStartParams, TurnSteerParams,
 };
 
+/// Typed app-server calls over one [`Conn`]. Clones share the connection.
 #[derive(Clone)]
 pub struct Client {
     conn: Conn,
@@ -29,14 +30,17 @@ struct TurnOut {
 }
 
 impl Client {
+    /// Wraps an initialized connection.
     pub fn new(conn: Conn) -> Self {
         Self { conn }
     }
 
+    /// The underlying connection, for calls without a typed method.
     pub fn conn(&self) -> &Conn {
         &self.conn
     }
 
+    /// `account/read`: the signed-in account, without refreshing the token.
     pub async fn account_read(&self, ctx: &Ctx) -> Result<AccountReadResult, RpcError> {
         ctx.run(
             self.conn
@@ -45,6 +49,7 @@ impl Client {
         .await
     }
 
+    /// `account/login/start` for a ChatGPT browser sign-in.
     pub async fn account_login_start(&self, ctx: &Ctx) -> Result<LoginStartResult, RpcError> {
         ctx.run(
             self.conn
@@ -53,6 +58,7 @@ impl Client {
         .await
     }
 
+    /// `account/login/cancel`.
     pub async fn account_login_cancel(&self, ctx: &Ctx, login_id: &str) -> Result<(), RpcError> {
         ctx.run(
             self.conn
@@ -79,6 +85,7 @@ impl Client {
         Ok(out.data)
     }
 
+    /// `thread/start`: a new thread.
     pub async fn thread_start(
         &self,
         ctx: &Ctx,
@@ -114,6 +121,8 @@ impl Client {
         Ok(out.thread)
     }
 
+    /// `turn/start`: sends the user input; the turn runs until
+    /// `turn/completed`.
     pub async fn turn_start(&self, ctx: &Ctx, p: &TurnStartParams) -> Result<Turn, RpcError> {
         let out: TurnOut = ctx.run(self.conn.call("turn/start", p)).await?;
         Ok(out.turn)
@@ -130,6 +139,7 @@ impl Client {
         Ok(out.turn_id)
     }
 
+    /// `turn/interrupt`: stops the running turn.
     pub async fn turn_interrupt(
         &self,
         ctx: &Ctx,

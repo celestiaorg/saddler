@@ -23,15 +23,19 @@ const SVC_CONTROL: &str = "sdk.v1.SdkBridgeControlService";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VersionInfo {
+    /// The bridge package version.
     #[serde(deserialize_with = "null_default")]
     pub bridge_version: String,
+    /// The Connect protocol version.
     #[serde(deserialize_with = "null_default")]
     pub protocol_version: String,
+    /// Feature names the bridge supports.
     #[serde(deserialize_with = "null_default")]
     pub capabilities: Vec<String>,
 }
 
 impl VersionInfo {
+    /// Whether the bridge lists `capability`.
     pub fn has(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|c| c == capability)
     }
@@ -42,19 +46,25 @@ impl VersionInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Model {
+    /// The model id for [`ModelSelection::id`].
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    /// The picker label.
     #[serde(deserialize_with = "null_default")]
     pub display_name: String,
+    /// A one-line description.
     #[serde(deserialize_with = "null_default")]
     pub description: String,
+    /// Other ids that select the same model.
     #[serde(deserialize_with = "null_default")]
     pub aliases: Vec<String>,
+    /// Configurable dimensions; they become picker flags.
     #[serde(
         deserialize_with = "null_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub parameters: Vec<ModelParameterDefinition>,
+    /// Named presets of parameter values.
     #[serde(
         deserialize_with = "null_default",
         skip_serializing_if = "Vec::is_empty"
@@ -66,22 +76,28 @@ pub struct Model {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelParameterDefinition {
+    /// The parameter id (`fast`, `effort`, `context`).
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    /// The picker heading.
     #[serde(
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub display_name: String,
+    /// The allowed values, in order; the first is the default.
     #[serde(deserialize_with = "null_default")]
     pub values: Vec<ModelParameterChoice>,
 }
 
+/// One allowed value of a [`ModelParameterDefinition`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelParameterChoice {
+    /// The wire value.
     #[serde(deserialize_with = "null_default")]
     pub value: String,
+    /// The picker label.
     #[serde(
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
@@ -93,15 +109,19 @@ pub struct ModelParameterChoice {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelVariant {
+    /// The parameter values the preset sets.
     #[serde(deserialize_with = "null_default")]
     pub params: Vec<ModelParameterValue>,
+    /// The picker label.
     #[serde(deserialize_with = "null_default")]
     pub display_name: String,
+    /// A one-line description.
     #[serde(
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub description: String,
+    /// The model's default preset.
     #[serde(deserialize_with = "null_default", skip_serializing_if = "is_false")]
     pub is_default: bool,
 }
@@ -110,8 +130,10 @@ pub struct ModelVariant {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelParameterValue {
+    /// The parameter id.
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    /// The chosen value.
     #[serde(deserialize_with = "null_default")]
     pub value: String,
 }
@@ -120,14 +142,19 @@ pub struct ModelParameterValue {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct User {
+    /// The dashboard name of the key the call used.
     #[serde(deserialize_with = "null_default")]
     pub api_key_name: String,
+    /// The account email.
     #[serde(deserialize_with = "null_default")]
     pub user_email: String,
+    /// The account's first name.
     #[serde(deserialize_with = "null_default")]
     pub user_first_name: String,
+    /// The account's last name.
     #[serde(deserialize_with = "null_default")]
     pub user_last_name: String,
+    /// When the account was created.
     #[serde(deserialize_with = "null_default")]
     pub created_at: String,
 }
@@ -160,18 +187,23 @@ impl User {
 /// `.cursor/mcp.json` from fixed paths, which would dirty the working tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct McpServer {
+    /// An HTTP server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpMcpServer>,
+    /// A stdio server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdio: Option<StdioMcpServer>,
 }
 
+/// A streamable-HTTP MCP server.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HttpMcpServer {
     /// HTTP_MCP_TRANSPORT_TYPE_HTTP.
     #[serde(rename = "type")]
     pub kind: String,
+    /// The endpoint.
     pub url: String,
+    /// Headers on every request.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
 }
@@ -179,11 +211,15 @@ pub struct HttpMcpServer {
 /// The subprocess transport (e.g. a Playwright MCP).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StdioMcpServer {
+    /// The executable.
     pub command: String,
+    /// Arguments for `command`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Environment for `command`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The working directory for `command`; empty is omitted.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cwd: String,
 }
@@ -202,6 +238,7 @@ impl McpServer {
         }
     }
 
+    /// A stdio entry with no env or cwd.
     pub fn stdio(command: &str, args: &[&str]) -> Self {
         Self {
             http: None,
@@ -219,8 +256,10 @@ impl McpServer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelSelection {
+    /// The model id.
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    /// Per-model parameter values (`fast`, `effort`, `context`).
     #[serde(
         deserialize_with = "null_default",
         skip_serializing_if = "Vec::is_empty"
@@ -247,11 +286,17 @@ pub struct LocalOptions {
     pub sandbox: Option<SandboxOptions>,
 }
 
+/// Load `.cursor` config from the repository.
 pub const SETTING_SOURCE_PROJECT: &str = "SETTING_SOURCE_PROJECT";
+/// Load the user's `~/.cursor` config.
 pub const SETTING_SOURCE_USER: &str = "SETTING_SOURCE_USER";
+/// Load team config.
 pub const SETTING_SOURCE_TEAM: &str = "SETTING_SOURCE_TEAM";
+/// Load managed (MDM) config only.
 pub const SETTING_SOURCE_MDM: &str = "SETTING_SOURCE_MDM";
+/// Load plugin config.
 pub const SETTING_SOURCE_PLUGINS: &str = "SETTING_SOURCE_PLUGINS";
+/// Load every layer.
 pub const SETTING_SOURCE_ALL: &str = "SETTING_SOURCE_ALL";
 
 /// The narrowest layers a client can ask for: MDM is empty on machines without
@@ -263,20 +308,26 @@ pub const SETTING_SOURCES_MINIMAL: &[&str] = &[SETTING_SOURCE_MDM];
 /// `enabled` is never omitted: the wire value must be `false`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct SandboxOptions {
+    /// Always `false` (see the type docs).
     pub enabled: bool,
 }
 
 /// The sdk.v1 AgentOptions payload.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AgentOptions {
+    /// The model; `None` = the bridge's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
+    /// The key the agent runs on.
     #[serde(rename = "apiKey", skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    /// The agent's name, for Cursor's own listings.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// The working directory and ambient-config settings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalOptions>,
+    /// MCP servers by config key; tools appear as `mcp__<key>__<tool>`.
     #[serde(rename = "mcpServers", skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServer>,
     /// "agent" (default) or "plan" (read-only): the closest Cursor offers to
@@ -294,18 +345,23 @@ pub struct AgentOptions {
 /// [`crate::cursor::CursorConfig::disallowed_tools`].
 pub const DISALLOWED_BUILTINS: [&str; 3] = ["updateTodos", "readTodos", "await"];
 
+/// The `Steer` outcome meaning the message reached the running turn.
 pub const STEER_COMPLETE_DELIVERED: &str = "OUTCOME_COMPLETE_DELIVERED";
 
 /// One ListRuns row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RunSnapshot {
+    /// The run id.
     #[serde(deserialize_with = "null_default")]
     pub run_id: String,
+    /// The agent (conversation) id.
     #[serde(deserialize_with = "null_default")]
     pub agent_id: String,
+    /// The lifecycle status (`RUN_LIFECYCLE_STATUS_*`).
     #[serde(deserialize_with = "null_default")]
     pub status: String,
+    /// When the run started.
     pub created_at: ProtoTime,
 }
 
@@ -382,7 +438,9 @@ pub fn run_created_on_this_bridge(
 /// One image on a user message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Image {
+    /// The image bytes as base64.
     pub data: String,
+    /// The MIME type.
     pub mime_type: String,
 }
 
@@ -418,6 +476,7 @@ struct KeyOnly<'a> {
 }
 
 impl Client {
+    /// `GetVersion`: the bridge version and capabilities.
     pub async fn get_version(&self, cancel: &CancellationToken) -> Result<VersionInfo, Error> {
         let raw = self
             .unary(cancel, SVC_CONTROL, "GetVersion", &Empty {})
@@ -425,12 +484,14 @@ impl Client {
         decode(&raw, SVC_CONTROL, "GetVersion")
     }
 
+    /// `Ping`: whether the bridge answers.
     pub async fn ping(&self, cancel: &CancellationToken) -> Result<(), Error> {
         self.unary(cancel, SVC_CONTROL, "Ping", &Empty {})
             .await
             .map(drop)
     }
 
+    /// `Shutdown`: asks the bridge to exit.
     pub async fn shutdown(&self, cancel: &CancellationToken) -> Result<(), Error> {
         #[derive(Serialize)]
         struct Req {
@@ -461,6 +522,7 @@ impl Client {
         Ok(decode::<Out>(&raw, SVC_CURSOR, "ListModels")?.items)
     }
 
+    /// `Me`: the account behind `api_key`.
     pub async fn me(&self, cancel: &CancellationToken, api_key: &str) -> Result<User, Error> {
         #[derive(Deserialize, Default)]
         #[serde(default)]

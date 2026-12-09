@@ -7,6 +7,8 @@ use serde_json::json;
 
 use crate::{Completion, NewMessage, NewSession, SessionStatus, SessionStore, StoreError};
 
+/// Runs every check against `store`, which must start empty. Panics with
+/// the failing rule.
 pub async fn run(store: &dyn SessionStore) {
     sessions(store).await;
     append_and_order(store).await;

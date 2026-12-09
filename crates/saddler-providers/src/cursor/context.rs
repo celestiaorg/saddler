@@ -6,7 +6,10 @@ use saddler_core::Flags;
 /// a larger context or Max Mode (0 = does not expand).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextLimits {
+    /// The default window in tokens.
     pub base: i64,
+    /// The window with a larger context or Max Mode selected; 0 = does not
+    /// expand.
     pub max: i64,
 }
 
@@ -108,6 +111,7 @@ pub fn vendor(model_id: &str) -> &'static str {
     }
 }
 
+/// The order vendors appear in the model picker.
 pub const VENDOR_ORDER: &[&str] = &[
     "Cursor",
     "Anthropic",

@@ -13,7 +13,9 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thread {
+    /// The thread id; store it as the resume handle.
     pub id: String,
+    /// The thread's working directory.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cwd: String,
 }
@@ -22,7 +24,9 @@ pub struct Thread {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Turn {
+    /// The turn id (for `turn/interrupt`).
     pub id: String,
+    /// `inProgress`, `completed`, `interrupted` or `failed`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub status: String,
 }
@@ -32,11 +36,17 @@ pub struct Turn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// All tokens counted.
     pub total_tokens: i64,
+    /// Prompt tokens, cached ones included (OpenAI-style).
     pub input_tokens: i64,
+    /// Prompt tokens served from cache.
     pub cached_input_tokens: i64,
+    /// Prompt tokens written to cache.
     pub cache_write_input_tokens: i64,
+    /// Generated tokens, reasoning included.
     pub output_tokens: i64,
+    /// Generated reasoning tokens.
     pub reasoning_output_tokens: i64,
 }
 
@@ -44,18 +54,30 @@ pub struct TokenUsage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Model {
+    /// The catalog id.
     pub id: String,
+    /// The model id `thread/start` and `turn/start` take.
     pub model: String,
+    /// The picker label.
     pub display_name: String,
+    /// A one-line description.
     pub description: String,
+    /// Not shown in Codex's own picker.
     pub hidden: bool,
+    /// Codex's default model.
     pub is_default: bool,
+    /// The effort used when none is set.
     pub default_reasoning_effort: String,
+    /// The effort levels the model accepts.
     #[serde(rename = "supportedReasoningEfforts")]
     pub supported_reasoning_effort: Vec<ReasoningEffort>,
+    /// Input kinds (`text`, `image`).
     pub input_modalities: Vec<String>,
+    /// Extra speed tiers (legacy `fast`).
     pub additional_speed_tiers: Vec<String>,
+    /// Speed / priority tiers.
     pub service_tiers: Vec<ServiceTier>,
+    /// The tier used when none is set.
     pub default_service_tier: String,
 }
 
@@ -63,7 +85,9 @@ pub struct Model {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ReasoningEffort {
+    /// The `effort` value.
     pub reasoning_effort: String,
+    /// A one-line description.
     pub description: String,
 }
 
@@ -71,8 +95,11 @@ pub struct ReasoningEffort {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServiceTier {
+    /// The `serviceTier` value.
     pub id: String,
+    /// The picker label.
     pub name: String,
+    /// A one-line description.
     pub description: String,
 }
 
@@ -80,18 +107,24 @@ pub struct ServiceTier {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Account {
+    /// `chatgpt` or `apiKey`.
     #[serde(rename = "type")]
     pub typ: String,
+    /// The ChatGPT account email.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub email: String,
+    /// The ChatGPT plan key ([`format_plan`]).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub plan_type: String,
 }
 
+/// The `account/read` result.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AccountReadResult {
+    /// The signed-in account; `None` when signed out.
     pub account: Option<Account>,
+    /// The server needs an OpenAI login (or key) before turns.
     pub requires_openai_auth: bool,
 }
 
@@ -99,7 +132,9 @@ pub struct AccountReadResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LoginStartResult {
+    /// Pass to `account/login/cancel`; matches the completion notification.
     pub login_id: String,
+    /// The URL to open in the browser.
     pub auth_url: String,
 }
 
@@ -107,8 +142,11 @@ pub struct LoginStartResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LoginCompleted {
+    /// The sign-in it completes.
     pub login_id: String,
+    /// Whether the sign-in succeeded.
     pub success: bool,
+    /// Why it failed.
     pub error: String,
 }
 
@@ -116,20 +154,28 @@ pub struct LoginCompleted {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
+    /// The model id; empty = Codex's default.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// The thread's working directory.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cwd: String,
+    /// `never`, `on-request`, `on-failure` or `untrusted`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub approval_policy: String,
+    /// `read-only`, `workspace-write` or `danger-full-access`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sandbox: String,
+    /// Instructions added to Codex's own system prompt.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub developer_instructions: String,
+    /// Replaces Codex's own system prompt.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base_instructions: String,
+    /// The client name Codex records for the thread.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub service_name: String,
+    /// `Some(true)`: the thread is not persisted (probes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ephemeral: Option<bool>,
 }
@@ -137,17 +183,22 @@ pub struct ThreadStartParams {
 /// One `turn/start` / `turn/steer` input item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct UserInput {
+    /// `text`, `image` (url) or `localImage` (path).
     #[serde(rename = "type")]
     pub typ: String,
+    /// The text of a `text` item.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The image URL of an `image` item.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// The file of a `localImage` item.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
 }
 
 impl UserInput {
+    /// A `text` item.
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             typ: "text".into(),
@@ -162,8 +213,10 @@ impl UserInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxPolicy {
+    /// `readOnly`, `workspaceWrite` or `dangerFullAccess`.
     #[serde(rename = "type")]
     pub typ: String,
+    /// Allow network access under `workspaceWrite`.
     #[serde(skip_serializing_if = "is_false")]
     pub network_access: bool,
 }
@@ -172,20 +225,29 @@ pub struct SandboxPolicy {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
+    /// The thread to run in.
     pub thread_id: String,
+    /// The user message.
     pub input: Vec<UserInput>,
+    /// Overrides the thread's model for this turn.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Overrides the thread's working directory.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cwd: String,
+    /// Overrides the thread's approval policy.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub approval_policy: String,
+    /// Overrides the thread's sandbox.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<SandboxPolicy>,
+    /// Reasoning effort.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub effort: String,
+    /// Speed / priority tier.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub service_tier: String,
+    /// Collaboration mode (`plan`), passed through raw.
     #[serde(rename = "collaborationMode", skip_serializing_if = "Option::is_none")]
     pub collaboration: Option<Box<RawValue>>,
     /// Constrains the turn's final agent message to this JSON Schema.
@@ -197,7 +259,9 @@ pub struct TurnStartParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSteerParams {
+    /// The thread whose running turn receives the input.
     pub thread_id: String,
+    /// The steer message.
     pub input: Vec<UserInput>,
 }
 
@@ -205,7 +269,9 @@ pub struct TurnSteerParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnInterruptParams {
+    /// The thread.
     pub thread_id: String,
+    /// The running turn to stop.
     pub turn_id: String,
 }
 

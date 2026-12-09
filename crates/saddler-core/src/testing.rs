@@ -68,6 +68,8 @@ const CAPS: ProviderCaps = ProviderCaps {
 };
 
 impl ScriptedProvider {
+    /// Replays `frames` in order; each inner list is emitted together, as
+    /// one provider frame.
     pub fn new(frames: Vec<Vec<AgentEvent>>) -> Self {
         Self {
             frames,

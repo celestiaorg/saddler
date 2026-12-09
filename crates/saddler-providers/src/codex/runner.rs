@@ -63,13 +63,17 @@ const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The settings a turn runs with.
 #[derive(Debug, Clone, Default)]
 pub struct RunConfig {
+    /// The resolved `codex` binary.
     pub bin: String,
     /// Empty = the ChatGPT login in `home`.
     pub api_key: String,
+    /// The provider's `CODEX_HOME`.
     pub home: std::path::PathBuf,
     /// `sandbox_workspace_write.network_access` on writable turns.
     pub network_access: bool,
+    /// Extra environment for app-server.
     pub env: std::collections::BTreeMap<String, String>,
+    /// Environment variables app-server must not inherit.
     pub env_scrub: Vec<String>,
     /// Copied into `home` when no API key is used.
     pub seed_auth_from: Option<std::path::PathBuf>,
@@ -77,6 +81,8 @@ pub struct RunConfig {
     pub config_overrides: Vec<String>,
 }
 
+/// Runs one turn on a fresh app-server (see the module docs for the request
+/// mapping).
 pub async fn run(
     rc: RunConfig,
     req: TurnRequest,

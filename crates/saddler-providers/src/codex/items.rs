@@ -25,8 +25,12 @@ pub struct TurnState {
     pub usage_last: TokenUsage,
     /// Turn tokens: thread-cumulative total minus the baseline.
     pub usage_turn: TokenUsage,
+    /// The thread total before this turn, taken from the first usage frame and
+    /// subtracted for `usage_turn`.
     pub baseline: TokenUsage,
+    /// Whether `baseline` has been taken.
     pub baseline_set: bool,
+    /// The model window from the latest usage frame; 0 until reported.
     pub context_window: i64,
     /// Item id → tool name.
     pub open_tools: HashMap<String, String>,
@@ -365,11 +369,15 @@ pub fn reasoning_summary_text(raw: &str) -> String {
 /// `last` falls back to `total`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageSnapshot {
+    /// The latest single request (`last`, else `total`).
     pub last: TokenUsage,
+    /// The thread-cumulative total.
     pub total: TokenUsage,
+    /// The model window (`modelContextWindow`); 0 when absent.
     pub window: i64,
 }
 
+/// Reads a `thread/tokenUsage/updated` notification's params.
 pub fn observe_usage(params: &str) -> UsageSnapshot {
     let v: Value = serde_json::from_str(params).unwrap_or_default();
     let tu = v.get("tokenUsage").cloned().unwrap_or_default();
@@ -400,6 +408,7 @@ pub fn observe_usage(params: &str) -> UsageSnapshot {
     }
 }
 
+/// Whether a Codex usage block reports no tokens.
 pub fn usage_empty(u: &TokenUsage) -> bool {
     u.total_tokens == 0
         && u.input_tokens == 0

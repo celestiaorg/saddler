@@ -22,19 +22,35 @@ use tokio_util::sync::CancellationToken;
 /// A failed call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RpcError {
+    /// app-server answered with a JSON-RPC error.
     #[error("codex rpc {code}: {message}")]
-    Rpc { code: i64, message: String },
+    Rpc {
+        /// The JSON-RPC error code.
+        code: i64,
+        /// The error message.
+        message: String,
+    },
+    /// The call's cancellation token fired.
     #[error("context canceled")]
     Canceled,
+    /// The call's deadline passed.
     #[error("context deadline exceeded")]
     DeadlineExceeded,
+    /// The result did not match the expected shape.
     #[error("codex rpc decode {method} result: {err}")]
-    Decode { method: String, err: String },
+    Decode {
+        /// The method called.
+        method: String,
+        /// The decode error.
+        err: String,
+    },
+    /// The connection failed or closed.
     #[error("{0}")]
     Io(String),
 }
 
 impl RpcError {
+    /// Whether the call was cancelled.
     pub fn is_canceled(&self) -> bool {
         matches!(self, Self::Canceled)
     }
@@ -44,11 +60,14 @@ impl RpcError {
 /// optional deadline.
 #[derive(Debug, Clone, Default)]
 pub struct Ctx {
+    /// Cancels every call made under this context.
     pub cancel: CancellationToken,
+    /// Fails calls still pending at this instant; `None` = no deadline.
     pub deadline: Option<Instant>,
 }
 
 impl Ctx {
+    /// A context with no deadline.
     pub fn new(cancel: CancellationToken) -> Self {
         Self {
             cancel,
@@ -89,6 +108,7 @@ impl Ctx {
 /// when absent.
 pub type NotifyFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// A boxed, sendable future (handler return type).
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Answers one server→client request (approvals, elicitations): `(method,
@@ -179,6 +199,8 @@ impl Conn {
         *self.inner.on_notify.lock() = f;
     }
 
+    /// Registers (or with `None` clears) the server→client request handler.
+    /// Without one, requests are answered with an error.
     pub fn on_server_request(&self, f: Option<RequestFn>) {
         *self.inner.on_request.lock() = f;
     }

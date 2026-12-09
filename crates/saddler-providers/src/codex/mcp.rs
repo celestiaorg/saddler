@@ -6,13 +6,17 @@ use std::collections::BTreeMap;
 /// One MCP server injected through overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpServer {
+    /// The config key; tools appear as `mcp__<name>__<tool>`.
     pub name: String,
     /// Streamable HTTP URL.
     pub url: String,
+    /// Fail the turn when the server cannot start.
     pub required: bool,
     /// Stdio servers (Playwright, custom).
     pub command: String,
+    /// Arguments for `command`.
     pub args: Vec<String>,
+    /// Environment for `command`. Never log.
     pub env: BTreeMap<String, String>,
     /// Streamable-HTTP headers (Linear, custom). Never log.
     pub http_headers: BTreeMap<String, String>,

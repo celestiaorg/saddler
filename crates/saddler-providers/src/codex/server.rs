@@ -28,6 +28,7 @@ pub const START_BUDGET: Duration = Duration::from_secs(45);
 /// How to launch app-server.
 #[derive(Debug, Clone, Default)]
 pub struct ServerConfig {
+    /// The `codex` binary.
     pub bin: String,
     /// `CODEX_HOME` (provider-owned).
     pub home: PathBuf,
@@ -159,6 +160,7 @@ impl Server {
             .map_err(|e| format!("codex initialized: {e}"))
     }
 
+    /// The JSON-RPC connection.
     pub fn conn(&self) -> &Conn {
         &self.conn
     }
@@ -170,6 +172,7 @@ impl Server {
         wait_reaped(&mut r).await;
     }
 
+    /// Whether the process is still running.
     pub fn alive(&self) -> bool {
         !*self.reaped.borrow()
     }
@@ -330,6 +333,7 @@ pub struct LineRing {
 }
 
 impl LineRing {
+    /// Keeps the last `max` lines.
     pub fn new(max: usize) -> Self {
         Self {
             lines: Mutex::default(),
@@ -337,6 +341,7 @@ impl LineRing {
         }
     }
 
+    /// Appends a line, dropping the oldest past `max`.
     pub fn add(&self, line: String) {
         let mut l = self.lines.lock();
         l.push(line);

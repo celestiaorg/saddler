@@ -137,15 +137,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session_id: session.id.clone(),
         ..Default::default()
     };
-    let failure = match provider.run_turn(req, cx).await {
+    let result = provider.run_turn(req, cx).await;
+    match &result {
+        Ok(_) => recorder.finish().await?,
+        Err(_) => recorder.finish_failed().await?,
+    }
+    let failure = match result {
         Ok(r) if r.is_error => Some(r.text),
         Ok(_) => None,
-        Err(e) => {
-            recorder.finish_failed().await?;
-            Some(e.to_string())
-        }
+        Err(e) => Some(e.to_string()),
     };
-    recorder.finish().await?;
 
     println!("\n--- transcript ---");
     for m in store.transcript(&session.id).await? {

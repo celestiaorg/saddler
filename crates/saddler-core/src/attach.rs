@@ -9,7 +9,9 @@ use std::collections::HashMap;
 
 use crate::message::ContentBlock;
 
+/// Opens an attachment marker; [`marker`] builds a whole one.
 pub const ATTACHMENT_MARKER_PREFIX: &str = "⟦attachment:";
+/// Closes an attachment marker.
 pub const ATTACHMENT_MARKER_SUFFIX: &str = "⟧";
 
 /// display_text for a stored wire segment that must not appear in the chat
@@ -17,7 +19,7 @@ pub const ATTACHMENT_MARKER_SUFFIX: &str = "⟧";
 /// transcript flatten treats this label as used-and-empty.
 pub const DISPLAY_HIDDEN_SENTINEL: &str = "\u{2064}";
 
-/// Caps one pasted image (matches the observatory preview).
+/// A suggested cap on one pasted image; saddler does not enforce it.
 pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Accepted chat paste MIME types and their file extensions.
@@ -49,12 +51,17 @@ pub fn chat_image_mime_for_ext(ext: &str) -> Option<&'static str> {
 /// One image attached to a turn (bytes already validated).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserImage {
+    /// The attachment id its `⟦attachment:<id>⟧` marker in the prompt
+    /// names ([`sanitize_attachment_id`]).
     pub id: String,
+    /// The original file name, for display.
     pub name: String,
+    /// One of [`CHAT_IMAGE_MIME`].
     pub mime: String,
-    /// Raw base64.
+    /// The image bytes as standard base64 (no `data:` prefix).
     pub data: String,
-    /// Relative to the data root (`workspaces/…/attachments/…`).
+    /// Where the app saved the bytes, relative to its data root; stored on
+    /// the `image` block so history rebuilds can reload them.
     pub path: String,
 }
 
@@ -67,13 +74,18 @@ pub fn marker(id: &str) -> String {
 /// the id inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkerSpan {
+    /// Where the marker starts.
     pub start: usize,
+    /// One past the marker's last byte.
     pub end: usize,
+    /// Where the id starts.
     pub id_start: usize,
+    /// One past the id's last byte.
     pub id_end: usize,
 }
 
 impl MarkerSpan {
+    /// The id inside the marker, sliced from the string it was parsed from.
     pub fn id<'a>(&self, s: &'a str) -> &'a str {
         &s[self.id_start..self.id_end]
     }

@@ -14,14 +14,19 @@ use crate::codex::rpc::Ctx;
 use crate::codex::server::{Server, ServerConfig};
 use crate::codex::types::{Model, format_plan};
 
+/// How long an account or model probe may run.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where probes run: the provider's `CODEX_HOME` and a scratch cwd.
 #[derive(Debug, Clone, Default)]
 pub struct ProbeEnv {
+    /// The provider's `CODEX_HOME`.
     pub home: PathBuf,
+    /// The probe's working directory.
     pub cwd: PathBuf,
+    /// Extra environment for the probe.
     pub env: BTreeMap<String, String>,
+    /// Environment variables the probe must not inherit.
     pub env_scrub: Vec<String>,
     /// Copied into `home` when no API key is used.
     pub seed_auth_from: Option<PathBuf>,
@@ -30,13 +35,17 @@ pub struct ProbeEnv {
 /// A successful account probe.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Probe {
+    /// How the account is signed in ([`login_method`]).
     pub login_method: String,
+    /// The account email, when signed in with ChatGPT.
     pub email: String,
+    /// The ChatGPT plan label.
     pub plan: String,
     /// `None` when `model/list` failed.
     pub models: Option<Vec<Model>>,
 }
 
+/// The human label of a Codex account type (`ChatGPT account`, `API key`).
 pub fn login_method(account_type: &str, has_api_key: bool) -> String {
     match account_type.trim().to_lowercase().as_str() {
         "chatgpt" | "chat_gpt" | "openai" => return "ChatGPT account".into(),

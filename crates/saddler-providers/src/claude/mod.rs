@@ -109,6 +109,8 @@ const CAPS: ProviderCaps = ProviderCaps {
 };
 
 impl ClaudeProvider {
+    /// A provider that launches `claude` per `cfg`. Spawns nothing until a turn
+    /// or probe runs.
     pub fn new(cfg: ClaudeConfig) -> Self {
         Self {
             cfg,
