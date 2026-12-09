@@ -56,6 +56,7 @@ zip = { workspace = true, optional = true }
 saddler-core = { workspace = true, features = ["testing"] }
 saddler-providers = { path = ".", default-features = false, features = ["testing"] }
 saddler-mcp.workspace = true
+saddler-session.workspace = true
 saddler-store = { workspace = true, features = ["memory", "conformance"] }
 rusqlite.workspace = true
 tempfile.workspace = true
