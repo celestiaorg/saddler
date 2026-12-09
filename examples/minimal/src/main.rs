@@ -4,6 +4,7 @@
 //! cargo run -p minimal                      # Claude Code
 //! cargo run -p minimal -- codex
 //! cargo run -p minimal -- opencode "What is 19 + 23? Use the add tool."
+//! cargo run -p minimal -- antigravity      # any built-in ACP agent id
 //! ```
 
 use std::error::Error;
@@ -62,15 +63,12 @@ fn provider(name: &str) -> Result<Box<dyn Provider>, String> {
     Ok(match name {
         "claude" => Box::new(ClaudeProvider::new(ClaudeConfig::default())),
         "codex" => Box::new(CodexProvider::new(CodexConfig::default())),
-        "opencode" => Box::new(AcpProvider::new(AcpConfig {
-            agent: builtin_agent("opencode").ok_or("no opencode agent")?,
+        acp => Box::new(AcpProvider::new(AcpConfig {
+            agent: builtin_agent(acp).ok_or_else(|| {
+                format!("unknown provider {name:?}: claude | codex | opencode | antigravity | grok")
+            })?,
             ..Default::default()
         })),
-        _ => {
-            return Err(format!(
-                "unknown provider {name:?}: claude | codex | opencode"
-            ));
-        }
     })
 }
 

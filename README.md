@@ -54,7 +54,11 @@ prompts, tools and domain storage.
   - Codex picks a read-only sandbox when the list is read-only.
   - Cursor has no per-run allowlist. A list without Edit/Write/NotebookEdit
     runs Cursor's plan mode; the MCP server still enforces the host tools.
-  - ACP pre-approves matching permission requests.
+  - ACP pre-approves matching permission requests, rejects edits on a
+    read-only list, and approves the agent's reads and writes inside its
+    own saddler-owned settings dir (Antigravity caches MCP tool schemas and
+    keeps plans there). A read-only list does not change the agent's mode;
+    set `flags["mode"]` (e.g. `plan`) to pick one.
   - `compatible` exposes only the listed tools.
 
   Anything not on the list follows `permission_mode`. The default, `Deny`,

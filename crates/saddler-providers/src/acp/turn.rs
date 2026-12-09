@@ -15,6 +15,7 @@
 //! | cancel | `session/cancel`, then process-group kill |
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,7 +56,7 @@ pub async fn run(
             .map_err(|e| fail(&cx.cancel, format!("{}: {e}", def.label)))?,
         () = cx.cancel.cancelled() => return Err(ProviderError::canceled()),
     };
-    let res = drive(def, &a, &req, cx.cancel, cx.sink, cx.permissions).await;
+    let res = drive(def, &a, &req, launch, cx.cancel, cx.sink, cx.permissions).await;
     a.close().await;
     res
 }
@@ -91,6 +92,7 @@ async fn drive(
     def: &AcpAgent,
     a: &Agent,
     req: &TurnRequest,
+    launch: &Launch,
     cancel: CancellationToken,
     sink: Arc<dyn EventSink>,
     permissions: Option<Arc<dyn PermissionAsker>>,
@@ -219,6 +221,10 @@ async fn drive(
                 )
             }),
             allowed: req.allowed_tools.clone().unwrap_or_default(),
+            own_dir: launch
+                .own_dir
+                .as_ref()
+                .and_then(|d| std::fs::canonicalize(d).ok()),
         });
         a.conn
             .on_request(Some(Arc::new(move |method: String, params: Value| {
@@ -374,10 +380,10 @@ fn config_calls(
     {
         out.push(("session/set_config_option", set_option(o, effort), false));
     }
-    let ro = read_only(req);
+    let want = req.flags.get("mode").map_or("", |s| s.trim());
     if let Some(o) = info.option("mode") {
         let ids: Vec<String> = select_options(o).into_iter().map(|(v, _)| v).collect();
-        if let Some(m) = pick_mode(ro, o["currentValue"].as_str().unwrap_or_default(), &ids) {
+        if let Some(m) = pick_mode(want, o["currentValue"].as_str().unwrap_or_default(), &ids) {
             out.push(("session/set_config_option", set_option(o, &m), false));
         }
     } else if let Some(modes) = info.modes["availableModes"].as_array() {
@@ -386,7 +392,7 @@ fn config_calls(
             .filter_map(|m| m["id"].as_str().map(str::to_owned))
             .collect();
         let cur = info.modes["currentModeId"].as_str().unwrap_or_default();
-        if let Some(m) = pick_mode(ro, cur, &ids) {
+        if let Some(m) = pick_mode(want, cur, &ids) {
             out.push((
                 "session/set_mode",
                 json!({"sessionId": sid, "modeId": m}),
@@ -397,16 +403,12 @@ fn config_calls(
     out
 }
 
-/// `plan` for a read-only turn; leaving a resumed `plan` mode for the first
-/// other mode on a write turn.
-fn pick_mode(read_only: bool, current: &str, ids: &[String]) -> Option<String> {
-    if read_only {
-        return (current != "plan" && ids.iter().any(|i| i == "plan")).then(|| "plan".into());
-    }
-    if current == "plan" {
-        return ids.iter().find(|i| *i != "plan").cloned();
-    }
-    None
+/// The agent mode the app asked for (`flags["mode"]`, e.g. `plan`) when the
+/// agent offers it and is not already in it. Modes mean different things per
+/// agent (Antigravity `plan` writes a plan and waits for approval), so a
+/// read-only allowlist does not pick one: the permission gate enforces it.
+fn pick_mode(want: &str, current: &str, ids: &[String]) -> Option<String> {
+    (!want.is_empty() && want != current && ids.iter().any(|i| i == want)).then(|| want.into())
 }
 
 /// Same rule as Codex's read-only sandbox: a non-empty allowlist without edit
@@ -578,6 +580,11 @@ impl Tool {
     /// MCP calls become `mcp__<server>__<tool>`.
     fn name(&self, servers: &[String]) -> String {
         let raw = self.raw_name();
+        if raw == "call_mcp_tool"
+            && let Some(name) = generic_mcp_name(&self.input, servers)
+        {
+            return name;
+        }
         mcp_name(&raw, servers).unwrap_or(raw)
     }
 
@@ -778,29 +785,42 @@ struct Gate {
     host: Option<(String, Option<BTreeSet<String>>)>,
     /// Pre-approved tools, raw or display name.
     allowed: Vec<String>,
+    /// [`crate::acp::launch::Launch::own_dir`], canonical. Reads and writes
+    /// inside it are approved: it is the agent's own state, not the user's
+    /// workspace (Antigravity reads its cached MCP tool schemas there before
+    /// calling a tool and keeps its plans and task lists there).
+    own_dir: Option<PathBuf>,
 }
 
 impl Gate {
     async fn permission(&self, params: &Value) -> Value {
         let tc = &params["toolCall"];
         let id = tc["toolCallId"].as_str().unwrap_or_default();
-        let (name, kind, input) = {
+        let (name, kind, input, mcp_call) = {
             let mut st = self.state.lock();
             for ev in st.tool_events(id, tc, true) {
                 self.emitter.emit(ev);
             }
             let t = &st.tools[id];
-            (t.name(&st.servers), t.kind.clone(), t.input.clone())
+            let mcp_call = t.raw_name() == "call_mcp_tool";
+            (
+                t.name(&st.servers),
+                t.kind.clone(),
+                t.input.clone(),
+                mcp_call,
+            )
         };
         let opts = &params["options"];
         // The host's own tools never prompt (Codex auto-approves them too):
         // allowed ones run, the rest are refused like the host server would.
         // A shell, edit or fetch named like one is not one and is never
-        // pre-approved.
-        let risky = matches!(
-            kind.as_str(),
-            "execute" | "edit" | "delete" | "move" | "fetch"
-        );
+        // pre-approved. Antigravity's `call_mcp_tool` is a real MCP call
+        // (server and tool named in its input) though it says `execute`.
+        let risky = !mcp_call
+            && matches!(
+                kind.as_str(),
+                "execute" | "edit" | "delete" | "move" | "fetch"
+            );
         let host_tool = self
             .host
             .as_ref()
@@ -813,10 +833,18 @@ impl Gate {
                 false,
             );
         }
+        let d = display(&name, &input);
+        if matches!(d.name.as_str(), "Read" | "Write" | "Edit")
+            && self
+                .own_dir
+                .as_deref()
+                .is_some_and(|own| in_dir(own, &d.input))
+        {
+            return pick(opts, true, false);
+        }
         if self.read_only && matches!(kind.as_str(), "edit" | "delete" | "move") {
             return pick(opts, false, false);
         }
-        let d = display(&name, &input);
         if !host_named && self.allowed.iter().any(|t| *t == name || *t == d.name) {
             return pick(opts, true, false);
         }
@@ -844,6 +872,36 @@ impl Gate {
             () = self.cancel.cancelled() => cancelled(),
         }
     }
+}
+
+/// The input's `file_path` resolves inside `own` (canonical). A new file is
+/// resolved through its nearest existing ancestor; relative paths and `..`
+/// are refused.
+fn in_dir(own: &Path, input: &str) -> bool {
+    let Some(path) = serde_json::from_str::<Value>(input)
+        .ok()
+        .and_then(|v| v["file_path"].as_str().map(PathBuf::from))
+    else {
+        return false;
+    };
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    path.ancestors()
+        .find_map(|a| std::fs::canonicalize(a).ok())
+        .is_some_and(|p| p.starts_with(own))
+}
+
+/// `mcp__<server>__<tool>` for Antigravity's generic `call_mcp_tool`
+/// (`{"ServerName":…,"ToolName":…,"Arguments":…}`) on a known server.
+fn generic_mcp_name(input: &str, servers: &[String]) -> Option<String> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let server = v["ServerName"].as_str()?;
+    let tool = v["ToolName"].as_str().filter(|t| !t.is_empty())?;
+    servers
+        .iter()
+        .any(|s| s == server)
+        .then(|| format!("mcp__{server}__{tool}"))
 }
 
 /// `mcp__<server>__<tool>` for an MCP call the agent names its own way:
@@ -974,6 +1032,40 @@ pub fn display(name: &str, input: &str) -> ToolDisplay {
 mod tests {
     use super::*;
 
+    #[test]
+    fn generic_mcp_call_names() {
+        let servers = vec!["demo".to_owned()];
+        let input = r#"{"Arguments":{"a":2},"ServerName":"demo","ToolName":"add"}"#;
+        assert_eq!(
+            generic_mcp_name(input, &servers).as_deref(),
+            Some("mcp__demo__add")
+        );
+        assert_eq!(
+            generic_mcp_name(r#"{"ServerName":"other","ToolName":"add"}"#, &servers),
+            None
+        );
+        assert_eq!(generic_mcp_name(r#"{"ServerName":"demo"}"#, &servers), None);
+    }
+
+    #[test]
+    fn own_dir_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("own");
+        std::fs::create_dir_all(own.join("mcp/app")).unwrap();
+        std::fs::create_dir_all(root.path().join("own-sibling")).unwrap();
+        let own = std::fs::canonicalize(&own).unwrap();
+        let input = |p: &Path| format!(r#"{{"file_path":{:?}}}"#, p.to_string_lossy());
+        assert!(in_dir(&own, &input(&own.join("mcp/app/add.json"))));
+        assert!(
+            in_dir(&own, &input(&own.join("brain/new/plan.md"))),
+            "new file"
+        );
+        assert!(!in_dir(&own, &input(&own.join("../x"))), "parent dir");
+        assert!(!in_dir(&own, &input(&root.path().join("own-sibling/x"))));
+        assert!(!in_dir(&own, r#"{"file_path":"rel/x"}"#));
+        assert!(!in_dir(&own, "{}"));
+    }
+
     /// Antigravity's own tools (as its CLI declares them) in common cards.
     #[test]
     fn antigravity_tools_use_common_cards() {
@@ -1078,11 +1170,10 @@ mod tests {
     #[test]
     fn modes_and_options() {
         let ids = ["build".to_owned(), "plan".to_owned()];
-        assert_eq!(pick_mode(true, "build", &ids).as_deref(), Some("plan"));
-        assert_eq!(pick_mode(true, "plan", &ids), None);
-        assert_eq!(pick_mode(false, "plan", &ids).as_deref(), Some("build"));
-        assert_eq!(pick_mode(false, "build", &ids), None);
-        assert_eq!(pick_mode(true, "x", &["x".into()]), None);
+        assert_eq!(pick_mode("plan", "build", &ids).as_deref(), Some("plan"));
+        assert_eq!(pick_mode("plan", "plan", &ids), None);
+        assert_eq!(pick_mode("", "plan", &ids), None);
+        assert_eq!(pick_mode("nope", "build", &ids), None);
         let opts = json!([{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]);
         assert_eq!(pick(&opts, true, true)["outcome"]["optionId"], "a");
         assert_eq!(pick(&opts, false, false)["outcome"]["optionId"], "r");

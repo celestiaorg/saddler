@@ -198,8 +198,51 @@ while next; do :; done
     );
 }
 
+/// Antigravity's generic `call_mcp_tool` says `kind: execute`; on the host
+/// server it is still gated by the allowlist, not the shell rule.
 #[tokio::test]
-async fn resume_read_only_plans_and_rejects_edits() {
+async fn generic_mcp_call_follows_the_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = |id: &str, server: &str, tool: &str| {
+        format!(
+            r#"{{"toolCallId":"{id}","name":"call_mcp_tool","kind":"execute","rawInput":{{"ServerName":"{server}","ToolName":"{tool}","Arguments":{{}}}}}}"#
+        )
+    };
+    let body = format!(
+        r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+        ask(910, &call("t1", "app", "ok")),
+        ask(911, &call("t2", "app", "secret")),
+        ask(912, &call("t3", "other", "ok")),
+    );
+    let p = fake(dir.path(), CAPS, &body);
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        prompt: "go".into(),
+        host_mcp: host("http://127.0.0.1:1/t/mcp"),
+        allowed_tools: Some(vec!["mcp__app__ok".into()]),
+        permission_mode: PermissionMode::Deny,
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    run(&p, req, cx(&rec)).await.unwrap();
+    let log = logged(dir.path());
+    assert!(answered(&log, "910", "once"), "allowlisted host tool");
+    assert!(
+        answered(&log, "911", "no"),
+        "host tool outside the allowlist"
+    );
+    assert!(
+        answered(&log, "912", "no"),
+        "not the host server: shell rule"
+    );
+}
+
+#[tokio::test]
+async fn resume_read_only_rejects_edits_and_mode_comes_from_flags() {
     let dir = tempfile::tempdir().unwrap();
     let body = format!(
         r#"next; reply "$(id_of "$line")" '{{"configOptions":[{{"id":"mode","category":"mode","currentValue":"build","options":[{{"value":"build"}},{{"value":"plan"}}]}}]}}'
@@ -238,6 +281,7 @@ while next; do :; done
         permission_mode: PermissionMode::Ask,
         resume_session: "opencode:s1".into(),
         cwd: dir.path().into(),
+        flags: [("mode".to_owned(), "plan".to_owned())].into(),
         ..Default::default()
     };
     let res = run(&p, req, cx).await.unwrap();

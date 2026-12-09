@@ -19,6 +19,9 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// Variables removed from the agent (tracker secrets).
     pub scrub: Vec<String>,
+    /// The saddler-owned settings dir the agent runs with (`--gemini-dir`),
+    /// where it caches the schemas of its MCP tools.
+    pub own_dir: Option<PathBuf>,
 }
 
 impl Launch {
@@ -37,6 +40,7 @@ impl Launch {
             args: agent.args.clone(),
             env: Vec::new(),
             scrub,
+            own_dir: None,
         };
         match agent.tool_block {
             AcpToolBlock::None => {}
@@ -52,6 +56,7 @@ impl Launch {
                 )?;
                 l.args.push("--gemini-dir".into());
                 l.args.push(home.to_string_lossy().into_owned());
+                l.own_dir = Some(home);
             }
         }
         Ok(l)
