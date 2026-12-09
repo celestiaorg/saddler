@@ -905,7 +905,8 @@ fn generic_mcp_name(input: &str, servers: &[String]) -> Option<String> {
 }
 
 /// `mcp__<server>__<tool>` for an MCP call the agent names its own way:
-/// Antigravity `mcp_<server>_<tool>`, OpenCode `<server>_<tool>`.
+/// Antigravity `mcp_<server>_<tool>`, Grok `<server>__<tool>`, OpenCode
+/// `<server>_<tool>`.
 fn mcp_name(raw: &str, servers: &[String]) -> Option<String> {
     servers.iter().find_map(|s| {
         if raw.starts_with(&format!("mcp__{s}__")) {
@@ -913,6 +914,7 @@ fn mcp_name(raw: &str, servers: &[String]) -> Option<String> {
         }
         let tool = raw
             .strip_prefix(&format!("mcp_{s}_"))
+            .or_else(|| raw.strip_prefix(&format!("{s}__")))
             .or_else(|| raw.strip_prefix(&format!("{s}_")))
             .filter(|t| !t.is_empty())?;
         Some(format!("mcp__{s}__{tool}"))
@@ -1343,6 +1345,11 @@ mod tests {
         assert_eq!(
             mcp_name("playwright_browser_click", &servers).as_deref(),
             Some("mcp__playwright__browser_click")
+        );
+        assert_eq!(
+            mcp_name("app__report_finding", &servers).as_deref(),
+            Some("mcp__app__report_finding"),
+            "Grok"
         );
         assert_eq!(
             mcp_name("mcp__app__done", &servers).as_deref(),
