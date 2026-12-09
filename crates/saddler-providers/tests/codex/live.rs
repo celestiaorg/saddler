@@ -95,3 +95,21 @@ async fn live_structured_output() {
         Some(serde_json::json!({"answer": 5}))
     );
 }
+
+#[tokio::test]
+async fn live_host_tool() {
+    let home = tempfile::tempdir().unwrap();
+    let p = CodexProvider::new(CodexConfig {
+        home: home.path().into(),
+        ..Default::default()
+    });
+    if !crate::host_tool::ready(&p).await {
+        return;
+    }
+    let wt = tempfile::tempdir().unwrap();
+    let req = TurnRequest {
+        cwd: wt.path().into(),
+        ..Default::default()
+    };
+    crate::host_tool::check(&p, req).await;
+}

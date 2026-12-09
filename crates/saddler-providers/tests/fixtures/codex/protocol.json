@@ -1355,7 +1355,7 @@
    "events": [
     {
      "kind": "tool_result",
-     "text": "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}",
+     "text": "ok",
      "tool": "mcp__app__report_finding",
      "toolInputRaw": "{\"file\":\"store.go\",\"line\":10, \"message\":\"nil <deref>\"}",
      "toolUseId": "i1"

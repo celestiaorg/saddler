@@ -76,3 +76,18 @@ async fn live_structured_output() {
         Some(serde_json::json!({"answer": 5}))
     );
 }
+
+#[tokio::test]
+async fn live_host_tool() {
+    let p = ClaudeProvider::new(ClaudeConfig::default());
+    if !crate::host_tool::ready(&p).await {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let req = TurnRequest {
+        model: "haiku".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    crate::host_tool::check(&p, req).await;
+}

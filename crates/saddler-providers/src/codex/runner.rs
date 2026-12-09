@@ -500,7 +500,11 @@ async fn consume_turn(
         let res = TurnResult {
             session_id: thread_id.into(),
             subtype: "success".into(),
-            text: st.final_text.clone(),
+            text: if st.last_message.is_empty() {
+                st.final_text.clone()
+            } else {
+                st.last_message.clone()
+            },
             stderr: srv.stderr_tail(),
             usage: turn_usage(&st.usage_last, &st.usage_turn, st.context_window),
             total: st.turn_total(),

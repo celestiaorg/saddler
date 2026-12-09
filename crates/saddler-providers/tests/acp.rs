@@ -1,7 +1,7 @@
 //! ACP turns and probes against a fake agent shell script: handshake, model
 //! and mode config, streaming, permissions, resume and load, cancel, a
 //! crashed agent, auth errors, the probe cache. Plus opt-in live smokes
-//! (`SADDLER_LIVE=1`) against a signed-in `opencode` / `agy`.
+//! (`SADDLER_LIVE=1`) against a signed-in `opencode` / `agy` / `grok`.
 #![cfg(feature = "acp")]
 
 use std::path::PathBuf;
@@ -20,6 +20,9 @@ use tokio_util::sync::CancellationToken;
 #[path = "support/acp.rs"]
 mod fake_agent;
 use fake_agent::*;
+
+#[path = "support/host_tool.rs"]
+mod host_tool;
 
 const OPTIONS: &str = r#"{"sessionId":"s1","configOptions":[{"id":"model","category":"model","currentValue":"fake/a","options":[{"value":"fake/a","name":"Fake A"},{"value":"fake/b","name":"Fake B"}]},{"id":"effort","name":"Effort","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","category":"mode","currentValue":"build","options":[{"value":"build","name":"build"},{"value":"plan","name":"plan"}]}]}"#;
 
@@ -630,6 +633,16 @@ fn live(id: &str) -> Option<AcpProvider> {
     }))
 }
 
+/// The first model the probe listed, without the provider prefix.
+fn first_model(p: &AcpProvider) -> String {
+    let model = p.cached_models().first().map(|m| m.model_ref.clone());
+    let prefix = format!("{}/", p.id());
+    model
+        .expect("a model")
+        .trim_start_matches(&prefix)
+        .to_owned()
+}
+
 async fn live_turn(p: &AcpProvider, req: TurnRequest, rec: &EventRecorder) -> TurnResult {
     tokio::time::timeout(Duration::from_secs(240), p.run_turn(req, cx(rec)))
         .await
@@ -679,15 +692,10 @@ async fn antigravity_live_smoke() {
     let Some(p) = live("antigravity") else { return };
     let st = p.status().await;
     assert!(st.authenticated, "{st:?}");
-    let model = p.cached_models().first().map(|m| m.model_ref.clone());
-    let model = model
-        .expect("a model")
-        .trim_start_matches("antigravity/")
-        .to_owned();
     let wt = tempfile::tempdir().unwrap();
     let rec = EventRecorder::default();
     let req = TurnRequest {
-        model,
+        model: first_model(&p),
         prompt: "Run the shell command `echo hi > hi.txt`, then reply with exactly the word: pong"
             .into(),
         permission_mode: PermissionMode::Bypass,
@@ -721,4 +729,64 @@ async fn antigravity_live_smoke() {
         _ => None,
     });
     assert!(denied.expect("a schedule call").is_error);
+}
+
+/// A signed-in Grok CLI: a shell tool under bypass.
+#[tokio::test]
+async fn grok_live_smoke() {
+    let Some(p) = live("grok") else { return };
+    let st = p.status().await;
+    assert!(st.authenticated, "{st:?}");
+    let wt = tempfile::tempdir().unwrap();
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        prompt: "Run the shell command `echo hi > hi.txt`, then reply with exactly the word: pong"
+            .into(),
+        permission_mode: PermissionMode::Bypass,
+        cwd: wt.path().into(),
+        ..Default::default()
+    };
+    let res = live_turn(&p, req, &rec).await;
+    assert!(!res.is_error, "{res:?}");
+    assert!(res.text.to_lowercase().contains("pong"), "{}", res.text);
+    assert!(wt.path().join("hi.txt").exists());
+    let step = rec.take().into_iter().find_map(|e| match e {
+        AgentEvent::Step(s) => Some(s),
+        _ => None,
+    });
+    let step = step.expect("a tool step");
+    assert_eq!(
+        p.display_tool(&step.name, &step.input).name,
+        "Bash",
+        "{step:?}"
+    );
+}
+
+async fn live_host_tool(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
+    let Some(p) = live(id) else { return };
+    if !host_tool::ready(&p).await {
+        return;
+    }
+    let wt = tempfile::tempdir().unwrap();
+    let req = TurnRequest {
+        model: model(&p),
+        cwd: wt.path().into(),
+        ..Default::default()
+    };
+    host_tool::check(&p, req).await;
+}
+
+#[tokio::test]
+async fn opencode_live_host_tool() {
+    live_host_tool("opencode", |_| "opencode/big-pickle".into()).await;
+}
+
+#[tokio::test]
+async fn antigravity_live_host_tool() {
+    live_host_tool("antigravity", first_model).await;
+}
+
+#[tokio::test]
+async fn grok_live_host_tool() {
+    live_host_tool("grok", |_| String::new()).await;
 }

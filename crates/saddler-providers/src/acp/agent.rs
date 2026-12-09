@@ -24,6 +24,8 @@ use super::rpc::{AUTH_REQUIRED, Conn, RpcError};
 pub const START_BUDGET: Duration = Duration::from_secs(45);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const STDERR_LINES: usize = 40;
+const LOCKED_RETRIES: u32 = 4;
+const LOCKED_BACKOFF: Duration = Duration::from_millis(250);
 
 pub struct Agent {
     pub conn: Conn,
@@ -35,8 +37,23 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Spawns the launch in `cwd` and completes `initialize`.
+    /// Spawns the launch in `cwd` and completes `initialize`. OpenCode fails
+    /// startup with `database is locked` while another `opencode` starts up,
+    /// so that is retried a few times.
     pub async fn start(launch: &Launch, cwd: &Path) -> Result<Self, String> {
+        let mut tries = 0;
+        loop {
+            match Self::start_once(launch, cwd).await {
+                Err(e) if e.contains("database is locked") && tries < LOCKED_RETRIES => {
+                    tries += 1;
+                    tokio::time::sleep(LOCKED_BACKOFF * tries).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn start_once(launch: &Launch, cwd: &Path) -> Result<Self, String> {
         let bin = &launch.bin;
         let mut cmd = Command::new(bin);
         cmd.args(&launch.args)
@@ -327,6 +344,27 @@ pub fn session_error(agent: &AcpAgent, e: &RpcError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn start_retries_a_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"if [ ! -e "$0" ]; then touch "$0"; echo 'Error: database is locked' >&2; exit 1; fi
+read -r line; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'; cat >/dev/null"#;
+        let launch = Launch {
+            bin: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                dir.path().join("tried").display().to_string(),
+            ],
+            env: Vec::new(),
+            scrub: Vec::new(),
+            own_dir: None,
+        };
+        let agent = Agent::start(&launch, dir.path()).await.unwrap();
+        assert_eq!(agent.init["protocolVersion"], 1);
+        agent.close().await;
+    }
 
     #[test]
     fn shared_provider_prefix_is_dropped() {
