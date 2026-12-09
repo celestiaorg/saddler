@@ -34,6 +34,10 @@ prompts, tools and domain storage.
                                       harness calls mcp__<name>__<tool> over HTTP
 ```
 
+[`crates/saddler-providers/tests/integration.rs`](crates/saddler-providers/tests/integration.rs)
+runs this whole picture hermetically (fake Claude, ACP and compatible
+harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
+
 - **Events.** A provider turns the harness's output (stream-json, the Codex
   app-server, the Cursor bridge's run stream, ACP) into `AgentEvent`s and emits them to `cx.sink` in order.
   The sink can be any `Fn(AgentEvent)`. `saddler_store::Recorder` is a sink
