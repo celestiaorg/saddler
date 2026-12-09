@@ -7,6 +7,10 @@ app's own tools to those agents over MCP, limits each turn to an allowlist of
 tools, streams normalized events, and stores session transcripts. Apps keep
 their own UI, prompts, tools and domain storage.
 
+saddler runs on macOS and Linux (Rust 1.100+). Process handling and file
+permissions use Unix APIs, and CI tests both platforms; Windows is not
+supported.
+
 This README is the overview and the guides. Every public type is documented
 in rustdoc (`cargo doc --workspace --all-features --open`), and each crate's
 front page has a compiling example.
