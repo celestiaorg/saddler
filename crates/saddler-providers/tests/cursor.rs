@@ -8,34 +8,74 @@
 //! ```
 //!
 //! `SADDLER_CURSOR_INSTALL_DIR` holds a bridge from `CursorProvider::install`
-//! (patched); `SADDLER_CURSOR_TEST_BRIDGE` runs another bridge as is instead.
+//! (patched), installed there first when missing; `SADDLER_CURSOR_TEST_BRIDGE`
+//! runs another bridge as is instead.
 //! Not `CURSOR_SDK_BRIDGE_BIN`: every provider in the run reads that one.
 
 use std::path::PathBuf;
 
 use saddler_core::{Availability, Provider, TurnRequest};
 use saddler_providers::cursor::{CursorConfig, CursorProvider};
+use tokio_util::sync::CancellationToken;
 
 #[path = "support/host_tool.rs"]
 mod host_tool;
 
-fn live_config() -> Option<CursorConfig> {
+fn live() -> bool {
+    std::env::var("SADDLER_LIVE").as_deref() == Ok("1")
+}
+
+fn install_dir() -> PathBuf {
+    std::env::var_os("SADDLER_CURSOR_INSTALL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+/// Downloads, verifies and patches the pinned wheel unless a bridge is there.
+async fn install_if_missing(cfg: &CursorConfig) {
+    if cfg.install_dir.as_os_str().is_empty() || cfg.install_dir.join("cursor-bridge").exists() {
+        return;
+    }
+    CursorProvider::new(cfg.clone())
+        .install(&CancellationToken::new(), &|_| {})
+        .await
+        .expect("install the pinned cursor-sdk bridge");
+}
+
+async fn live_config() -> Option<CursorConfig> {
     let key = std::env::var("CURSOR_API_KEY").unwrap_or_default();
-    if std::env::var("SADDLER_LIVE").as_deref() != Ok("1") || key.is_empty() {
+    if !live() || key.is_empty() {
         return None;
     }
     let cfg = CursorConfig {
         api_key: key,
-        install_dir: std::env::var_os("SADDLER_CURSOR_INSTALL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_default(),
+        install_dir: install_dir(),
         bridge_path: std::env::var_os("SADDLER_CURSOR_TEST_BRIDGE")
             .map(PathBuf::from)
             .unwrap_or_default(),
         strict_config: true,
         ..Default::default()
     };
+    install_if_missing(&cfg).await;
     (CursorProvider::new(cfg.clone()).availability() == Availability::Ready).then_some(cfg)
+}
+
+/// The pinned wheel still downloads, matches its sha256 and takes the patch.
+/// Needs no API key.
+#[tokio::test]
+async fn live_install() {
+    let dir = install_dir();
+    if !live() || dir.as_os_str().is_empty() {
+        eprintln!("skipped: set SADDLER_LIVE=1 and SADDLER_CURSOR_INSTALL_DIR");
+        return;
+    }
+    let cfg = CursorConfig {
+        api_key: "unused".into(),
+        install_dir: dir,
+        ..Default::default()
+    };
+    install_if_missing(&cfg).await;
+    assert_eq!(CursorProvider::new(cfg).availability(), Availability::Ready);
 }
 
 #[tokio::test]
@@ -58,7 +98,7 @@ async fn unconfigured_is_unavailable() {
 
 #[tokio::test]
 async fn live_turn_calls_host_tool() {
-    let Some(cfg) = live_config() else {
+    let Some(cfg) = live_config().await else {
         eprintln!("skipped: set SADDLER_LIVE=1, CURSOR_API_KEY and a bridge");
         return;
     };

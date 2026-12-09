@@ -1,0 +1,75 @@
+name: Drift
+# Weekly: does saddler still work with the latest harness releases?
+# Live jobs run only for the API keys set as repository secrets.
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cursor-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pinned cursor-sdk is the latest on PyPI
+        run: |
+          pinned=$(sed -n 's/^pub const PINNED_SDK_VERSION: &str = "\(.*\)";/\1/p' crates/saddler-providers/src/cursor/install.rs)
+          latest=$(curl -fsSL https://pypi.org/pypi/cursor-sdk/json | jq -r .info.version)
+          echo "cursor-sdk: pinned $pinned, latest $latest" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$pinned" != "$latest" ]; then
+            echo "::error::cursor-sdk $latest is out; saddler pins $pinned. Re-pin install.rs and re-check the bridge patch."
+            exit 1
+          fi
+
+  live:
+    runs-on: ubuntu-latest
+    env:
+      SADDLER_LIVE: "1"
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Latest harness CLIs
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest @openai/codex@latest
+          { echo "claude: $(claude --version)"; echo "codex: $(codex --version)"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "SADDLER_CURSOR_INSTALL_DIR=$RUNNER_TEMP/cursor" >> "$GITHUB_ENV"
+          cargo test -p saddler-providers --all-features --no-run
+
+      # A live test that prints "skipped:" here means the harness is not
+      # signed in, which counts as a failure.
+      - name: Cursor bridge install (pinned wheel, sha256, patch)
+        run: |
+          cargo test -p saddler-providers --all-features --test cursor -- live_install --nocapture 2>&1 | tee out.txt
+          ! grep 'skipped:' out.txt
+
+      - name: Claude Code
+        if: env.ANTHROPIC_API_KEY != ''
+        run: |
+          cargo test -p saddler-providers --all-features --test claude -- live --nocapture 2>&1 | tee out.txt
+          ! grep 'skipped:' out.txt
+
+      - name: Codex
+        if: env.OPENAI_API_KEY != ''
+        run: |
+          printenv OPENAI_API_KEY | codex login --with-api-key
+          cargo test -p saddler-providers --all-features --test codex -- live --nocapture 2>&1 | tee out.txt
+          ! grep 'skipped:' out.txt
+
+      - name: Cursor
+        if: env.CURSOR_API_KEY != ''
+        run: |
+          cargo test -p saddler-providers --all-features --test cursor -- live_turn --nocapture 2>&1 | tee out.txt
+          ! grep 'skipped:' out.txt
