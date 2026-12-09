@@ -14,13 +14,16 @@ claude = ["dep:libc", "dep:parking_lot", "dep:rustix", "dep:tempfile"]
 codex = ["dep:parking_lot", "dep:rustix", "dep:tracing", "dep:uuid"]
 acp = ["dep:parking_lot", "dep:rustix", "dep:tracing"]
 cursor = [
+    "dep:base64",
     "dep:chrono",
+    "dep:getrandom",
     "dep:parking_lot",
     "dep:reqwest",
     "dep:rustix",
     "dep:sha2",
     "dep:tempfile",
     "dep:tracing",
+    "dep:uuid",
     "dep:zip",
 ]
 compatible = ["dep:parking_lot", "dep:reqwest", "dep:base64", "dep:chrono"]
@@ -38,6 +41,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 base64 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }

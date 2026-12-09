@@ -22,6 +22,9 @@ use crate::cursor::connect::Error;
 use crate::cursor::context::resolve_context_window;
 use crate::cursor::install::{InstallProgress, install};
 use crate::cursor::locate::{locate, sdk_version};
+use crate::cursor::login::{
+    Auth, AuthEndpoints, CursorLogin, CursorSession, LOGIN_TIMEOUT, Logins, read_session,
+};
 use crate::cursor::pool::{NO_API_KEY, Pool, PoolError};
 use crate::cursor::projectdirs::remove_cursor_project_dirs_in;
 use crate::cursor::runner::RunFailure;
@@ -48,12 +51,26 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: true,
 };
 
+/// Where to send a user who has no credentials.
+pub const LOGIN_HINT: &str = "CursorProvider::start_login";
+
+const NO_AUTH_FILE: &str = "Cursor sign-in needs CursorConfig::auth_file";
+
 /// How the Cursor provider finds its bridge and credentials.
 #[derive(Debug, Clone, Default)]
 pub struct CursorConfig {
     /// The Cursor API key (`crsr_…`), exported to every bridge as
-    /// `CURSOR_API_KEY`. Empty = unavailable.
+    /// `CURSOR_API_KEY`. Wins over [`Self::auth_file`]. Empty = the key
+    /// minted at browser sign-in.
     pub api_key: String,
+    /// The browser sign-in's token file (session plus minted key), written
+    /// by [`CursorProvider::start_login`]. `None` = no browser sign-in.
+    pub auth_file: Option<PathBuf>,
+    /// The name of the key minted at sign-in, as the Cursor dashboard lists
+    /// it. Empty = [`crate::cursor::login::DEFAULT_KEY_NAME`].
+    pub key_name: String,
+    /// Cursor's sign-in endpoints.
+    pub auth_endpoints: AuthEndpoints,
     /// Where [`CursorProvider::install`] unpacks the pinned bridge
     /// (`<install_dir>/cursor-bridge`) and writes the attribution file.
     pub install_dir: PathBuf,
@@ -115,15 +132,26 @@ impl CursorConfig {
 pub struct CursorProvider {
     cfg: Arc<CursorConfig>,
     pool: Arc<Pool>,
+    auth: Option<Arc<Auth>>,
+    /// Serializes session refresh and key rotation.
+    auth_lock: tokio::sync::Mutex<()>,
+    logins: Logins,
     /// The last good ListModels result (offline catalog).
     catalog: Mutex<Option<Vec<Model>>>,
 }
 
 impl CursorProvider {
     pub fn new(cfg: CursorConfig) -> Self {
+        let auth = cfg
+            .auth_file
+            .clone()
+            .map(|path| Arc::new(Auth::new(path, cfg.auth_endpoints.clone(), &cfg.key_name)));
         let cfg = Arc::new(cfg);
         Self {
             pool: Arc::new(Pool::new(cfg.clone())),
+            auth,
+            auth_lock: tokio::sync::Mutex::new(()),
+            logins: Logins::default(),
             cfg,
             catalog: Mutex::new(None),
         }
@@ -139,20 +167,80 @@ impl CursorProvider {
         locate(&self.cfg.install_dir, &self.cfg.bridge_path)
     }
 
+    /// The key turns use: [`CursorConfig::api_key`], else the sign-in's,
+    /// with the session refreshed and the key rotated when they near
+    /// expiry. Empty = no credentials.
+    async fn credentials(&self) -> (String, Option<CursorSession>) {
+        let explicit = self.cfg.api_key.trim();
+        if !explicit.is_empty() {
+            return (explicit.to_owned(), None);
+        }
+        let Some(auth) = &self.auth else {
+            return Default::default();
+        };
+        let _g = self.auth_lock.lock().await;
+        match auth.current().await {
+            Some(s) => (s.api_key.clone(), Some(s)),
+            None => Default::default(),
+        }
+    }
+
+    /// Starts a browser sign-in and returns the URL to open; a second call
+    /// while one is pending returns the same sign-in. Bounded by
+    /// [`LOGIN_TIMEOUT`].
+    pub async fn start_login(&self) -> Result<CursorLogin, String> {
+        let auth = self.auth.clone().ok_or(NO_AUTH_FILE)?;
+        self.logins.start(auth, LOGIN_TIMEOUT).await
+    }
+
+    /// Waits for the sign-in to finish (session saved, key minted), then
+    /// reports [`Provider::status`]. New turns pick up the key.
+    pub async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, String> {
+        self.logins.wait(login_id).await?;
+        Ok(self.status().await)
+    }
+
+    pub async fn cancel_login(&self, login_id: &str) {
+        self.logins.cancel(Some(login_id)).await;
+    }
+
+    /// Cancels a pending sign-in, revokes the minted key and deletes
+    /// [`CursorConfig::auth_file`]. Bridges on that key stop.
+    pub async fn logout(&self) -> Result<(), String> {
+        let auth = self.auth.as_ref().ok_or(NO_AUTH_FILE)?;
+        self.logins.cancel(None).await;
+        let _g = self.auth_lock.lock().await;
+        auth.logout().await?;
+        if self.cfg.api_key.trim().is_empty() {
+            self.pool.close().await;
+        }
+        Ok(())
+    }
+
     /// The richer status card behind [`Provider::status`].
     pub async fn cursor_status(&self) -> CursorStatus {
-        let key = self.cfg.api_key.trim().to_owned();
-        self.probe(&key, true).await
+        let (key, session) = self.credentials().await;
+        let mut out = self.probe(&key, true).await;
+        if let Some(s) = session {
+            out.browser_login = true;
+            if !s.email.is_empty() {
+                out.account.clone_from(&s.email);
+                out.email = s.email;
+            }
+        }
+        if key.is_empty() {
+            out.login_hint = LOGIN_HINT.into();
+        }
+        out
     }
 
     /// Validates a key that has not been saved; empty falls back to the
     /// configured one.
     pub async fn test_key(&self, api_key: &str) -> CursorStatus {
         let key = match api_key.trim() {
-            "" => self.cfg.api_key.trim(),
-            k => k,
-        }
-        .to_owned();
+            "" => self.credentials().await.0,
+            k => k.to_owned(),
+        };
         if key.is_empty() {
             return CursorStatus {
                 error: "Enter an API key first.".into(),
@@ -224,7 +312,8 @@ impl CursorProvider {
         req: &TurnRequest,
         cx: &mut TurnContext,
     ) -> Result<Result<TurnResult, RunFailure>, PoolError> {
-        let res = self.pool.ensure_runner(&cx.cancel, &req.cwd).await?;
+        let key = self.credentials().await.0;
+        let res = self.pool.ensure_runner(&cx.cancel, &req.cwd, &key).await?;
         let runner = res.runner.clone();
         let out = runner
             .run(req, &cx.cancel, cx.sink.clone(), &mut cx.steer)
@@ -271,7 +360,11 @@ impl Provider for CursorProvider {
     }
 
     fn availability(&self) -> Availability {
-        if self.cfg.api_key.trim().is_empty() {
+        let signed_in = self
+            .auth
+            .as_ref()
+            .is_some_and(|a| read_session(&a.path).is_some());
+        if self.cfg.api_key.trim().is_empty() && !signed_in {
             return Availability::Unavailable(NO_API_KEY.into());
         }
         match self.locate() {
@@ -287,16 +380,16 @@ impl Provider for CursorProvider {
     /// Live ListModels through a throwaway bridge; the cache only takes a
     /// successful list.
     async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
-        if self.cfg.api_key.trim().is_empty() {
+        let key = self.credentials().await.0;
+        if key.is_empty() {
             return Err(ProviderError::new(ErrorKind::Unavailable, NO_API_KEY));
         }
         let bin = self
             .locate()
             .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
-        let models =
-            crate::cursor::status::list_models(self.cfg.probe_bridge(bin, self.cfg.api_key.trim()))
-                .await
-                .map_err(ProviderError::failed)?;
+        let models = crate::cursor::status::list_models(self.cfg.probe_bridge(bin, &key))
+            .await
+            .map_err(ProviderError::failed)?;
         let out = cursor_catalog_models(&models);
         *self.catalog.lock() = Some(models);
         Ok(out)
@@ -377,6 +470,7 @@ impl Provider for CursorProvider {
     }
 
     async fn shutdown(&self) {
+        self.logins.shutdown().await;
         self.pool.close().await;
     }
 }

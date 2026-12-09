@@ -15,19 +15,63 @@ struct Fixture {
 }
 
 fn fixture(install: bool, key: &str) -> Fixture {
+    fixture_with(install, key, |_| {})
+}
+
+fn fixture_with(install: bool, key: &str, tweak: impl FnOnce(&mut CursorConfig)) -> Fixture {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     if install {
         write_fake_cursor_install(data.path());
     }
-    let p = CursorProvider::new(CursorConfig {
+    let mut cfg = CursorConfig {
         api_key: key.into(),
         install_dir: data.path().to_path_buf(),
         logs_dir: data.path().join("logs"),
         home: Some(home.path().to_path_buf()),
         ..Default::default()
-    });
+    };
+    tweak(&mut cfg);
+    let p = CursorProvider::new(cfg);
     Fixture { data, home, p }
+}
+
+/// A provider signed in through `<data>/cursor-auth.json`, its auth
+/// endpoints at `base`.
+fn signed_in(key: &str, base: &str) -> Fixture {
+    fixture_with(true, key, |c| {
+        c.auth_file = Some(c.install_dir.join("cursor-auth.json"));
+        c.auth_endpoints = AuthEndpoints {
+            poll: format!("{base}/poll"),
+            mint_key: format!("{base}/mint"),
+            list_keys: format!("{base}/list"),
+            revoke_key: format!("{base}/revoke"),
+            ..Default::default()
+        };
+    })
+}
+
+fn auth_file(f: &Fixture) -> PathBuf {
+    f.p.cfg.auth_file.clone().unwrap()
+}
+
+fn save_key(f: &Fixture, key: &str) {
+    crate::cursor::login::write_session(
+        &auth_file(f),
+        &CursorSession {
+            access: "sess".into(),
+            email: "me@x.io".into(),
+            api_key: key.into(),
+            api_key_expires_at_ms: chrono::Utc::now().timestamp_millis() + 30 * 86_400_000,
+            api_key_id: 7,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn bridge_key(f: &Fixture) -> String {
+    std::fs::read_to_string(f.data.path().join("cursor-bridge/bin/api-key")).unwrap()
 }
 
 fn marker(f: &Fixture, name: &str, body: &str) {
@@ -370,4 +414,106 @@ fn context_window_for_a_session_model() {
         f.p.context_window("gemini-3.1-pro", &Default::default()),
         1_000_000
     );
+}
+
+/// The signed-in key reaches the bridge; a new key (rotation, another
+/// sign-in) restarts the cwd's bridge on it.
+#[tokio::test]
+async fn signed_in_key_reaches_bridges() {
+    let f = signed_in("", "http://127.0.0.1:9");
+    assert_eq!(
+        f.p.availability(),
+        Availability::Unavailable(NO_API_KEY.into())
+    );
+    save_key(&f, "crsr_one");
+    assert_eq!(f.p.availability(), Availability::Ready);
+    let wt = tempfile::tempdir().unwrap();
+    let (res, _) = turn(&f.p, wt.path(), CancellationToken::new()).await;
+    let first = res.unwrap().text;
+    assert_eq!(bridge_key(&f), "crsr_one");
+    save_key(&f, "crsr_two");
+    let (res, _) = turn(&f.p, wt.path(), CancellationToken::new()).await;
+    assert_ne!(
+        res.unwrap().text,
+        first,
+        "the old-key bridge served the turn"
+    );
+    assert_eq!(bridge_key(&f), "crsr_two");
+
+    let s = f.p.cursor_status().await;
+    assert!(s.authenticated && s.browser_login, "{s:?}");
+    assert_eq!(
+        (s.email.as_str(), s.account.as_str()),
+        ("me@x.io", "me@x.io")
+    );
+    assert_eq!(ProviderStatus::from(s).login_method, "Cursor account");
+    f.p.shutdown().await;
+
+    let explicit = signed_in("sk-test", "http://127.0.0.1:9");
+    save_key(&explicit, "crsr_one");
+    assert_eq!(explicit.p.credentials().await.0, "sk-test");
+}
+
+#[tokio::test]
+async fn logout_revokes_and_stops_bridges() {
+    let srv = crate::cursor::testserver::serve(|req, resp| async move {
+        assert_eq!(req.path, "/revoke");
+        assert_eq!(req.header("authorization"), "Bearer sess");
+        assert_eq!(req.body, br#"{"id":7}"#);
+        resp.json("{}").await;
+    })
+    .await;
+    let f = signed_in("", &srv.url);
+    save_key(&f, "crsr_one");
+    let wt = tempfile::tempdir().unwrap();
+    turn(&f.p, wt.path(), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    f.p.logout().await.unwrap();
+    assert!(!auth_file(&f).exists());
+    assert!(f.p.pool.state.lock().await.entries.is_empty());
+    assert_eq!(
+        f.p.availability(),
+        Availability::Unavailable(NO_API_KEY.into())
+    );
+    let s: ProviderStatus = f.p.status().await;
+    assert_eq!(
+        (s.error.as_str(), s.login_hint.as_str()),
+        (NO_API_KEY, LOGIN_HINT)
+    );
+}
+
+#[tokio::test]
+async fn browser_login_end_to_end() {
+    let srv = crate::cursor::testserver::serve(|req, resp| async move {
+        if req.path.starts_with("/poll") {
+            resp.json(r#"{"accessToken":"sess","refreshToken":"r","email":"me@x.io"}"#)
+                .await;
+        } else if req.path == "/mint" {
+            resp.json(r#"{"apiKey":"crsr_minted"}"#).await;
+        } else {
+            resp.json(r#"{"apiKeys":[]}"#).await;
+        }
+    })
+    .await;
+    let f = signed_in("", &srv.url);
+    let login = f.p.start_login().await.unwrap();
+    assert_eq!(f.p.start_login().await.unwrap(), login);
+    let s = f.p.wait_login(&login.login_id).await.unwrap();
+    assert!(s.authenticated, "{s:?}");
+    assert_eq!(
+        (s.email.as_str(), s.login_method.as_str()),
+        ("me@x.io", "Cursor account")
+    );
+    assert_eq!(
+        bridge_key(&f),
+        "crsr_minted",
+        "the status probe used the minted key"
+    );
+    f.p.shutdown().await;
+
+    let none = fixture(true, "");
+    assert_eq!(none.p.start_login().await.unwrap_err(), NO_AUTH_FILE);
+    assert_eq!(none.p.logout().await.unwrap_err(), NO_AUTH_FILE);
 }

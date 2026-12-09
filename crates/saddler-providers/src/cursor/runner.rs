@@ -73,7 +73,7 @@ impl RunFailure {
 /// The runner for one pooled bridge. Shared by every agent on its cwd.
 pub(crate) struct CursorRunner {
     pub(crate) bridge: Arc<Bridge>,
-    api_key: String,
+    pub(crate) api_key: String,
     /// See [`crate::cursor::CursorConfig::strict_config`].
     pub(crate) strict_config: bool,
     /// See [`crate::cursor::CursorConfig::disallowed_tools`].

@@ -11,11 +11,20 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Req {
+    /// The request target, query included.
     pub path: String,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl Req {
+    pub fn header(&self, name: &str) -> &str {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map_or("", |(_, v)| v.as_str())
+    }
+
     /// The JSON body; a Connect stream's single frame is unwrapped.
     pub fn json(&self) -> Value {
         let raw = if self.body.len() >= 5 && self.body[0] <= 2 && self.body.first() != Some(&b'{') {
@@ -135,6 +144,7 @@ where
                 }
                 let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
                 let mut len = 0usize;
+                let mut headers = Vec::new();
                 loop {
                     let mut h = String::new();
                     if r.read_line(&mut h).await.unwrap_or(0) == 0 {
@@ -144,10 +154,11 @@ where
                     if h.is_empty() {
                         break;
                     }
-                    if let Some((k, v)) = h.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        len = v.trim().parse().unwrap_or(0);
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        headers.push((k.trim().to_owned(), v.trim().to_owned()));
                     }
                 }
                 let mut body = vec![0; len];
@@ -173,7 +184,15 @@ where
                     started: false,
                     closed,
                 };
-                handler(Req { path, body }, resp).await;
+                handler(
+                    Req {
+                        path,
+                        headers,
+                        body,
+                    },
+                    resp,
+                )
+                .await;
             });
         }
     });
@@ -192,7 +211,8 @@ impl Drop for Resp {
 }
 
 /// A Python stand-in for cursor-sdk-bridge: prints a valid discovery line on
-/// stderr, serves GetVersion/Ping/Shutdown, and stays up until killed.
+/// stderr, serves GetVersion/Ping/Shutdown, and stays up until killed. Each
+/// start writes its `CURSOR_API_KEY` to the `api-key` marker.
 pub(crate) const FAKE_BRIDGE: &str = r#"#!/usr/bin/env python3
 import json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler
@@ -258,6 +278,8 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+with open(marker("api-key"), "w") as f:
+    f.write(os.environ.get("CURSOR_API_KEY", ""))
 print("bridge boot noise", file=sys.stderr, flush=True)
 ThreadingTCPServer.daemon_threads = True
 httpd = ThreadingTCPServer(("127.0.0.1", 0), H)

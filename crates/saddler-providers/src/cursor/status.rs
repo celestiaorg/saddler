@@ -38,6 +38,10 @@ pub struct CursorStatus {
     pub name: String,
     pub model_count: i64,
     pub error: String,
+    /// The key was minted from a browser sign-in.
+    pub browser_login: bool,
+    /// How to sign in, when there is no key.
+    pub login_hint: String,
 }
 
 impl From<CursorStatus> for ProviderStatus {
@@ -48,7 +52,9 @@ impl From<CursorStatus> for ProviderStatus {
             version: s.bridge_version,
             authenticated: s.authenticated,
             provider: "Cursor API".into(),
-            login_method: if s.api_key_name.is_empty() {
+            login_method: if s.browser_login {
+                "Cursor account".into()
+            } else if s.api_key_name.is_empty() {
                 String::new()
             } else {
                 format!("API key {}", s.api_key_name)
@@ -57,6 +63,7 @@ impl From<CursorStatus> for ProviderStatus {
             account: s.account,
             model_count: s.model_count,
             error: s.error,
+            login_hint: s.login_hint,
             ..Default::default()
         }
     }
@@ -239,7 +246,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"bridgeInstalled":true,"bridgePath":"","bridgeVersion":"","pinnedVersion":"","updateAvailable":false,"authenticated":false,"account":"","apiKeyName":"k","email":"","name":"","modelCount":3,"error":""}"#
+            r#"{"bridgeInstalled":true,"bridgePath":"","bridgeVersion":"","pinnedVersion":"","updateAvailable":false,"authenticated":false,"account":"","apiKeyName":"k","email":"","name":"","modelCount":3,"error":"","browserLogin":false,"loginHint":""}"#
         );
         let p = ProviderStatus::from(s);
         assert!(p.installed && p.model_count == 3);
