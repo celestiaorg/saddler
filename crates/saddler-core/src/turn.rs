@@ -425,8 +425,10 @@ pub struct ToolOutcome {
     /// Report the call as failed (the model sees an error result).
     pub is_error: bool,
     /// The tool ends the turn after this call (e.g. a question for the
-    /// human). Only in-process providers (compatible) honor it; over MCP it
-    /// is ignored.
+    /// human); ignored with `is_error`. In-process providers (compatible)
+    /// end the turn themselves and return `Ok`. Over MCP the server signals
+    /// it on its `Registration::halted` token (`saddler_mcp`) and the app
+    /// cancels the turn, treating the `Canceled` error as a halt.
     pub halt: bool,
 }
 

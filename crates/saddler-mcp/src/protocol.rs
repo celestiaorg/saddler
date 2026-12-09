@@ -62,6 +62,8 @@ pub(crate) struct RpcError {
 pub(crate) struct RpcResponse {
     pub id: String,
     pub body: Result<RpcResult, RpcError>,
+    /// A `tools/call` whose outcome ends the turn; not sent.
+    pub halt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +79,7 @@ pub(crate) fn new_result(id: &str, result: RpcResult) -> RpcResponse {
     RpcResponse {
         id: id.into(),
         body: Ok(result),
+        halt: false,
     }
 }
 
@@ -87,6 +90,7 @@ pub(crate) fn new_error(id: &str, code: i64, message: impl Into<String>) -> RpcR
             code,
             message: message.into(),
         }),
+        halt: false,
     }
 }
 

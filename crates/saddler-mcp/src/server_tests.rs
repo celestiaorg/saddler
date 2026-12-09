@@ -11,7 +11,7 @@ use super::*;
 
 const NAME: &str = "app";
 
-/// Records every call; `done` errors without a summary.
+/// Records every call; `done` halts the turn, or errors without a summary.
 #[derive(Default)]
 struct Tools {
     calls: Mutex<Vec<(String, String, String)>>,
@@ -49,7 +49,7 @@ impl ToolHost for Tools {
         ToolOutcome {
             text: format!("ran {name}"),
             is_error,
-            halt: false,
+            halt: name == "done",
         }
     }
 }
@@ -94,6 +94,7 @@ fn turn(allowed: Option<&[&str]>, asker: Option<Arc<Asker>>) -> (Arc<Tools>, Tur
         allowed: server_tools(NAME, allowed_tools.as_deref()),
         allowed_tools,
         asker: asker.map(|a| a as Arc<dyn PermissionAsker>),
+        halted: CancellationToken::new(),
     };
     (tools, t)
 }
@@ -703,4 +704,69 @@ async fn start_reports_bind_failure_and_close_is_idempotent() {
     a.close().await.unwrap();
     a.close().await.unwrap();
     assert!(Server::new().close().await.is_ok(), "close before start");
+}
+
+#[tokio::test]
+async fn only_a_successful_halting_call_marks_its_response() {
+    let (_, t) = turn(Some(&["mcp__app__done"]), None);
+    let halt = |name: &'static str, args: &'static str| {
+        let t = &t;
+        async move {
+            dispatch(&CancellationToken::new(), &tools_call("1", name, args), t)
+                .await
+                .unwrap()
+                .halt
+        }
+    };
+    assert!(halt("done", r#"{"summary":"ok"}"#).await);
+    assert!(!halt("done", "{}").await, "an error outcome does not halt");
+    assert!(!halt("list_findings", "{}").await, "not allowed");
+    assert!(!halt("nope", "{}").await, "unknown tool");
+}
+
+#[tokio::test]
+async fn halted_fires_once_the_response_body_is_done() {
+    let halted = CancellationToken::new();
+    let mut r = json_response(&new_result("1", RpcResult::Empty));
+    r.body_mut().halt = Some(halted.clone().drop_guard());
+    assert!(!halted.is_cancelled());
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert!(halted.is_cancelled());
+    assert_eq!(body, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+}
+
+#[tokio::test]
+async fn halted_is_per_registration_and_follows_the_response() {
+    let s = Server::new();
+    s.start().await.unwrap();
+    let tools = Arc::new(Tools::default());
+    let (a, reg_a) = s.register(NAME, tools.clone(), None, None);
+    let (b, reg_b) = s.register(NAME, tools, None, None);
+    let (ha, hb) = (reg_a.halted(), reg_b.halted());
+
+    let (status, _) = http("POST", &a.url, &call_envelope("list_findings", json!({}))).await;
+    assert_eq!(status, 200);
+    let (_, resp) = http("POST", &a.url, &call_envelope("done", json!({}))).await;
+    assert!(resp.contains(r#""isError":true"#), "{resp}");
+    assert!(
+        !ha.is_cancelled(),
+        "neither a plain nor an error outcome halts"
+    );
+
+    let (_, resp) = http(
+        "POST",
+        &a.url,
+        &call_envelope("done", json!({"summary": "ok"})),
+    )
+    .await;
+    assert!(resp.contains("ran done"), "{resp}");
+    assert!(ha.is_cancelled(), "fired by the time the response arrived");
+    assert!(!hb.is_cancelled(), "the other turn keeps running");
+    assert_eq!(
+        http("POST", &b.url, &call_envelope("list_findings", json!({})))
+            .await
+            .0,
+        200
+    );
+    s.close().await.unwrap();
 }

@@ -296,7 +296,9 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
   what `tools(allowed)` returns, so filter by `allowed` there, and it
   refuses calls the allowlist does not grant. There are no builtins and no
   permission prompts: the `ToolHost` does its own checks. `halt` on a
-  `ToolOutcome` ends the turn after that call.
+  `ToolOutcome` ends the turn after that call: `run_turn` returns `Ok`
+  (see [Ending a turn from a tool](#ending-a-turn-from-a-tool) for MCP
+  harnesses).
 - **History.** Set `cx.history` and `TurnRequest.user_message_id` (see
   [Resume and fork](#resume-and-fork)); `data_dir` resolves stored image
   paths when history is replayed.
@@ -355,6 +357,53 @@ URL. The MCP server filters by the allowlist, so an MCP-only `tools` may
 ignore `allowed` (the compatible provider relies on it, see above). Extra
 user-configured servers go in `TurnRequest.mcp_servers` as `McpAttach`
 (`saddler_mcp::McpServer` is a settings type for them; map the enabled ones).
+
+#### Ending a turn from a tool
+
+A tool that should end the turn (say, a question for the user) returns
+`ToolOutcome { halt: true, .. }`. The compatible provider runs tools
+in-process and stops by itself. MCP harnesses (Claude, Codex, Cursor, ACP)
+cannot be told to stop by a tool result, so the app ends the turn:
+`Registration::halted()` fires once a halting call's response has gone out,
+the app cancels the turn, and it treats the `Canceled` error as a clean halt
+with `*e.partial` as the result. Cancel on the first `ToolResult` event after
+`halted` fires, not right away, so the harness has reported the tool's result
+(and a `Recorder` stores it) before it is stopped:
+
+```rust
+use std::sync::Arc;
+
+use saddler_core::{
+    AgentEvent, ErrorKind, EventSink, Provider, ProviderError, TurnContext, TurnRequest,
+    TurnResult,
+};
+use tokio_util::sync::CancellationToken;
+
+async fn run(
+    provider: &dyn Provider,
+    req: TurnRequest,
+    registration: &saddler_mcp::Registration,
+    sink: Arc<dyn EventSink>,
+) -> Result<TurnResult, ProviderError> {
+    let (cancel, halted) = (CancellationToken::new(), registration.halted());
+    let (stop, fired) = (cancel.clone(), halted.clone());
+    let sink = move |ev: AgentEvent| {
+        let result = matches!(ev, AgentEvent::ToolResult(_));
+        sink.emit(ev);
+        if result && fired.is_cancelled() {
+            stop.cancel();
+        }
+    };
+    match provider.run_turn(req, TurnContext::new(cancel, Arc::new(sink))).await {
+        Err(e) if e.kind == ErrorKind::Canceled && halted.is_cancelled() => Ok(*e.partial),
+        r => r,
+    }
+}
+```
+
+Either way the turn comes back `Ok`, so record it with `finish`. A halted
+MCP turn's result has no final text or usage, and the harness may have
+started other calls of the same batch before it stopped.
 
 ### Permissions
 

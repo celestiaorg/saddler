@@ -8,13 +8,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -28,7 +30,7 @@ use saddler_core::{
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::json::{Shape, Ty, compact, field, unmarshal, unmarshal_ignoring_errors};
 use crate::protocol::*;
@@ -67,6 +69,8 @@ pub(crate) struct Turn {
     /// The bare tool names `allowed_tools` grants on this server.
     pub allowed: Option<BTreeSet<String>>,
     pub asker: Option<Arc<dyn PermissionAsker>>,
+    /// See [`Registration::halted`].
+    pub halted: CancellationToken,
 }
 
 impl Turn {
@@ -112,6 +116,55 @@ impl Default for Server {
 pub struct Registration {
     inner: Weak<Inner>,
     token: String,
+    halted: CancellationToken,
+}
+
+impl Registration {
+    /// Fires once a tool call on this turn returns
+    /// [`saddler_core::ToolOutcome::halt`] (and not `is_error`) and its
+    /// response has gone out to the harness.
+    ///
+    /// The turn does not stop by itself: the app cancels `cx.cancel`, and
+    /// `run_turn` returns `Err` with [`saddler_core::ErrorKind::Canceled`].
+    /// Treat that error as a clean halt when this token has fired, taking
+    /// `*e.partial` as the turn's result. Cancel on the first
+    /// [`saddler_core::AgentEvent::ToolResult`] after the token fires so the
+    /// harness has reported the tool's result first (a recorder stores it);
+    /// cancelling as soon as it fires can kill a harness before it does.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use saddler_core::{
+    ///     AgentEvent, ErrorKind, EventSink, Provider, ProviderError, TurnContext, TurnRequest,
+    ///     TurnResult,
+    /// };
+    /// use tokio_util::sync::CancellationToken;
+    ///
+    /// async fn run(
+    ///     provider: &dyn Provider,
+    ///     req: TurnRequest,
+    ///     registration: &saddler_mcp::Registration,
+    ///     sink: Arc<dyn EventSink>,
+    /// ) -> Result<TurnResult, ProviderError> {
+    ///     let (cancel, halted) = (CancellationToken::new(), registration.halted());
+    ///     let (stop, fired) = (cancel.clone(), halted.clone());
+    ///     let sink = move |ev: AgentEvent| {
+    ///         let result = matches!(ev, AgentEvent::ToolResult(_));
+    ///         sink.emit(ev);
+    ///         if result && fired.is_cancelled() {
+    ///             stop.cancel();
+    ///         }
+    ///     };
+    ///     match provider.run_turn(req, TurnContext::new(cancel, Arc::new(sink))).await {
+    ///         Err(e) if e.kind == ErrorKind::Canceled && halted.is_cancelled() => Ok(*e.partial),
+    ///         r => r,
+    ///     }
+    /// }
+    /// ```
+    pub fn halted(&self) -> CancellationToken {
+        self.halted.clone()
+    }
 }
 
 impl Drop for Registration {
@@ -186,12 +239,14 @@ impl Server {
         asker: Option<Arc<dyn PermissionAsker>>,
     ) -> (HostMcp, Registration) {
         let token = new_token();
+        let halted = CancellationToken::new();
         let turn = Turn {
             name: name.into(),
             host,
             allowed: server_tools(name, allowed_tools.as_deref()),
             allowed_tools,
             asker,
+            halted: halted.clone(),
         };
         self.inner
             .turns
@@ -204,6 +259,7 @@ impl Server {
         let reg = Registration {
             inner: Arc::downgrade(&self.inner),
             token,
+            halted,
         };
         (mcp, reg)
     }
@@ -262,8 +318,44 @@ async fn serve(listener: TcpListener, inner: Arc<Inner>, stop: CancellationToken
     graceful.shutdown().await;
 }
 
-fn text_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
-    let mut r = Response::new(Full::new(Bytes::from(format!("{body}\n"))));
+/// A response body that cancels `halt` once hyper is done with it: written
+/// out, or dropped with the connection.
+pub(crate) struct ResponseBody {
+    data: Full<Bytes>,
+    halt: Option<DropGuard>,
+}
+
+impl ResponseBody {
+    fn new(data: impl Into<Bytes>) -> Self {
+        Self {
+            data: Full::new(data.into()),
+            halt: None,
+        }
+    }
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Pin::new(&mut self.data).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.data.size_hint()
+    }
+}
+
+fn text_response(status: StatusCode, body: &str) -> Response<ResponseBody> {
+    let mut r = Response::new(ResponseBody::new(format!("{body}\n")));
     *r.status_mut() = status;
     let h = r.headers_mut();
     h.insert(
@@ -277,8 +369,8 @@ fn text_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
     r
 }
 
-fn json_response(resp: &RpcResponse) -> Response<Full<Bytes>> {
-    let mut r = Response::new(Full::new(Bytes::from(resp.encode() + "\n")));
+fn json_response(resp: &RpcResponse) -> Response<ResponseBody> {
+    let mut r = Response::new(ResponseBody::new(resp.encode() + "\n"));
     r.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     r
@@ -294,7 +386,7 @@ fn token_from_path(p: &str) -> Option<&str> {
 }
 
 impl Inner {
-    async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    async fn handle(&self, req: Request<Incoming>) -> Response<ResponseBody> {
         let Some(token) = token_from_path(req.uri().path()) else {
             return text_response(StatusCode::NOT_FOUND, "404 page not found");
         };
@@ -328,10 +420,16 @@ impl Inner {
             ));
         }
         match dispatch(&cancel, &rpc, &turn).await {
-            Some(resp) => json_response(&resp),
+            Some(resp) => {
+                let mut r = json_response(&resp);
+                if resp.halt {
+                    r.body_mut().halt = Some(turn.halted.clone().drop_guard());
+                }
+                r
+            }
             None => {
                 // JSON-RPC notifications get no body.
-                let mut r = Response::new(Full::new(Bytes::new()));
+                let mut r = Response::new(ResponseBody::new(Bytes::new()));
                 *r.status_mut() = StatusCode::ACCEPTED;
                 r
             }
@@ -473,12 +571,16 @@ async fn on_call_tool(cancel: &CancellationToken, req: &RpcRequest, t: &Turn) ->
             },
         )
         .await;
+    let halt = !outcome.is_error && outcome.halt;
     let out = if outcome.is_error {
         tool_error(outcome.text)
     } else {
         tool_text(outcome.text)
     };
-    new_result(&req.id, RpcResult::CallTool(out))
+    RpcResponse {
+        halt,
+        ..new_result(&req.id, RpcResult::CallTool(out))
+    }
 }
 
 static PERMISSION_REQUEST_IN: Shape = Shape::anon(&[
