@@ -16,13 +16,15 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use super::AcpAgent;
 use super::launch::Launch;
 use super::rpc::{AUTH_REQUIRED, Conn, RpcError};
+use super::{AcpAgent, AcpEphemeral};
 
 /// The initialize (and probe session) budget.
 pub const START_BUDGET: Duration = Duration::from_secs(45);
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long deleting an ephemeral session may take.
+const FORGET_BUDGET: Duration = Duration::from_secs(10);
 const STDERR_LINES: usize = 40;
 const LOCKED_RETRIES: u32 = 4;
 const LOCKED_BACKOFF: Duration = Duration::from_millis(250);
@@ -48,7 +50,12 @@ impl Agent {
                     tries += 1;
                     tokio::time::sleep(LOCKED_BACKOFF * tries).await;
                 }
-                r => return r,
+                r => {
+                    if r.is_err() {
+                        launch.remove_scratch();
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -164,6 +171,48 @@ impl Agent {
             self.signal(Signal::KILL);
             self.exited().await;
         }
+    }
+
+    /// Closes the agent and removes the launch's scratch dir. With `forget`,
+    /// first deletes that session (one this process opened) as
+    /// [`AcpAgent::ephemeral`] says; a failed delete is only logged.
+    pub async fn finish(&self, def: &AcpAgent, launch: &Launch, cwd: &Path, forget: Option<&str>) {
+        if let (Some(sid), AcpEphemeral::Request(method)) = (forget, &def.ephemeral) {
+            let call = self
+                .conn
+                .call(method, json!({"sessionId": sid, "cwd": cwd}));
+            match tokio::time::timeout(FORGET_BUDGET, call).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("{} {method} {sid}: {e}", def.label),
+                Err(_) => tracing::warn!("{} {method} {sid}: timed out", def.label),
+            }
+        }
+        self.close().await;
+        if let (Some(sid), AcpEphemeral::Command(args)) = (forget, &def.ephemeral) {
+            let mut cmd = Command::new(&launch.bin);
+            cmd.args(args)
+                .arg(sid)
+                .envs(launch.env.iter().map(|(k, v)| (k, v)))
+                .current_dir(cwd)
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            for k in &launch.scrub {
+                cmd.env_remove(k);
+            }
+            match tokio::time::timeout(FORGET_BUDGET, cmd.output()).await {
+                Ok(Ok(o)) if o.status.success() => {}
+                Ok(Ok(o)) => tracing::warn!(
+                    "{} {args:?} {sid}: {}",
+                    def.label,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Ok(Err(e)) => tracing::warn!("{} {args:?} {sid}: {e}", def.label),
+                Err(_) => tracing::warn!("{} {args:?} {sid}: timed out", def.label),
+            }
+        }
+        launch.remove_scratch();
     }
 }
 
@@ -314,10 +363,12 @@ pub async fn probe(agent: &AcpAgent, launch: &Launch, cache_dir: &Path) -> Resul
         .unwrap_or_default()
         .to_owned();
     let new = json!({"cwd": dir, "mcpServers": []});
+    let mut sid = None;
     let session = match tokio::time::timeout(START_BUDGET, a.conn.call("session/new", new)).await {
         Ok(Ok(v)) => {
+            sid = v["sessionId"].as_str().map(str::to_owned);
             if a.cap(&["sessionCapabilities", "close"])
-                && let Some(sid) = v["sessionId"].as_str()
+                && let Some(sid) = &sid
             {
                 let close = a.conn.call("session/close", json!({"sessionId": sid}));
                 let _ = tokio::time::timeout(Duration::from_secs(3), close).await;
@@ -327,7 +378,7 @@ pub async fn probe(agent: &AcpAgent, launch: &Launch, cache_dir: &Path) -> Resul
         Ok(Err(e)) => Err(session_error(agent, &e)),
         Err(_) => Err("session/new timed out".into()),
     };
-    a.close().await;
+    a.finish(agent, launch, &dir, sid.as_deref()).await;
     Ok(Probe { version, session })
 }
 
@@ -359,9 +410,7 @@ read -r line; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
                 script.into(),
                 dir.path().join("tried").display().to_string(),
             ],
-            env: Vec::new(),
-            scrub: Vec::new(),
-            own_dir: None,
+            ..Default::default()
         };
         let agent = Agent::start(&launch, dir.path()).await.unwrap();
         assert_eq!(agent.init["protocolVersion"], 1);

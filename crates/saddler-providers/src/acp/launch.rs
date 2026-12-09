@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use saddler_core::PermissionMode;
 use serde_json::{Map, Value, json};
 
-use super::{AcpAgent, AcpToolBlock};
+use super::{AcpAgent, AcpEphemeral, AcpToolBlock};
 
 /// One spawn of an agent.
 #[derive(Debug, Clone, Default)]
@@ -22,18 +22,24 @@ pub struct Launch {
     /// The saddler-owned settings dir the agent runs with (`--gemini-dir`),
     /// where it caches the schemas of its MCP tools.
     pub own_dir: Option<PathBuf>,
+    /// The throwaway `--app-data-dir` ([`AcpEphemeral::AppDataDir`]),
+    /// removed after the agent exits.
+    pub scratch: Option<PathBuf>,
 }
 
 impl Launch {
     /// The launch. A gemini-dir agent gets a saddler-owned
     /// `<cache_dir>/acp-home/<id>` gemini dir (sign-in stays in the system
-    /// keychain) holding the deny hook; OpenCode gets inline config.
+    /// keychain) holding the deny hook; OpenCode gets inline config. An
+    /// `ephemeral` launch of an [`AcpEphemeral::AppDataDir`] agent keeps its
+    /// data in a scratch dir inside that gemini dir.
     pub fn new(
         agent: &AcpAgent,
         bin: &Path,
         cache_dir: &Path,
         scrub: Vec<String>,
         permission_mode: PermissionMode,
+        ephemeral: bool,
     ) -> Result<Self, String> {
         let mut l = Self {
             bin: bin.into(),
@@ -41,6 +47,7 @@ impl Launch {
             env: agent.env.clone(),
             scrub,
             own_dir: None,
+            scratch: None,
         };
         match agent.tool_block {
             AcpToolBlock::None => {}
@@ -56,10 +63,26 @@ impl Launch {
                 )?;
                 l.args.push("--gemini-dir".into());
                 l.args.push(home.to_string_lossy().into_owned());
+                if ephemeral && agent.ephemeral == AcpEphemeral::AppDataDir {
+                    // agy wants it relative to the gemini dir.
+                    let rel = format!("ephemeral-{}-{}", std::process::id(), next_seq());
+                    l.args.push("--app-data-dir".into());
+                    l.args.push(rel.clone());
+                    l.scratch = Some(home.join(rel));
+                }
                 l.own_dir = Some(home);
             }
         }
         Ok(l)
+    }
+
+    pub fn remove_scratch(&self) {
+        if let Some(d) = &self.scratch
+            && let Err(e) = std::fs::remove_dir_all(d)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("remove {}: {e}", d.display());
+        }
     }
 }
 
@@ -100,6 +123,11 @@ pub fn gemini_hooks(agent: &AcpAgent) -> Value {
     json!({ "saddler": { "PreToolUse": rules } })
 }
 
+fn next_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Replaces `path` atomically when its contents differ, so concurrent turns
 /// never read a half-written file.
 fn write_if_changed(path: &Path, body: &str) -> Result<(), String> {
@@ -109,12 +137,7 @@ fn write_if_changed(path: &Path, body: &str) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(err)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = dir.join(format!(
-        ".hooks.json.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = dir.join(format!(".hooks.json.{}.{}", std::process::id(), next_seq()));
     std::fs::write(&tmp, body).map_err(err)?;
     std::fs::rename(&tmp, path).map_err(err)
 }
@@ -134,6 +157,7 @@ mod tests {
                 Path::new("/nowhere"),
                 vec![],
                 mode,
+                true,
             )
             .unwrap();
             assert_eq!(l.args, ["acp"]);
@@ -172,6 +196,7 @@ mod tests {
                 dir.path(),
                 vec![],
                 PermissionMode::Ask,
+                false,
             )
             .unwrap()
         };
@@ -201,6 +226,20 @@ mod tests {
             "Not available here. Use mcp__app__message instead."
         );
         launch();
+
+        let eph = Launch::new(
+            &agy,
+            Path::new("/bin/agy"),
+            dir.path(),
+            vec![],
+            PermissionMode::Ask,
+            true,
+        )
+        .unwrap();
+        assert_eq!(eph.args[3], "--app-data-dir");
+        assert!(!Path::new(&eph.args[4]).is_absolute());
+        assert_eq!(eph.scratch, Some(home.join(&eph.args[4])));
+        assert_eq!(l.scratch, None);
     }
 
     #[test]
@@ -212,6 +251,7 @@ mod tests {
             Path::new("/nowhere"),
             vec!["SECRET".into()],
             PermissionMode::Ask,
+            true,
         )
         .unwrap();
         assert_eq!(l.args, ["agent", "stdio"]);

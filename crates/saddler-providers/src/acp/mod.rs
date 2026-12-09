@@ -3,6 +3,8 @@
 //! `grok agent stdio`, or any [`AcpAgent`] an app describes). The agent is
 //! spawned per turn in `TurnRequest::cwd`, speaks ACP v1 JSON-RPC on stdio,
 //! and keeps the conversation (`session/resume` or `session/load`).
+//! `TurnRequest::ephemeral` deletes the session the turn opened, as
+//! [`AcpAgent::ephemeral`] says.
 
 mod agent;
 mod launch;
@@ -50,6 +52,28 @@ pub struct AcpAgent {
     pub tool_block: AcpToolBlock,
     /// Variables set on the agent process.
     pub env: Vec<(String, String)>,
+    /// How a session is deleted after an ephemeral turn or a model probe.
+    pub ephemeral: AcpEphemeral,
+}
+
+/// How [`AcpAgent::ephemeral`] keeps a session out of the agent's own
+/// history (ACP `session/close` only frees it). Only a session the turn
+/// opened is deleted: an ephemeral turn that resumes one continues it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AcpEphemeral {
+    /// The agent has no way; `ephemeral` is not honored.
+    #[default]
+    None,
+    /// An ACP request with `{sessionId, cwd}` before the agent closes
+    /// (Grok: `_x.ai/session/delete`).
+    Request(String),
+    /// `<bin> <args…> <session id>` in `cwd` after the agent exits, with
+    /// the agent's environment (OpenCode: `session delete`).
+    Command(Vec<String>),
+    /// A throwaway `--app-data-dir` inside the [`AcpToolBlock::GeminiDirHook`]
+    /// dir, removed after the turn (Antigravity). The sign-in is in the
+    /// system keychain, so it carries over.
+    AppDataDir,
 }
 
 /// How an agent's [`AcpAgent::blocked_tools`] are switched off. Nothing is
@@ -91,6 +115,7 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             blocked_tools: blocked(&["ask_question", "manage_task", "schedule"]),
             tool_block: AcpToolBlock::GeminiDirHook,
             env: Vec::new(),
+            ephemeral: AcpEphemeral::AppDataDir,
         },
         AcpAgent {
             id: s(PROVIDER_OPENCODE),
@@ -102,6 +127,7 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             blocked_tools: blocked(&["question"]),
             tool_block: AcpToolBlock::OpenCodeConfig,
             env: Vec::new(),
+            ephemeral: AcpEphemeral::Command(vec![s("session"), s("delete")]),
         },
         AcpAgent {
             id: s(PROVIDER_GROK),
@@ -117,6 +143,7 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
                 (s("GROK_CLAUDE_SKILLS_ENABLED"), s("0")),
                 (s("GROK_CURSOR_SKILLS_ENABLED"), s("0")),
             ],
+            ephemeral: AcpEphemeral::Request(s("_x.ai/session/delete")),
         },
     ]
 }
@@ -139,6 +166,11 @@ pub struct AcpConfig {
     /// Environment variables spawned agents must not inherit (secrets);
     /// turns add `TurnRequest::env_scrub`.
     pub env_scrub: Vec<String>,
+    /// Fails a turn when the agent sends no `session/update` and asks no
+    /// permission for this long (a model that stopped answering). Time a
+    /// permission request waits on the user does not count. `None`: wait
+    /// until cancelled.
+    pub idle_timeout: Option<Duration>,
 }
 
 /// One ACP agent as a saddler provider.
@@ -214,7 +246,7 @@ impl AcpProvider {
     async fn probe(&self, bin: &Path) -> Result<agent::Probe, String> {
         let dir = self.cache_dir();
         let a = &self.cfg.agent;
-        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask)?;
+        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask, true)?;
         let p = agent::probe(a, &launch, &dir).await?;
         if let Ok(info) = &p.session {
             *self.last_models.lock() = Some((Instant::now(), info.choices(a)));
@@ -324,9 +356,10 @@ impl Provider for AcpProvider {
             &self.cache_dir(),
             self.scrub(&req.env_scrub),
             req.permission_mode,
+            req.ephemeral && turn::resume_id(a, &req).is_none(),
         )
         .map_err(unavailable)?;
-        turn::run(a, &launch, req, cx).await
+        turn::run(a, &launch, self.cfg.idle_timeout, req, cx).await
     }
 
     /// Handles are stored as `<agent id>:<ACP session id>`.

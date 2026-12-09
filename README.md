@@ -256,7 +256,7 @@ user message of each agent. It has no permission prompts either:
 `AcpProvider` is one client for any Agent Client Protocol agent on stdio.
 `acp::builtin_agents()` lists the shipped ones; describe others with an
 `AcpAgent` (`id`, `label`, `bin`, `args`, `install_hint`, `login_hint`,
-`blocked_tools`, `tool_block`, `env`).
+`blocked_tools`, `tool_block`, `env`, `ephemeral`).
 
 | Agent | `id` | Binary | Login |
 |---|---|---|---|
@@ -264,9 +264,13 @@ user message of each agent. It has no permission prompts either:
 | Antigravity | `antigravity` | `agy acp` | run `agy` once and sign in |
 | Grok | `grok` | `grok agent stdio` | `grok login` |
 
-- **Config.** `AcpConfig { agent, bin, cache_dir, env_scrub }`. `bin`
-  overrides discovery (`find_binary(agent.bin)`). `cache_dir` (default
+- **Config.** `AcpConfig { agent, bin, cache_dir, env_scrub, idle_timeout }`.
+  `bin` overrides discovery (`find_binary(agent.bin)`). `cache_dir` (default
   `<tmp>/saddler`) holds model probes and per-agent launch homes.
+  `idle_timeout` (default off) fails a turn whose agent sends no
+  `session/update` and asks no permission for that long, with `<label>
+  stopped responding: … (idle timeout)`; time a permission request spends
+  waiting on the user does not count.
 - **Turns.** The agent is spawned per turn in `cwd` and keeps the
   conversation (`session/resume`, else `session/load`); resume handles look
   like `<agent id>:<session id>`. `flags["effort"]` sets the agent's thought
@@ -274,6 +278,19 @@ user message of each agent. It has no permission prompts either:
   `flags["mode"]` (e.g. `plan`) to pick one. `models()` spawns the agent to
   read its catalog and caches it for 5 minutes. No steering, no structured
   output.
+- **Usage.** `session/prompt` usage is normalised to uncached input: Grok's
+  `inputTokens` includes cached input, OpenCode leaves thinking out of
+  `outputTokens`, and `totalTokens` tells the conventions apart. Cache
+  writes come from `cachedWriteTokens` or `cacheCreationTokens`.
+- **Ephemeral turns.** ACP `session/close` does not remove a session from
+  the agent's history, so `ephemeral: true` deletes the session the turn
+  opened, as `agent.ephemeral` (`AcpEphemeral`) says: Grok with its
+  `_x.ai/session/delete` request, OpenCode with `opencode session delete
+  <id>` after the agent exits, Antigravity by running with a throwaway
+  `--app-data-dir` inside its saddler-owned dir. An ephemeral turn that
+  resumes a session continues it and deletes nothing. Model probes delete
+  their session the same way. `AcpEphemeral::None` (the default for
+  app-described agents) leaves `ephemeral` unhonored.
 - **Antigravity.** Runs with a saddler-owned settings dir,
   `<cache_dir>/acp-home/antigravity`, passed as `--gemini-dir`. It holds a
   hook that blocks `ask_question`, `manage_task` and `schedule`, and
@@ -717,7 +734,8 @@ ACP cannot fork: a forked session starts a fresh provider session.
 
 **One-off turns.** `ephemeral: true` keeps a turn (a title, a one-shot
 generation) out of the harness's own history: Claude runs with
-`--no-session-persistence`, Codex on an ephemeral thread. The handle it
+`--no-session-persistence`, Codex on an ephemeral thread, ACP agents by
+deleting the session afterwards (see the ACP section). The handle it
 returns is not resumable. Other providers ignore it.
 
 ### Images

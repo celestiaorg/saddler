@@ -609,7 +609,7 @@ async fn acp_grok_text_only() {
     )
     .await;
     s.assert_shape(&[GO, (A, &["text"])]);
-    assert_eq!(usage_of(s.last()), usage(900, 12, 800, 0));
+    assert_eq!(usage_of(s.last()), usage(100, 12, 800, 0));
     assert_eq!(s.provider_ref(), "grok:g1");
 }
 

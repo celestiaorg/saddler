@@ -28,6 +28,10 @@ pub fn fake(dir: &Path, caps: &str, body: &str) -> AcpProvider {
 }
 
 pub fn fake_as(id: &str, dir: &Path, caps: &str, body: &str) -> AcpProvider {
+    AcpProvider::new(fake_config(id, dir, caps, body))
+}
+
+pub fn fake_config(id: &str, dir: &Path, caps: &str, body: &str) -> AcpConfig {
     let script = dir.join("agent.sh");
     std::fs::write(
         &script,
@@ -39,12 +43,12 @@ pub fn fake_as(id: &str, dir: &Path, caps: &str, body: &str) -> AcpProvider {
     .unwrap();
     let mut agent = builtin_agent(id).unwrap();
     agent.args = vec![script.to_string_lossy().into_owned()];
-    AcpProvider::new(AcpConfig {
+    AcpConfig {
         agent,
         bin: Some("/bin/sh".into()),
         cache_dir: Some(dir.join("cache")),
-        env_scrub: Vec::new(),
-    })
+        ..Default::default()
+    }
 }
 
 pub fn logged(dir: &Path) -> Vec<String> {

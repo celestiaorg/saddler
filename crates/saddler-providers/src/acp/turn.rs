@@ -13,11 +13,14 @@
 //! | `system_prompt`, `append_system_prompt` | `<role-instructions>` prefix on a fresh session or a remount |
 //! | `turn_append_prompt` | user-text suffix every turn |
 //! | `images` | `image` content blocks, markers kept in the text |
+//! | `ephemeral` | the session the turn opened is deleted ([`super::AcpEphemeral`]) |
 //! | cancel | `session/cancel`, then process-group kill |
+//! | `AcpConfig::idle_timeout` | `session/cancel` and a failed turn when the agent goes quiet |
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -30,6 +33,7 @@ use saddler_core::{
     ToolStep, TurnContext, TurnRequest, TurnResult, standing_in_user_prompt,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -44,6 +48,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(1);
 pub async fn run(
     def: &AcpAgent,
     launch: &Launch,
+    idle: Option<Duration>,
     req: TurnRequest,
     cx: TurnContext,
 ) -> Result<TurnResult, ProviderError> {
@@ -56,11 +61,67 @@ pub async fn run(
     let a = tokio::select! {
         a = Agent::start(launch, &req.cwd) => a
             .map_err(|e| fail(&cx.cancel, format!("{}: {e}", def.label)))?,
-        () = cx.cancel.cancelled() => return Err(ProviderError::canceled()),
+        () = cx.cancel.cancelled() => {
+            launch.remove_scratch();
+            return Err(ProviderError::canceled());
+        }
     };
-    let res = drive(def, &a, &req, launch, cx.cancel, cx.sink, cx.permissions).await;
-    a.close().await;
+    let mut opened = None;
+    let res = drive(
+        def,
+        &a,
+        &req,
+        launch,
+        idle,
+        cx.cancel,
+        cx.sink,
+        cx.permissions,
+        &mut opened,
+    )
+    .await;
+    let forget = opened.as_deref().filter(|_| req.ephemeral);
+    a.finish(def, launch, &req.cwd, forget).await;
     res
+}
+
+/// The ACP session id in the turn's resume handle (`<agent id>:<sid>`).
+pub fn resume_id<'r>(def: &AcpAgent, req: &'r TurnRequest) -> Option<&'r str> {
+    req.resume_session
+        .trim()
+        .strip_prefix(def.id.as_str())
+        .and_then(|r| r.strip_prefix(':'))
+        .filter(|s| !s.is_empty())
+}
+
+/// When the agent last showed it is working: updates and permission
+/// requests poke it; a permission waiting on the user holds the clock.
+#[derive(Default)]
+struct Activity {
+    poke: Notify,
+    asking: AtomicUsize,
+}
+
+impl Activity {
+    fn poke(&self) {
+        self.poke.notify_one();
+    }
+
+    /// Returns once `limit` passes with no poke and no open permission
+    /// request; never without a limit.
+    async fn idle(&self, limit: Option<Duration>) {
+        let Some(limit) = limit else {
+            return std::future::pending().await;
+        };
+        loop {
+            if tokio::time::timeout(limit, self.poke.notified())
+                .await
+                .is_err()
+                && self.asking.load(Ordering::SeqCst) == 0
+            {
+                return;
+            }
+        }
+    }
 }
 
 fn fail(cancel: &CancellationToken, msg: String) -> ProviderError {
@@ -90,14 +151,17 @@ async fn call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     def: &AcpAgent,
     a: &Agent,
     req: &TurnRequest,
     launch: &Launch,
+    idle: Option<Duration>,
     cancel: CancellationToken,
     sink: Arc<dyn EventSink>,
     permissions: Option<Arc<dyn PermissionAsker>>,
+    opened_new: &mut Option<String>,
 ) -> Result<TurnResult, ProviderError> {
     let servers = mcp_servers(req);
     let session_params = |sid: Option<&str>| {
@@ -114,12 +178,7 @@ async fn drive(
         )
     };
 
-    let prefix = format!("{}:", def.id);
-    let old = req
-        .resume_session
-        .trim()
-        .strip_prefix(&prefix)
-        .filter(|s| !s.is_empty());
+    let old = resume_id(def, req);
     let mut opened = None;
     if let Some(old) = old {
         let method = if a.cap(&["sessionCapabilities", "resume"]) {
@@ -160,6 +219,7 @@ async fn drive(
                     def.label
                 )));
             };
+            *opened_new = Some(sid.to_owned());
             (sid.to_owned(), SessionInfo::from(&v))
         }
     };
@@ -195,8 +255,10 @@ async fn drive(
         ..Default::default()
     }));
     let partials = req.include_partials;
+    let activity = Arc::new(Activity::default());
     {
         let (state, emitter, sid) = (Arc::clone(&state), Arc::clone(&emitter), sid.clone());
+        let activity = Arc::clone(&activity);
         a.conn
             .on_notification(Some(Arc::new(move |method: &str, p: &Value| {
                 let xai = is_xai_notification(method);
@@ -205,6 +267,7 @@ async fn drive(
                 {
                     return;
                 }
+                activity.poke();
                 let mut st = state.lock();
                 let evs = if xai {
                     st.on_xai_update(&p["update"])
@@ -236,9 +299,10 @@ async fn drive(
                 .as_ref()
                 .and_then(|d| std::fs::canonicalize(d).ok()),
         });
+        let activity = Arc::clone(&activity);
         a.conn
             .on_request(Some(Arc::new(move |method: String, params: Value| {
-                let gate = Arc::clone(&gate);
+                let (gate, activity) = (Arc::clone(&gate), Arc::clone(&activity));
                 Box::pin(async move {
                     if method != "session/request_permission" {
                         return Err(RpcError {
@@ -246,7 +310,11 @@ async fn drive(
                             message: format!("method not found: {method}"),
                         });
                     }
-                    Ok(gate.permission(&params).await)
+                    activity.asking.fetch_add(1, Ordering::SeqCst);
+                    let answer = gate.permission(&params).await;
+                    activity.asking.fetch_sub(1, Ordering::SeqCst);
+                    activity.poke();
+                    Ok(answer)
                 }) as BoxFuture<_>
             })));
     }
@@ -286,6 +354,16 @@ async fn drive(
             Ok(Ok(v)) => Ok(v),
             _ => return Err(exited(format!("{} exited before the turn completed", def.label))),
         },
+        () = activity.idle(idle) => {
+            emitter.detach();
+            let _ = a.conn.notify("session/cancel", json!({"sessionId": sid})).await;
+            let _ = tokio::time::timeout(CANCEL_GRACE, &mut prompt).await;
+            let secs = idle.unwrap_or_default().as_secs_f64();
+            return Err(exited(format!(
+                "{} stopped responding: nothing from the agent for {secs}s (idle timeout)",
+                def.label
+            )));
+        }
     };
     let v = match out {
         Ok(v) => v,
@@ -403,7 +481,12 @@ pub fn replay(fixture: &str, agent: &str, sid: &str, servers: &[&str]) -> Vec<Ag
     evs
 }
 
-/// The `session/prompt` result's usage; Grok reports it only under `_meta`.
+/// The `session/prompt` result's usage (Grok reports it only under `_meta`),
+/// with `input_tokens` excluding cached input. Agents disagree on what the
+/// fields count: Grok's `inputTokens` includes cached input and Antigravity's
+/// does not, OpenCode leaves thinking out of `outputTokens`, and cache writes
+/// come as `cachedWriteTokens` or `cacheCreationTokens`. `totalTokens` tells them apart; without
+/// it, `inputTokens` is taken to include the cache.
 fn prompt_usage(v: &Value) -> TokenUsage {
     let u = if v["usage"].is_object() {
         &v["usage"]
@@ -411,11 +494,22 @@ fn prompt_usage(v: &Value) -> TokenUsage {
         &v["_meta"]["usage"]
     };
     let n = |k: &str| u[k].as_i64().unwrap_or_default();
+    let read = n("cachedReadTokens");
+    let write = n("cachedWriteTokens").max(n("cacheCreationTokens"));
+    let (input, output, total) = (n("inputTokens"), n("outputTokens"), n("totalTokens"));
+    let rest = total - input - read - write;
+    let (input_tokens, output_tokens) = if total > 0 && rest >= output {
+        (input, rest)
+    } else if total > 0 {
+        ((input - read - write).max(0), (total - input).max(output))
+    } else {
+        ((input - read - write).max(0), output)
+    };
     TokenUsage {
-        input_tokens: n("inputTokens"),
-        output_tokens: n("outputTokens"),
-        cache_read_tokens: n("cachedReadTokens"),
-        cache_creation_tokens: n("cachedWriteTokens"),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: read,
+        cache_creation_tokens: write,
         context_window: 0,
     }
 }
@@ -1154,6 +1248,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_usage_normalizes_agent_conventions() {
+        let t =
+            |input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens| TokenUsage {
+                input_tokens,
+                output_tokens,
+                cache_creation_tokens,
+                cache_read_tokens,
+                context_window: 0,
+            };
+        let u = |usage: Value| prompt_usage(&json!({ "usage": usage }));
+        assert_eq!(
+            u(json!({"inputTokens": 50, "outputTokens": 3, "cachedReadTokens": 20})),
+            t(30, 3, 0, 20)
+        );
+        assert_eq!(
+            u(
+                json!({"inputTokens": 17775, "outputTokens": 4, "totalTokens": 17791, "thoughtTokens": 12})
+            ),
+            t(17775, 16, 0, 0),
+            "OpenCode"
+        );
+        assert_eq!(
+            prompt_usage(
+                &json!({"_meta": {"usage": {"inputTokens": 22486, "outputTokens": 27, "totalTokens": 22513, "cachedReadTokens": 2560, "cacheCreationTokens": 0, "reasoningTokens": 26}}})
+            ),
+            t(19926, 27, 0, 2560),
+            "Grok"
+        );
+        assert_eq!(
+            u(
+                json!({"inputTokens": 2149, "outputTokens": 22, "cachedReadTokens": 12005, "cachedWriteTokens": 0, "thoughtTokens": 20, "totalTokens": 14176})
+            ),
+            t(2149, 22, 0, 12005),
+            "Antigravity"
+        );
+        assert_eq!(
+            u(
+                json!({"inputTokens": 100, "outputTokens": 5, "cacheCreationTokens": 30, "totalTokens": 135})
+            ),
+            t(100, 5, 30, 0),
+            "cacheCreationTokens"
+        );
+    }
+
+    #[test]
     fn generic_mcp_call_names() {
         let servers = vec!["demo".to_owned()];
         let input = r#"{"Arguments":{"a":2},"ServerName":"demo","ToolName":"add"}"#;
@@ -1682,7 +1821,8 @@ mod tests {
                 usage.output_tokens,
                 usage.cache_read_tokens
             ),
-            (900, 12, 800)
+            (100, 12, 800),
+            "inputTokens includes the cached 800 (totalTokens 912)"
         );
     }
 }
