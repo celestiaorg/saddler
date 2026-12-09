@@ -882,7 +882,7 @@ Then run the conformance suite from your tests on a fresh, empty store:
 
 ```toml
 [dev-dependencies]
-saddler-store = { version = "0.0", default-features = false, features = ["conformance"] }
+saddler-store = { git = "https://github.com/celestiaorg/saddler", tag = "v0.1.0", default-features = false, features = ["conformance"] }
 ```
 
 ```rust
