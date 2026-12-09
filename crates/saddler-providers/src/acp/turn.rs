@@ -297,19 +297,33 @@ async fn drive(
     for ev in st.flush() {
         emitter.emit(ev);
     }
+    let (res, frame) = settle(
+        &st,
+        &v,
+        TurnResult {
+            session_id: handle,
+            stderr: a.stderr_tail(),
+            duration_ms: elapsed_ms(started),
+            ..Default::default()
+        },
+    );
+    drop(st);
+    emitter.finish(AgentEvent::TurnEnd(frame));
+    Ok(res)
+}
+
+/// The turn's result from the `session/prompt` reply `v`, and its TurnEnd
+/// frame. A failed stop's frame has no duration: not a real turn end.
+fn settle(st: &State, v: &Value, base: TurnResult) -> (TurnResult, TurnResult) {
     let mut res = TurnResult {
-        session_id: handle,
         subtype: "success".into(),
         text: st.last_text.clone(),
-        stderr: a.stderr_tail(),
-        duration_ms: elapsed_ms(started),
         usage: TokenUsage {
             context_window: st.context_window,
-            ..prompt_usage(&v)
+            ..prompt_usage(v)
         },
-        ..Default::default()
+        ..base
     };
-    drop(st);
     let failure = match v["stopReason"].as_str().unwrap_or("end_turn") {
         "end_turn" => None,
         "max_tokens" => Some(("error_max_turns", "the model hit its output token limit")),
@@ -318,18 +332,56 @@ async fn drive(
         "cancelled" => Some(("error_during_execution", "the agent cancelled the turn")),
         _ => Some(("error_during_execution", "the agent stopped unexpectedly")),
     };
-    if let Some((subtype, text)) = failure {
-        res.is_error = true;
-        res.subtype = subtype.into();
-        res.text = text.into();
-        // No duration on the frame: not a real turn end.
-        let mut frame = res.clone();
-        frame.duration_ms = 0;
-        emitter.finish(AgentEvent::TurnEnd(frame));
-        return Ok(res);
+    let Some((subtype, text)) = failure else {
+        return (res.clone(), res);
+    };
+    res.is_error = true;
+    res.subtype = subtype.into();
+    res.text = text.into();
+    let frame = TurnResult {
+        duration_ms: 0,
+        ..res.clone()
+    };
+    (res, frame)
+}
+
+/// Replays a recorded agent stdout without a process: `session/update`s for
+/// `sid` and permission requests go through the turn state and the
+/// `session/prompt` reply settles the turn. Returns the events as the turn
+/// emits them, before the context tracker, the TurnEnd (session
+/// `<agent>:<sid>`) last.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn replay(fixture: &str, agent: &str, sid: &str, servers: &[&str]) -> Vec<AgentEvent> {
+    let mut st = State {
+        servers: servers.iter().map(|s| (*s).to_owned()).collect(),
+        ..Default::default()
+    };
+    let mut evs = Vec::new();
+    let mut reply = Value::Null;
+    for line in fixture.lines() {
+        let v: Value = serde_json::from_str(line).unwrap_or_default();
+        let p = &v["params"];
+        match v["method"].as_str() {
+            Some("session/update") if p["sessionId"] == sid => {
+                evs.extend(st.on_update(&p["update"], false));
+            }
+            Some("session/request_permission") => {
+                let tc = &p["toolCall"];
+                let id = tc["toolCallId"].as_str().unwrap_or_default();
+                evs.extend(st.tool_events(id, tc, true));
+            }
+            Some(_) => {}
+            None => reply = v["result"].clone(),
+        }
     }
-    emitter.finish(AgentEvent::TurnEnd(res.clone()));
-    Ok(res)
+    evs.extend(st.flush());
+    let base = TurnResult {
+        session_id: format!("{agent}:{sid}"),
+        ..Default::default()
+    };
+    evs.push(AgentEvent::TurnEnd(settle(&st, &reply, base).1));
+    evs
 }
 
 /// The `session/prompt` result's usage; Grok reports it only under `_meta`.
@@ -1373,33 +1425,12 @@ mod tests {
         assert_eq!(s.name, "mcp__app__report_finding");
     }
 
-    /// Replays a recorded agent stdout: `session/update`s for `sid` go
-    /// through [`State`], a permission request through
-    /// [`State::tool_events`]; returns the events and the prompt result.
     fn replay(fixture: &str, sid: &str, servers: &[&str]) -> (Vec<AgentEvent>, TokenUsage) {
-        let mut st = State {
-            servers: servers.iter().map(|s| (*s).to_owned()).collect(),
-            ..Default::default()
+        let mut evs = super::replay(fixture, "x", sid, servers);
+        let Some(AgentEvent::TurnEnd(r)) = evs.pop() else {
+            panic!("no TurnEnd")
         };
-        let mut evs = Vec::new();
-        let mut usage = TokenUsage::default();
-        for line in fixture.lines() {
-            let v: Value = serde_json::from_str(line).unwrap();
-            let p = &v["params"];
-            match v["method"].as_str() {
-                Some("session/update") if p["sessionId"] == sid => {
-                    evs.extend(st.on_update(&p["update"], false));
-                }
-                Some("session/request_permission") => {
-                    let tc = &p["toolCall"];
-                    evs.extend(st.tool_events(tc["toolCallId"].as_str().unwrap(), tc, true));
-                }
-                Some(_) => {}
-                None => usage = prompt_usage(&v["result"]),
-            }
-        }
-        evs.extend(st.flush());
-        (evs, usage)
+        (evs, r.usage)
     }
 
     fn summary(evs: &[AgentEvent]) -> Vec<String> {

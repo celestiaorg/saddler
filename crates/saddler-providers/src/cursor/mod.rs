@@ -82,6 +82,9 @@ pub use provider::{CursorConfig, CursorProvider, LOGIN_HINT};
 pub use runner::{mcp_servers_for, read_only_allowlist, wrap_attached_images_for_cursor};
 pub use status::CursorStatus;
 pub use tools::{canonical_tool, cursor_tool_input, cursor_tool_result_text, display_tool};
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use turn::replay_frames;
 
 /// The pinned wheel's PyPI metadata URL.
 pub fn pypi_pinned_project() -> String {

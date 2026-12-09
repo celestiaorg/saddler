@@ -2406,10 +2406,10 @@
    {
     "display": "",
     "isError": false,
-    "kind": "text",
+    "kind": "thinking",
     "model": "",
     "sessionId": "",
-    "text": "Checking.",
+    "text": "Thinking hard",
     "tool": "",
     "toolInput": "",
     "toolUseId": ""
@@ -2417,10 +2417,10 @@
    {
     "display": "",
     "isError": false,
-    "kind": "thinking",
+    "kind": "text",
     "model": "",
     "sessionId": "",
-    "text": "Thinking hard",
+    "text": "Checking.",
     "tool": "",
     "toolInput": "",
     "toolUseId": ""
@@ -2439,17 +2439,6 @@
    },
    {
     "display": "",
-    "isError": true,
-    "kind": "tool_result",
-    "model": "",
-    "sessionId": "",
-    "text": "path is required",
-    "tool": "Read",
-    "toolInput": "",
-    "toolUseId": "call_read"
-   },
-   {
-    "display": "",
     "isError": false,
     "kind": "step",
     "model": "",
@@ -2458,17 +2447,6 @@
     "tool": "TodoWrite",
     "toolInput": "{\"todos\":[{\"id\":\"1\",\"content\":\"Look\",\"status\":\"in_progress\"}]}",
     "toolInputRaw": "{\"todos\":[{\"id\":\"1\",\"content\":\"Look\",\"status\":\"in_progress\"}]}",
-    "toolUseId": "call_todo"
-   },
-   {
-    "display": "",
-    "isError": true,
-    "kind": "tool_result",
-    "model": "",
-    "sessionId": "",
-    "text": "unknown tool: TodoWrite",
-    "tool": "TodoWrite",
-    "toolInput": "",
     "toolUseId": "call_todo"
    },
    {
@@ -2482,6 +2460,28 @@
     "toolInput": "{\"command\":\"ls\"}",
     "toolInputRaw": "{\"command\":\"ls\"}",
     "toolUseId": "call_bash"
+   },
+   {
+    "display": "",
+    "isError": true,
+    "kind": "tool_result",
+    "model": "",
+    "sessionId": "",
+    "text": "path is required",
+    "tool": "Read",
+    "toolInput": "",
+    "toolUseId": "call_read"
+   },
+   {
+    "display": "",
+    "isError": true,
+    "kind": "tool_result",
+    "model": "",
+    "sessionId": "",
+    "text": "unknown tool: TodoWrite",
+    "tool": "TodoWrite",
+    "toolInput": "",
+    "toolUseId": "call_todo"
    },
    {
     "display": "",

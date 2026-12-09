@@ -326,17 +326,17 @@ impl Harness<'_> {
             Ok(()) => {}
         }
         terminal_error(st.label, &st.status, st.saw_completed).map_err(RoundError::Failed)?;
-        if !text.is_empty() {
-            emitter.emit(AgentEvent::Text {
-                text: text.clone(),
-                uuid: String::new(),
-                parent: String::new(),
-            });
-        }
         if !think.is_empty() {
             emitter.emit(AgentEvent::Thinking {
                 text: think,
                 signature: String::new(),
+                uuid: String::new(),
+                parent: String::new(),
+            });
+        }
+        if !text.is_empty() {
+            emitter.emit(AgentEvent::Text {
+                text: text.clone(),
                 uuid: String::new(),
                 parent: String::new(),
             });
@@ -632,12 +632,23 @@ pub(crate) async fn exec_calls(
     emitter: &Arc<TurnEmitter>,
 ) -> Vec<CallResult> {
     let mut out = vec![CallResult::default(); calls.len()];
-    let parallel_names: HashSet<&str> = PARALLEL_TOOL_NAMES.into_iter().collect();
-    let (parallel, serial): (Vec<usize>, Vec<usize>) =
-        (0..calls.len()).partition(|&i| parallel_names.contains(bare_name(&calls[i].name)));
     if cancel.is_cancelled() {
         return out;
     }
+    // The batch is one model message: every Step before any result.
+    for call in calls {
+        let args = call_args(call);
+        emitter.emit(AgentEvent::Step(ToolStep {
+            id: call.call_id.clone(),
+            name: call.name.clone(),
+            summary: args.into(),
+            input: args.into(),
+            ..Default::default()
+        }));
+    }
+    let parallel_names: HashSet<&str> = PARALLEL_TOOL_NAMES.into_iter().collect();
+    let (parallel, serial): (Vec<usize>, Vec<usize>) =
+        (0..calls.len()).partition(|&i| parallel_names.contains(bare_name(&calls[i].name)));
     if !parallel.is_empty() {
         let sem = Arc::new(Semaphore::new(HARNESS_PARALLEL_LIMIT));
         let mut set = tokio::task::JoinSet::new();
@@ -673,16 +684,39 @@ pub(crate) async fn exec_calls(
             }
         }
     }
+    let mut halted = false;
     for i in serial {
         if cancel.is_cancelled() {
             break;
         }
-        out[i] = exec_one(req, cancel, tools, &calls[i], emitter).await;
-        if out[i].halt || cancel.is_cancelled() {
-            break;
+        if halted {
+            emit_result(emitter, &calls[i], SKIPPED_AFTER_HALT, true);
+            continue;
         }
+        out[i] = exec_one(req, cancel, tools, &calls[i], emitter).await;
+        halted = out[i].halt;
     }
     out
+}
+
+const SKIPPED_AFTER_HALT: &str = "Not run: an earlier tool call ended the turn.";
+
+fn call_args(call: &FunctionCall) -> &str {
+    if valid(&call.arguments) {
+        &call.arguments
+    } else {
+        "{}"
+    }
+}
+
+fn emit_result(emitter: &TurnEmitter, call: &FunctionCall, text: &str, is_error: bool) {
+    emitter.emit(AgentEvent::ToolResult(ToolResultEvent {
+        id: call.call_id.clone(),
+        name: call.name.clone(),
+        text: text.to_owned(),
+        is_error,
+        ..Default::default()
+    }));
 }
 
 async fn exec_one(
@@ -693,18 +727,7 @@ async fn exec_one(
     emitter: &TurnEmitter,
 ) -> CallResult {
     let name = call.name.as_str();
-    let args = if valid(&call.arguments) {
-        call.arguments.as_str()
-    } else {
-        "{}"
-    };
-    emitter.emit(AgentEvent::Step(ToolStep {
-        id: call.call_id.clone(),
-        name: name.into(),
-        summary: args.into(),
-        input: args.into(),
-        ..Default::default()
-    }));
+    let args = call_args(call);
     let outcome = if !tool_allowed_on_turn(name, req) {
         None
     } else if let Some(host) = tools {
@@ -731,13 +754,7 @@ async fn exec_one(
         is_error: true,
         halt: false,
     });
-    emitter.emit(AgentEvent::ToolResult(ToolResultEvent {
-        id: call.call_id.clone(),
-        name: name.into(),
-        text: outcome.text.clone(),
-        is_error: outcome.is_error,
-        ..Default::default()
-    }));
+    emit_result(emitter, call, &outcome.text, outcome.is_error);
     CallResult {
         text: outcome.text,
         halt: !outcome.is_error && outcome.halt,

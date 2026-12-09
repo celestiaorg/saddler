@@ -55,6 +55,7 @@ zip = { workspace = true, optional = true }
 [dev-dependencies]
 saddler-core = { workspace = true, features = ["testing"] }
 saddler-mcp.workspace = true
+saddler-store = { workspace = true, features = ["memory"] }
 tempfile.workspace = true
 toml.workspace = true
 
@@ -77,6 +78,10 @@ required-features = ["acp"]
 [[test]]
 name = "compatible"
 required-features = ["compatible"]
+
+[[test]]
+name = "recorded"
+required-features = ["claude", "codex", "cursor", "acp", "compatible", "testing"]
 
 [[test]]
 name = "restriction"
