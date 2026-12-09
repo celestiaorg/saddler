@@ -1,10 +1,12 @@
 //! Live smoke tests against a REAL cursor-sdk-bridge. Skipped unless
-//! `SADDLER_LIVE=1` and `CURSOR_SDK_BRIDGE_BIN` points at a bridge; the
-//! credentialed ones also need `CURSOR_API_KEY` and cost real Cursor usage:
+//! `SADDLER_LIVE=1` and `SADDLER_CURSOR_TEST_BRIDGE` points at a bridge (not
+//! `CURSOR_SDK_BRIDGE_BIN`, which every provider in the run would pick up,
+//! fake-bridge unit tests included); the credentialed ones also need
+//! `CURSOR_API_KEY` and cost real Cursor usage:
 //!
 //! ```sh
 //! pip download cursor-sdk --no-deps -d /tmp/cs && unzip -q /tmp/cs/*.whl -d /tmp/cs/w
-//! SADDLER_LIVE=1 CURSOR_SDK_BRIDGE_BIN=/tmp/cs/w/cursor_sdk/_vendor/bridge CURSOR_API_KEY=… \
+//! SADDLER_LIVE=1 SADDLER_CURSOR_TEST_BRIDGE=/tmp/cs/w/cursor_sdk/_vendor/bridge CURSOR_API_KEY=… \
 //!   cargo test -p saddler-providers --lib cursor::smoke -- --nocapture
 //! ```
 //!
@@ -27,18 +29,19 @@ use crate::cursor::client::{
     AgentOptions, LocalOptions, McpServer, ModelSelection, SETTING_SOURCES_MINIMAL,
 };
 use crate::cursor::events::{MSG_STATUS, MSG_TOOL_CALL, STATUS_RUNNING, TOOL_RUNNING};
-use crate::cursor::locate::{ENV_BRIDGE_BIN, locate};
+use crate::cursor::locate::locate;
 use crate::cursor::testserver::{TestServer, serve};
 use crate::cursor::turn::tests::Rec;
 
+const TEST_BRIDGE: &str = "SADDLER_CURSOR_TEST_BRIDGE";
+
 fn require_bridge() -> Option<PathBuf> {
-    if std::env::var("SADDLER_LIVE").as_deref() != Ok("1")
-        || std::env::var_os(ENV_BRIDGE_BIN).is_none()
-    {
-        eprintln!("skipped: set SADDLER_LIVE=1 and {ENV_BRIDGE_BIN}");
+    let bridge = std::env::var_os(TEST_BRIDGE).filter(|b| !b.is_empty());
+    let (true, Some(bridge)) = (std::env::var("SADDLER_LIVE").as_deref() == Ok("1"), bridge) else {
+        eprintln!("skipped: set SADDLER_LIVE=1 and {TEST_BRIDGE}");
         return None;
-    }
-    Some(locate(Path::new(""), Path::new("")).unwrap_or_else(|e| panic!("{e}")))
+    };
+    Some(locate(Path::new(""), Path::new(&bridge)).unwrap_or_else(|e| panic!("{e}")))
 }
 
 fn require_key() -> Option<String> {
@@ -577,10 +580,7 @@ async fn runner_end_to_end_smoke() {
     let tools: Vec<String> = evs
         .iter()
         .filter_map(|e| match e {
-            AgentEvent::Step(s) => {
-                assert_eq!(s.name, "mcp", "events carry Cursor's raw name");
-                Some(crate::cursor::tools::display_tool(&s.name, &s.input).name)
-            }
+            AgentEvent::Step(s) => Some(s.name.clone()),
             _ => None,
         })
         .collect();

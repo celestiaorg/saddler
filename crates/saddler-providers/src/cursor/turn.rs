@@ -34,7 +34,7 @@ use crate::cursor::events::{
     RunError, RunResult, RunStreamEvent, STATUS_ERROR, SdkMessage, TOOL_COMPLETED, TOOL_RUNNING,
     TokenUsage, parse_interaction_type, sub_usage,
 };
-use crate::cursor::tools::display_tool;
+use crate::cursor::tools::{cursor_mcp_display, cursor_tool_result_text, display_tool};
 
 /// What a call shows when Cursor never reported a result. States only what
 /// is known: the provider gives no reason.
@@ -373,9 +373,11 @@ impl Turn {
             MSG_TOOL_CALL => {
                 self.flush_thinking(&mut f);
                 self.flush_text(&mut f);
-                // Raw provider data flows through: Cursor's name, verbatim
-                // args and result envelope. Rendering is the display
-                // boundary's job.
+                // Raw provider data flows through (Cursor's name, verbatim
+                // args and result envelope; rendering is the display
+                // boundary's job), except MCP calls, which every provider
+                // reports as `mcp__<server>__<tool>` with the tool's own
+                // arguments and text result.
                 if m.status == TOOL_RUNNING {
                     self.emit_step_once(&mut f, &m);
                     return;
@@ -385,10 +387,14 @@ impl Turn {
                 self.emit_step_once(&mut f, &m);
                 f.resolve_call(&m.call_id);
                 let is_error = m.status != TOOL_COMPLETED || m.tool_result_is_error();
+                let (name, text) = match cursor_mcp_display(&m.name, &m.args) {
+                    Some((name, _)) => (name, cursor_tool_result_text(&m.name, &m.result)),
+                    None => (m.name, m.result),
+                };
                 self.emit(AgentEvent::ToolResult(ToolResultEvent {
                     id: m.call_id,
-                    name: m.name,
-                    text: m.result,
+                    name,
+                    text,
                     is_error,
                     truncated: m.truncated.result,
                     ..Default::default()
@@ -454,17 +460,21 @@ impl Turn {
                 f.wave_open = true;
             }
             f.open_calls.push(m.call_id.clone());
+        }
+        let (name, input) =
+            cursor_mcp_display(&m.name, &args).unwrap_or_else(|| (m.name.clone(), args.clone()));
+        if !m.call_id.is_empty() {
             f.open_tool
                 .get_or_insert_with(HashMap::new)
-                .insert(m.call_id.clone(), m.name.clone());
+                .insert(m.call_id.clone(), name.clone());
         }
-        let d = display_tool(&m.name, &args);
+        let d = display_tool(&name, &input);
         let summary = summarize_tool_input(&d.name, &d.input);
         self.emit(AgentEvent::Step(ToolStep {
             id: m.call_id.clone(),
-            name: m.name.clone(),
+            name,
             summary,
-            input: args.clone(),
+            input,
             ..Default::default()
         }));
         // The plan-mode harvest reads this instead of the tool name.

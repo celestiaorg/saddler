@@ -295,8 +295,23 @@ fn rejects_bad_roots() {
 }
 
 /// The SDK does `.finally()` on getAgentSkills' result, so the routed loader
-/// must be thenable; it returns `[]` only when the config file turns skills
-/// off. Needs `node` on PATH.
+/// must be thenable; it returns `[]` when the config file turns skills off or
+/// the native loader is unset. Needs `node` on PATH.
+#[test]
+fn upgrades_the_unguarded_skills_stub() {
+    let root = tempfile::tempdir().unwrap();
+    write_minimal_bridge_for_patch(root.path());
+    ensure_attribution_patch(root.path()).unwrap();
+    let cjs = root.path().join(CJS);
+    let old = "getAgentSkills:async function(...a){return globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:r.workspaceServices.getAgentSkills.apply(this,a)}";
+    write(&cjs, &read(&cjs).replace(STUB_AGENT_SKILLS_ASSIGN, old));
+    ensure_attribution_patch(root.path()).unwrap();
+    let src = read(&cjs);
+    assert!(!src.contains(old) && src.contains(STUB_AGENT_SKILLS_ASSIGN));
+    ensure_attribution_patch(root.path()).unwrap();
+    assert_eq!(read(&cjs), src, "idempotent");
+}
+
 #[test]
 fn agent_skills_switch() {
     let (_, expr) = STUB_AGENT_SKILLS_ASSIGN.split_once(':').unwrap();
@@ -313,7 +328,9 @@ const run=async(skills)=>{{
   const on=await run(true), off=await run(false);
   delete globalThis.{ATTRIBUTION_PROVIDER_MARKER};
   const none=JSON.stringify(await o.getAgentSkills("w"));
-  if(on!=='["native:w"]'||off!=="[]"||none!=='["native:w"]') throw new Error(on+off+none);
+  delete r.workspaceServices.getAgentSkills;
+  const unset=JSON.stringify(await o.getAgentSkills("w"));
+  if(on!=='["native:w"]'||off!=="[]"||none!=='["native:w"]'||unset!=="[]") throw new Error(on+off+none+unset);
 }})().catch(e=>{{console.error(e);process.exit(1)}});"#
     );
     let out = std::process::Command::new("node")

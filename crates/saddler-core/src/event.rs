@@ -6,6 +6,11 @@
 //! common cross-provider vocabulary happens at the display boundary
 //! ([`crate::Provider::display_tool`]).
 //!
+//! MCP calls are the exception: every provider reports them as
+//! `mcp__<server>__<tool>` with the tool's own arguments as input and its
+//! text as the result, whatever envelope the harness wraps them in, so apps
+//! and allowlists can key on one name.
+//!
 //! Empty string fields mean absent. `parent` is the provider tool-use id of the
 //! Task subagent an event belongs to (Claude `parent_tool_use_id`); empty for
 //! the parent turn. `uuid` is the provider frame id used for fallback

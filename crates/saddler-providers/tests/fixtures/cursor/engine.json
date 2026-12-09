@@ -518,9 +518,9 @@
         },
         {
           "id": "c2",
-          "input": "{\"providerIdentifier\":\"app\",\"toolName\":\"done\",\"args\":{\"summary\":\"finished\"}}",
+          "input": "{\"summary\":\"finished\"}",
           "kind": "step",
-          "name": "mcp",
+          "name": "mcp__app__done",
           "summary": "finished"
         },
         {
@@ -542,7 +542,7 @@
           "id": "c2",
           "isError": true,
           "kind": "tool_result",
-          "name": "mcp",
+          "name": "mcp__app__done",
           "text": "No result reported. Cursor sends no terminal frame for a tool call that fails, so the reason is not available: the agent's own reply usually explains it.",
           "truncated": false
         },

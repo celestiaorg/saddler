@@ -286,12 +286,9 @@ fn emits_step_and_tool_result() {
     let evs = rec.all();
     assert_eq!(kinds(&evs), ["step", "tool_result"]);
     let s = steps(&evs)[0];
-    // Raw on the event; common at the display boundary.
-    assert_eq!(s.name, "mcp");
-    assert_eq!(
-        crate::cursor::tools::display_tool(&s.name, &s.input).name,
-        "mcp__app__done"
-    );
+    // MCP calls are normalized on the event, like every provider.
+    assert_eq!(s.name, "mcp__app__done");
+    assert_eq!(s.input, r#"{"summary":"finished the work"}"#);
     assert_eq!(s.summary, "finished the work");
     assert_eq!(s.id, "c1");
     assert!(!results(&evs)[0].is_error);
@@ -667,11 +664,13 @@ fn mcp_tool_frames() {
     );
     let evs = rec.all();
     let s = steps(&evs)[0];
-    assert_eq!(s.name, "mcp");
-    assert!(s.input.contains("providerIdentifier"));
+    assert_eq!(s.name, "mcp__app__done");
+    assert_eq!(s.input, r#"{"summary":"all done"}"#);
     let d = crate::cursor::tools::display_tool(&s.name, &s.input);
-    assert_eq!(d.name, "mcp__app__done");
-    assert!(d.input.contains(r#""summary""#) && !d.input.contains("providerIdentifier"));
+    assert_eq!(
+        (d.name.as_str(), d.input.as_str()),
+        ("mcp__app__done", s.input.as_str())
+    );
 }
 
 #[test]

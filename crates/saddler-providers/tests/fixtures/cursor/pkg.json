@@ -546,7 +546,7 @@
       "Users-me-Application-Support-App-w-1"
     ]
   ],
-  "stubAgentSkillsAssign": "getAgentSkills:async function(...a){return globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:r.workspaceServices.getAgentSkills.apply(this,a)}",
+  "stubAgentSkillsAssign": "getAgentSkills:async function(...a){const f=r.workspaceServices.getAgentSkills;return !f||globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:f.apply(this,a)}",
   "summaryAnchors": [
     [
       "function(t){return\"summary\"===t.type||\"summary-started\"===t.type||\"summary-completed\"===t.type}(t)||await(this.options.onDelta?.({update:t}))",

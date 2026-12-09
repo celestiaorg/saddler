@@ -3,12 +3,13 @@
 //! The live smoke is opt-in and costs real Cursor usage:
 //!
 //! ```text
-//! SADDLER_LIVE=1 CURSOR_API_KEY=… CURSOR_SDK_BRIDGE_BIN=/path/to/bridge \
+//! SADDLER_LIVE=1 CURSOR_API_KEY=… SADDLER_CURSOR_INSTALL_DIR=/path/to/install \
 //!   cargo test -p saddler-providers --test cursor -- live
 //! ```
 //!
-//! `CURSOR_SDK_BRIDGE_BIN` may be omitted when `SADDLER_CURSOR_INSTALL_DIR`
-//! holds a bridge from `CursorProvider::install`.
+//! `SADDLER_CURSOR_INSTALL_DIR` holds a bridge from `CursorProvider::install`
+//! (patched); `SADDLER_CURSOR_TEST_BRIDGE` runs another bridge as is instead.
+//! Not `CURSOR_SDK_BRIDGE_BIN`: every provider in the run reads that one.
 
 use std::path::PathBuf;
 
@@ -26,6 +27,9 @@ fn live_config() -> Option<CursorConfig> {
     let cfg = CursorConfig {
         api_key: key,
         install_dir: std::env::var_os("SADDLER_CURSOR_INSTALL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        bridge_path: std::env::var_os("SADDLER_CURSOR_TEST_BRIDGE")
             .map(PathBuf::from)
             .unwrap_or_default(),
         strict_config: true,

@@ -694,7 +694,7 @@ schema.
 | --- | --- | --- |
 | Claude Code | yes | `--json-schema`; the `result` frame's `structured_output`. |
 | Codex | yes | `turn/start` `outputSchema`; the last agent message is parsed as JSON. A non-JSON answer fails the turn (`error_structured_output`). |
-| Cursor | yes | `sdk.v1` `SendOptions.output_schema`; the run result's `structured_output`. A finished run without one (the reply did not match) fails the turn (`error_structured_output`). Needs a cursor-sdk 1.5.6+ bridge. |
+| Cursor | yes | `sdk.v1` `SendOptions.output_schema`; the run result's `structured_output`. A finished run without one (the reply did not match) fails the turn (`error_structured_output`). Needs a cursor-sdk 1.5.6+ bridge and a Claude, GPT or Grok model: Cursor rejects schemas for its Composer models. |
 | ACP | no | `session/prompt` has no schema option. |
 | OpenAI-compatible | yes | Strict `json_schema` (Responses `text.format`, Chat Completions `response_format`); the final reply is parsed as JSON, and a reply that is not valid JSON fails the turn. Some servers ignore the schema: LM Studio's `/v1/responses` does, its Chat Completions honors it. |
 
@@ -760,7 +760,7 @@ logged in:
 SADDLER_LIVE=1 cargo test -p saddler-providers --test claude -- live
 SADDLER_LIVE=1 cargo test -p saddler-providers --test codex -- live
 SADDLER_LIVE=1 cargo test -p saddler-providers --test acp -- live
-SADDLER_LIVE=1 CURSOR_API_KEY=... CURSOR_SDK_BRIDGE_BIN=... \
+SADDLER_LIVE=1 CURSOR_API_KEY=... SADDLER_CURSOR_INSTALL_DIR=... \
   cargo test -p saddler-providers --test cursor -- live
 SADDLER_LIVE=1 SADDLER_COMPATIBLE_BASE_URL=... SADDLER_COMPATIBLE_MODEL=... \
   cargo test -p saddler-providers --test compatible -- live

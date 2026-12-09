@@ -432,10 +432,14 @@ fn patch_attribution_format(bridge_root: &Path, rel: &Path) -> Result<(usize, bo
 /// The minified field that wires Cursor's filesystem skill loader. After the
 /// attribution inject it is routed through the config file's `agentSkills`
 /// switch. It stays async: SDK 1.0.28 does `.finally()` on its result, and a
-/// sync `()=>[]` throws.
+/// sync `()=>[]` throws. The native loader may be unset (1.5.6 leaves it
+/// undefined when the workspace has no skills), so a missing one yields `[]`.
 pub(crate) const NATIVE_AGENT_SKILLS_ASSIGN: &str =
     "getAgentSkills:r.workspaceServices.getAgentSkills";
-pub(crate) const STUB_AGENT_SKILLS_ASSIGN: &str = "getAgentSkills:async function(...a){return globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:r.workspaceServices.getAgentSkills.apply(this,a)}";
+pub(crate) const STUB_AGENT_SKILLS_ASSIGN: &str = "getAgentSkills:async function(...a){const f=r.workspaceServices.getAgentSkills;return !f||globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:f.apply(this,a)}";
+/// An earlier saddler stub that threw when the native loader was unset; an
+/// installed bridge carrying it is upgraded in place.
+const UNGUARDED_AGENT_SKILLS_STUB: &str = "getAgentSkills:async function(...a){return globalThis.__saddlerAttributionConfigProvider?.get().agentSkills===false?[]:r.workspaceServices.getAgentSkills.apply(this,a)}";
 
 fn patch_attribution_file(path: &Path) -> Result<usize, PatchError> {
     let body = std::fs::read(path).map_err(|e| {
@@ -445,7 +449,8 @@ fn patch_attribution_file(path: &Path) -> Result<usize, PatchError> {
         ))
     })?;
     let orig = String::from_utf8_lossy(&body).into_owned();
-    let mut src = apply_sdk_anchors(&unpatch_legacy(&orig));
+    let mut src = apply_sdk_anchors(&unpatch_legacy(&orig))
+        .replace(UNGUARDED_AGENT_SKILLS_STUB, STUB_AGENT_SKILLS_ASSIGN);
     let has_attrib = src.contains(&attribution_needle());
     if has_attrib && src.contains(NATIVE_AGENT_SKILLS_ASSIGN) {
         src = src.replace(NATIVE_AGENT_SKILLS_ASSIGN, STUB_AGENT_SKILLS_ASSIGN);
