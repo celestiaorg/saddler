@@ -11,6 +11,7 @@
 //! | `images` | `image` items (`data:` URLs) after the text, in marker order; markers kept in the text |
 //! | `host_mcp`, `mcp_servers` | `-c mcp_servers…` overrides (nothing written to the cwd) |
 //! | `resume_session` | thread/resume, falling back to a new thread |
+//! | `ephemeral` | `ephemeral` thread (not persisted) |
 //! | steers | `turn/steer` (30 s each) |
 //! | cancel | `turn/interrupt` + process-group kill |
 //! | read-only allowlist | `read-only` sandbox with network (`gh pr view`) |
@@ -172,6 +173,7 @@ async fn drive(
         sandbox: sandbox.into(),
         developer_instructions: req.system_prompt.clone(),
         service_name: CLIENT_NAME.into(),
+        ephemeral: req.ephemeral.then_some(true),
         ..Default::default()
     };
     let ctx = Ctx::new(cx.cancel.clone());

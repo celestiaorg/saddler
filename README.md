@@ -706,6 +706,11 @@ result carries the fork's new handle; it forks the conversation as it
 stands, so it matches a store fork at the last message. Codex, Cursor and
 ACP cannot fork: a forked session starts a fresh provider session.
 
+**One-off turns.** `ephemeral: true` keeps a turn (a title, a one-shot
+generation) out of the harness's own history: Claude runs with
+`--no-session-persistence`, Codex on an ephemeral thread. The handle it
+returns is not resumable. Other providers ignore it.
+
 ### Images
 
 Check `caps().images`. Put each image in `TurnRequest.images` as a

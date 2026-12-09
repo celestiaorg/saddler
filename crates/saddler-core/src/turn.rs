@@ -82,6 +82,11 @@ pub struct TurnRequest {
     /// branches from it. Only providers with
     /// [`crate::ProviderCaps::native_fork`] honor it.
     pub fork_session: bool,
+    /// A one-off turn the harness does not keep: it leaves nothing in the
+    /// CLI's own history and its handle is not resumable (Claude
+    /// `--no-session-persistence`, a Codex ephemeral thread). Other
+    /// providers ignore it.
+    pub ephemeral: bool,
     /// Put the prompt on stdin so a large transcript cannot blow ARG_MAX.
     pub prompt_on_stdin: bool,
     /// Emit [`AgentEvent::TextDelta`] / [`AgentEvent::ThinkingDelta`] while

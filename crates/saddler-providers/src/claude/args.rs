@@ -198,6 +198,9 @@ pub fn build(req: &TurnRequest, stream_input: bool, deny_builtins: &[String]) ->
     if req.include_partials {
         args.push("--include-partial-messages".into());
     }
+    if req.ephemeral {
+        args.push("--no-session-persistence".into());
+    }
     if !req.resume_session.is_empty() {
         args.extend(["--resume".into(), req.resume_session.clone()]);
         if req.fork_session {
@@ -457,6 +460,14 @@ mod tests {
         let mut no_resume = req("hi");
         no_resume.fork_session = true;
         assert!(!has_flag(&build(&no_resume, false), "--fork-session"));
+    }
+
+    #[test]
+    fn ephemeral_skips_session_persistence() {
+        let mut r = req("hi");
+        assert!(!has_flag(&build(&r, false), "--no-session-persistence"));
+        r.ephemeral = true;
+        assert!(has_flag(&build(&r, false), "--no-session-persistence"));
     }
 
     #[test]
