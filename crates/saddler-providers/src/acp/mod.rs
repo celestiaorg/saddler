@@ -20,6 +20,9 @@ use saddler_core::{
 };
 
 pub use turn::display;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use turn::replay;
 
 /// How long `models()` reuses a probe, so picker refreshes do not spawn the
 /// agent (and create a session) every time.

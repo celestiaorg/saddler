@@ -56,6 +56,9 @@ struct State {
     cur_role: Option<Role>,
     /// Provider tool-use id → the internal id minted for it.
     tool_ids: HashMap<String, String>,
+    /// The latest tool_use with a blank provider id, answered by the next
+    /// blank-id result.
+    blank_tool: String,
     /// Provider tool-use ids whose step carried no arguments.
     argless: HashSet<String>,
     /// The running redacted-thinking estimate per parent ("" = parent turn).
@@ -214,7 +217,9 @@ impl State {
                 self.ensure(Role::Assistant);
                 self.note_uuid(&st.uuid);
                 let internal = uuid::Uuid::now_v7().to_string();
-                if !st.id.is_empty() {
+                if st.id.is_empty() {
+                    self.blank_tool.clone_from(&internal);
+                } else {
                     self.tool_ids.insert(st.id.clone(), internal.clone());
                     if matches!(st.input.trim(), "" | "{}") {
                         self.argless.insert(st.id.clone());
@@ -227,23 +232,29 @@ impl State {
             AgentEvent::ToolResult(r) => {
                 self.ensure(Role::User);
                 self.note_uuid(&r.uuid);
-                let internal = self
-                    .tool_ids
-                    .get(&r.id)
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| r.id.clone());
+                let internal = if r.id.is_empty() {
+                    std::mem::take(&mut self.blank_tool)
+                } else {
+                    self.tool_ids
+                        .get(&r.id)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| r.id.clone())
+                };
                 let late = self.argless.remove(&r.id) && !matches!(r.input.trim(), "" | "{}");
-                self.append(ContentBlock::from_payload(
-                    BLOCK_TOOL_RESULT,
-                    &ToolResultPayload {
-                        tool_use_id: internal,
-                        result: r.text,
-                        is_error: r.is_error,
-                        truncated: r.truncated,
-                        input: if late { r.input } else { String::new() },
-                    },
-                ));
+                self.append(
+                    ContentBlock::from_payload(
+                        BLOCK_TOOL_RESULT,
+                        &ToolResultPayload {
+                            tool_use_id: internal,
+                            result: r.text,
+                            is_error: r.is_error,
+                            truncated: r.truncated,
+                            input: if late { r.input } else { String::new() },
+                        },
+                    )
+                    .with_parent(&r.parent),
+                );
             }
             AgentEvent::Compact {
                 status,
@@ -277,6 +288,7 @@ impl State {
                 // ids; a live delivered steer keeps outstanding tools running.
                 if !live_steer {
                     self.tool_ids.clear();
+                    self.blank_tool.clear();
                 }
                 self.ensure(Role::User);
                 self.append(ContentBlock::text_display(&text, &display));

@@ -301,7 +301,9 @@ async fn halting_tool_ends_the_turn() {
             JSON,
             call_body(
                 json!([{"type": "function_call", "id": "fc_ask", "call_id": "call_ask",
-                "name": "mcp__app__ask_user", "arguments": r#"{"question":"Which file?"}"#}]),
+                "name": "mcp__app__ask_user", "arguments": r#"{"question":"Which file?"}"#},
+                {"type": "function_call", "id": "fc_ask2", "call_id": "call_ask2",
+                "name": "mcp__app__ask_user", "arguments": r#"{"question":"And then?"}"#}]),
             ),
         )
     })
@@ -322,11 +324,30 @@ async fn halting_tool_ends_the_turn() {
         allowed_tools: Some(vec!["mcp__app__ask_user".into(), "Read".into()]),
         ..Default::default()
     };
-    let (cx, _, _) = context(Some(tools.clone()));
+    let (cx, events, _) = context(Some(tools.clone()));
     let res = p.run_turn(req, cx).await.unwrap();
     assert!(!res.is_error, "{res:?}");
     assert_eq!(tools.called(), ["mcp__app__ask_user"]);
     assert_eq!(seen.lock().len(), 1, "the loop halted after the tool");
+    let tools: Vec<_> = events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Step(s) => Some(format!("step {}", s.id)),
+            AgentEvent::ToolResult(r) => Some(format!("result {} err={}", r.id, r.is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "step call_ask",
+            "step call_ask2",
+            "result call_ask err=false",
+            "result call_ask2 err=true"
+        ],
+        "the skipped call still gets a result"
+    );
 }
 
 async fn run_one(

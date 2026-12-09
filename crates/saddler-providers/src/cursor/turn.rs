@@ -864,5 +864,38 @@ pub(crate) fn cursor_subtype(r: &RunResult, have_result: bool) -> &'static str {
     }
 }
 
+/// Folds recorded bridge frames (one JSON frame each, undecodable ones
+/// skipped) as one turn of agent `agent_id`. Returns the events as the turn
+/// emits them, before the context tracker.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn replay_frames(
+    agent_id: &str,
+    model: &str,
+    flags: Flags,
+    include_partials: bool,
+    frames: &[&str],
+) -> Vec<AgentEvent> {
+    let rec = saddler_core::testing::EventRecorder::default();
+    let t = Turn::new(
+        TurnSpec {
+            model: model.to_owned(),
+            flags,
+            include_partials,
+            output_schema: None,
+        },
+        Some(Arc::new(rec.clone())),
+        agent_id,
+        false,
+    );
+    for f in frames {
+        if let Some(ev) = crate::cursor::events::decode_frame(f.as_bytes()) {
+            t.on_event(ev);
+        }
+    }
+    t.finish();
+    rec.take()
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
