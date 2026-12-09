@@ -298,21 +298,26 @@ The `compatible` provider runs the agent loop itself against any server
 that speaks an OpenAI API. Build it with
 `CompatibleHarness::new(CompatibleConfig { provider })`. On
 `CompatibleProvider`, set `id` (a lowercase kebab slug that is not a built-in
-provider's), `base_url` (the server root **without** `/v1`:
-`https://api.openai.com`, `http://localhost:1234`), `api_key` (optional) and
-`api`:
+provider's), `base_url`, `api_key` (optional) and `api`.
+
+`base_url` is the server root or the full API root. A URL with no path
+(`https://api.openai.com`, `http://localhost:1234`) gets `/v1` appended; a
+URL with a path is used as given, so `https://api.openai.com/v1`, Gemini's
+`https://generativelanguage.googleapis.com/v1beta/openai` and Azure's
+`https://<resource>.openai.azure.com/openai/v1` all work. Trailing slashes
+are ignored. Below, `{api_root}` is the resulting root.
 
 | `api` | Request | Notes |
 |---|---|---|
-| `Responses` (default) | `POST {base_url}/v1/responses` | OpenAI, LM Studio, llama.cpp |
-| `ChatCompletions` | `POST {base_url}/v1/chat/completions` | Nearly every server: vLLM, Ollama, DeepSeek, OpenRouter, Groq, LM Studio |
+| `Responses` (default) | `POST {api_root}/responses` | OpenAI, LM Studio, llama.cpp |
+| `ChatCompletions` | `POST {api_root}/chat/completions` | Nearly every server: vLLM, Ollama, DeepSeek, OpenRouter, Groq, LM Studio |
 
 Both wires share the same loop, tools, history rebuild, events, cancel and
 steering. Both stream (with a plain-JSON fallback). Chat Completions
 thinking comes from `delta.reasoning_content` or `delta.reasoning`.
 
 - **Models.** `models` is optional. Without it, `Provider::models()` reads
-  `GET {base_url}/v1/models` and `cached_models()` returns the last good
+  `GET {api_root}/models` and `cached_models()` returns the last good
   list. Apps can call `Client::new(&provider).list_models()` to fill a
   picker when the user adds an endpoint. `validate_compatible_providers`
   checks a list of user-edited endpoints.
@@ -860,7 +865,7 @@ schema.
 | Codex | yes | `turn/start` `outputSchema`; the last agent message is parsed as JSON. A non-JSON answer fails the turn (`error_structured_output`). |
 | Cursor | yes | `sdk.v1` `SendOptions.output_schema`; the run result's `structured_output`. A finished run without one (the reply did not match) fails the turn (`error_structured_output`). Needs a cursor-sdk 1.5.6+ bridge and a Claude, GPT or Grok model: Cursor rejects schemas for its Composer models. |
 | ACP | no | `session/prompt` has no schema option. |
-| OpenAI-compatible | yes | Strict `json_schema` (Responses `text.format`, Chat Completions `response_format`); the final reply is parsed as JSON, and a reply that is not valid JSON fails the turn. Some servers ignore the schema: LM Studio's `/v1/responses` does, its Chat Completions honors it. |
+| OpenAI-compatible | yes | Strict `json_schema` (Responses `text.format`, Chat Completions `response_format`); the final reply is parsed as JSON (a ` ```json ` fence is stripped). Rounds that send tools go without the schema, since some servers reject the pair; if such a turn's final reply is not JSON, one more round runs with no tools and the schema set. A reply that is still not valid JSON fails the turn. Some servers ignore the schema: LM Studio's `/v1/responses` does, its Chat Completions honors it. |
 
 OpenAI requires a strict schema (`additionalProperties: false`, every
 property `required`). The `Recorder` stores the answer as a `text` block
@@ -931,9 +936,9 @@ SADDLER_LIVE=1 SADDLER_COMPATIBLE_BASE_URL=... SADDLER_COMPATIBLE_MODEL=... \
   cargo test -p saddler-providers --test compatible -- live
 ```
 
-For the compatible smoke, `SADDLER_COMPATIBLE_BASE_URL` has no `/v1`,
-`SADDLER_COMPATIBLE_API_KEY` is optional, and `SADDLER_COMPATIBLE_API=chat`
-selects Chat Completions instead of Responses.
+For the compatible smoke, `SADDLER_COMPATIBLE_BASE_URL` takes the same
+shapes as `base_url`, `SADDLER_COMPATIBLE_API_KEY` is optional, and
+`SADDLER_COMPATIBLE_API=chat` selects Chat Completions instead of Responses.
 
 Each agent harness also runs a `*live_host_tool` smoke (the Cursor one is
 `live_turn_calls_host_tool`): a turn against a `saddler::mcp::Server` with an

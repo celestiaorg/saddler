@@ -562,6 +562,11 @@ async fn structured(cfg: Config, req: TurnRequest) -> Result<TurnResult, Provide
     harness(cfg).run_turn(req, cx).await
 }
 
+async fn structured_no_tools(cfg: Config, req: TurnRequest) -> Result<TurnResult, ProviderError> {
+    let (cx, _, _) = context(None);
+    harness(cfg).run_turn(req, cx).await
+}
+
 fn schema_req() -> TurnRequest {
     TurnRequest {
         model: "gpt-5".into(),
@@ -571,41 +576,131 @@ fn schema_req() -> TurnRequest {
     }
 }
 
+fn has_schema(b: &Value) -> bool {
+    b.get("response_format").is_some() || b.pointer("/text/format").is_some()
+}
+
+/// Answers like LM Studio: 400 when a body pairs tools with a schema.
+fn strict(
+    answer: impl Fn(usize, &Value) -> (u16, &'static str, String) + Send + Sync + 'static,
+) -> impl Fn(usize, &super::tests::http::Seen) -> (u16, &'static str, String) + Send + Sync + 'static
+{
+    move |n, seen| {
+        let b = body(seen);
+        if b.get("tools").is_some() && has_schema(&b) {
+            let msg = "Cannot use response_format or json_schema with tools.";
+            return (400, JSON, json!({"error": msg}).to_string());
+        }
+        answer(n, &b)
+    }
+}
+
+fn responses_text(text: &str) -> String {
+    json!({"id": "r1", "status": "completed", "output": [{"type": "message",
+        "content": [{"type": "output_text", "text": text}]}]})
+    .to_string()
+}
+
+fn responses_call() -> String {
+    json!({"id": "r0", "status": "completed", "output": [{"type": "function_call",
+        "call_id": "c1", "name": "Read", "arguments": "{}"}]})
+    .to_string()
+}
+
 #[tokio::test]
-async fn structured_output_chat() {
-    let (base, seen) = serve(|n, _| {
+async fn structured_output_chat_with_tools() {
+    let (base, seen) = serve(strict(|n, _| {
         if n == 0 {
             return (200, SSE, calls_stream(&[("c1", "Read", "{}")]));
         }
-        (200, SSE, text_stream("{\n  \"answer\": 42\n}\n"))
-    })
+        (
+            200,
+            SSE,
+            text_stream("```json\n{\n  \"answer\": 42\n}\n```"),
+        )
+    }))
     .await;
-    let res = structured(chat_config(&base), schema_req()).await;
-    let res = res.unwrap();
+    let res = structured(chat_config(&base), schema_req()).await.unwrap();
     assert_eq!(res.structured_output, Some(json!({"answer": 42})));
     assert!(res.text.contains("42"));
-    for s in seen.lock().iter() {
-        assert_eq!(
-            body(s)["response_format"],
-            json!({"type": "json_schema", "json_schema": {"name": "answer",
-                "schema": schema().schema, "strict": true}})
-        );
+    let seen = seen.lock();
+    assert_eq!(seen.len(), 2, "a JSON answer needs no extra round");
+    assert!(seen.iter().all(|s| !has_schema(&body(s))));
+}
+
+#[tokio::test]
+async fn structured_output_chat_extra_round() {
+    let (base, seen) = serve(strict(|n, _| match n {
+        0 => (200, SSE, calls_stream(&[("c1", "Read", "{}")])),
+        1 => (200, SSE, text_stream("The answer is 42.")),
+        _ => (200, SSE, text_stream("{\"answer\": 42}")),
+    }))
+    .await;
+    let res = structured(chat_config(&base), schema_req()).await.unwrap();
+    assert_eq!(res.structured_output, Some(json!({"answer": 42})));
+    let seen = seen.lock();
+    assert_eq!(seen.len(), 3);
+    for s in &seen[..2] {
+        let b = body(s);
+        assert!(b.get("tools").is_some() && !has_schema(&b), "{b}");
     }
+    let last = body(&seen[2]);
+    assert!(last.get("tools").is_none(), "{last}");
+    assert_eq!(
+        last["response_format"],
+        json!({"type": "json_schema", "json_schema": {"name": "answer",
+            "schema": schema().schema, "strict": true}})
+    );
+    let msgs = last["messages"].as_array().unwrap();
+    assert_eq!(msgs.last().unwrap()["role"], "user");
+    assert!(msgs.iter().any(|m| m["role"] == "tool"), "{last}");
+}
+
+#[tokio::test]
+async fn structured_output_responses_extra_round() {
+    let (base, seen) = serve(strict(|n, _| match n {
+        0 => (200, JSON, responses_call()),
+        1 => (200, JSON, responses_text("Forty-two.")),
+        _ => (200, JSON, responses_text("{\"answer\":42}")),
+    }))
+    .await;
+    let res = structured(test_config(&base), schema_req()).await.unwrap();
+    assert_eq!(res.structured_output, Some(json!({"answer": 42})));
+    let seen = seen.lock();
+    assert_eq!(seen.len(), 3);
+    for s in &seen[..2] {
+        let b = body(s);
+        assert!(b.get("tools").is_some() && !has_schema(&b), "{b}");
+    }
+    let last = body(&seen[2]);
+    assert!(last.get("tools").is_none(), "{last}");
+    assert_eq!(
+        last["text"]["format"],
+        json!({"type": "json_schema", "name": "answer", "schema": schema().schema,
+            "strict": true})
+    );
+}
+
+#[tokio::test]
+async fn structured_output_responses_with_tools() {
+    let (base, seen) = serve(strict(|n, _| match n {
+        0 => (200, JSON, responses_call()),
+        _ => (200, JSON, responses_text("{\"answer\":42}")),
+    }))
+    .await;
+    let res = structured(test_config(&base), schema_req()).await.unwrap();
+    assert_eq!(res.structured_output, Some(json!({"answer": 42})));
+    assert_eq!(seen.lock().len(), 2);
 }
 
 #[tokio::test]
 async fn structured_output_responses() {
-    let (base, seen) = serve(|_, _| {
-        let b = json!({"id": "r1", "status": "completed", "output": [{"type": "message",
-            "content": [{"type": "output_text", "text": "{\"answer\":42}"}]}]});
-        (200, JSON, b.to_string())
-    })
-    .await;
+    let (base, seen) = serve(|_, _| (200, JSON, responses_text("{\"answer\":42}"))).await;
     let mut req = schema_req();
     req.flags = [("verbosity".to_owned(), "low".to_owned())]
         .into_iter()
         .collect();
-    let res = structured(test_config(&base), req).await;
+    let res = structured_no_tools(test_config(&base), req).await;
     assert_eq!(res.unwrap().structured_output, Some(json!({"answer": 42})));
     assert_eq!(
         body(&seen.lock()[0])["text"],
@@ -616,8 +711,8 @@ async fn structured_output_responses() {
 
 #[tokio::test]
 async fn structured_output_rejects_non_json() {
-    let (base, _) = serve(|_, _| (200, SSE, text_stream("The answer is 42."))).await;
-    let res = structured(chat_config(&base), schema_req()).await;
+    let (base, seen) = serve(|_, _| (200, SSE, text_stream("The answer is 42."))).await;
+    let res = structured_no_tools(chat_config(&base), schema_req()).await;
     let err = res.unwrap_err();
     assert!(
         err.message
@@ -625,6 +720,16 @@ async fn structured_output_rejects_non_json() {
         "{err}"
     );
     assert_eq!(err.partial.text, "The answer is 42.");
+    assert_eq!(seen.lock().len(), 1, "no extra round without tools");
+    assert!(has_schema(&body(&seen.lock()[0])));
+
+    let (base, seen) = serve(|_, _| (200, SSE, text_stream("still prose"))).await;
+    let err = structured(chat_config(&base), schema_req())
+        .await
+        .unwrap_err();
+    assert!(err.message.starts_with("structured output"), "{err}");
+    assert_eq!(err.partial.text, "still prosestill prose");
+    assert_eq!(seen.lock().len(), 2, "one extra round, then the turn fails");
 
     let (base, seen) = serve(|_, _| (200, SSE, text_stream("plain"))).await;
     let res = structured(

@@ -1,6 +1,6 @@
-//! The endpoint client: streamed `POST {base}/v1/responses` or
-//! `/v1/chat/completions` turns with a JSON fallback, the status ping, and
-//! `GET {base}/v1/models`.
+//! The endpoint client: streamed `POST {api_root}/responses` or
+//! `/chat/completions` turns with a JSON fallback, the status ping, and
+//! `GET {api_root}/models`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -47,7 +47,8 @@ pub fn default_http() -> reqwest::Client {
 /// the chat would look frozen while the model is still generating.
 #[derive(Clone)]
 pub struct Client {
-    /// The server root without `/v1`.
+    /// The server root or the full API root; see
+    /// [`CompatibleProvider::base_url`].
     pub base_url: String,
     /// Sent as `Authorization: Bearer`; empty sends none.
     pub api_key: String,
@@ -82,8 +83,18 @@ impl Client {
         self.url(self.api.path())
     }
 
+    /// `base_url` when it has a path, else `{base_url}/v1`.
+    pub fn api_root(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if reqwest::Url::parse(base).is_ok_and(|u| u.path() != "/") {
+            base.to_owned()
+        } else {
+            format!("{base}/v1")
+        }
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base_url.trim().trim_end_matches('/'))
+        format!("{}{path}", self.api_root())
     }
 
     /// POSTs a Responses `req` with `stream: true` and calls `emit` for each
@@ -292,7 +303,7 @@ impl Client {
         Ok(())
     }
 
-    /// `GET {base}/v1/models`, sorted by id. Errors read like
+    /// `GET {api_root}/models`, sorted by id. Errors read like
     /// [`Client::ping`]'s.
     ///
     /// # Errors
@@ -304,7 +315,7 @@ impl Client {
     }
 
     async fn list_models_text(&self) -> Result<Vec<CompatibleModel>, String> {
-        let url = self.url("/v1/models");
+        let url = self.url("/models");
         let mut resp = self
             .http
             .get(&url)

@@ -1,5 +1,6 @@
 //! User-defined OpenAI-compatible endpoints driven via
-//! `POST {base_url}/v1/responses` or `POST {base_url}/v1/chat/completions`.
+//! `POST {api_root}/responses` or `POST {api_root}/chat/completions` (see
+//! [`CompatibleProvider::base_url`]).
 //! Each has its own slug (the ModelRef provider prefix), models, and flag
 //! dimensions.
 
@@ -40,19 +41,19 @@ const CHAT_WIRES: [&str; 5] = [
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompatibleApi {
-    /// `POST {base_url}/v1/responses`.
+    /// `POST {api_root}/responses`.
     #[default]
     Responses,
-    /// `POST {base_url}/v1/chat/completions`.
+    /// `POST {api_root}/chat/completions`.
     ChatCompletions,
 }
 
 impl CompatibleApi {
-    /// The request path under the base URL.
+    /// The request path under the API root.
     pub fn path(self) -> &'static str {
         match self {
-            Self::Responses => "/v1/responses",
-            Self::ChatCompletions => "/v1/chat/completions",
+            Self::Responses => "/responses",
+            Self::ChatCompletions => "/chat/completions",
         }
     }
 
@@ -85,8 +86,14 @@ pub struct CompatibleProvider {
     pub id: String,
     /// The display name ([`saddler_core::Provider::label`]); empty uses `id`.
     pub name: String,
-    /// The server root without `/v1` (`https://api.openai.com`,
-    /// `http://localhost:1234`).
+    /// The server root or the full API root. A URL without a path
+    /// (`https://api.openai.com`, `http://localhost:1234`) gets `/v1`
+    /// appended; a URL with one is the API root as given
+    /// (`https://api.openai.com/v1`,
+    /// `https://generativelanguage.googleapis.com/v1beta/openai`, Azure's
+    /// `https://<resource>.openai.azure.com/openai/v1`). Requests go to
+    /// `{api_root}/responses`, `/chat/completions` and `/models`. Trailing
+    /// slashes are ignored.
     pub base_url: String,
     /// Sent as `Authorization: Bearer <key>`; empty for local servers that need
     /// none.
@@ -713,10 +720,7 @@ mod tests {
         assert_eq!(v["api"], "chat_completions");
         let v = serde_json::to_value(CompatibleProvider::default()).unwrap();
         assert!(v.get("api").is_none(), "Responses stays implicit");
-        assert_eq!(
-            CompatibleApi::ChatCompletions.path(),
-            "/v1/chat/completions"
-        );
+        assert_eq!(CompatibleApi::ChatCompletions.path(), "/chat/completions");
     }
 
     #[test]
