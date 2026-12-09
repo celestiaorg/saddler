@@ -11,7 +11,7 @@ publish.workspace = true
 [features]
 default = ["claude", "codex", "cursor", "acp", "compatible"]
 claude = ["dep:libc", "dep:parking_lot", "dep:rustix", "dep:tempfile"]
-codex = ["dep:parking_lot", "dep:rustix", "dep:tracing", "dep:uuid"]
+codex = ["dep:chrono", "dep:parking_lot", "dep:rustix", "dep:tracing", "dep:uuid"]
 acp = ["dep:parking_lot", "dep:rustix", "dep:tracing"]
 cursor = [
     "dep:base64",
