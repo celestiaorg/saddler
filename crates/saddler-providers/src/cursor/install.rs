@@ -15,7 +15,7 @@ use crate::cursor::attribution::ensure_attribution_patch;
 use crate::cursor::locate::{BRIDGE_DIR_NAME, clean, is_executable_file, launcher_rel_path};
 use crate::cursor::wire::null_default;
 
-/// The cursor-sdk release [`install`] fetches. The SDK patch matches
+/// The cursor-sdk release `install` fetches. The SDK patch matches
 /// minified anchors from this build; fetching "latest" would break them on
 /// the next Cursor publish. Bump only together with refreshed anchors.
 pub const PINNED_SDK_VERSION: &str = "1.5.6";

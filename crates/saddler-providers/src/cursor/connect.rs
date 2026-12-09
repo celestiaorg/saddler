@@ -64,7 +64,7 @@ impl ConnectError {
     }
 
     /// A provider or bridge blip worth retrying from the checkpoint.
-    /// `internal` is the opaque "[internal] internal error", almost always a
+    /// `internal` is the opaque `"[internal] internal error"`, almost always a
     /// Cursor-side fault.
     pub fn transient(&self) -> bool {
         matches!(

@@ -175,7 +175,7 @@ pub fn images_in_marker_order(text: &str, imgs: &[UserImage]) -> Vec<UserImage> 
     ordered
 }
 
-/// "first" … "fifth", then "<n>th".
+/// "first" … "fifth", then "`<n>`th".
 pub fn ordinal_word(n: usize) -> String {
     match n {
         1 => "first".into(),

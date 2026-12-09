@@ -249,7 +249,7 @@ impl Provider for AcpProvider {
         st
     }
 
-    /// The probed list, reused for [`MODELS_TTL`].
+    /// The probed list, reused for `MODELS_TTL`.
     async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
         if let Some((at, m)) = self.last_models.lock().as_ref()
             && at.elapsed() < MODELS_TTL

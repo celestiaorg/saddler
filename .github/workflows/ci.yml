@@ -20,5 +20,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       # saddler-store accepts rusqlite >=0.37, <0.44 (apps pick theirs); test the floor too.
       - run: cargo update -p rusqlite --precise 0.37.0 && cargo test -p saddler-store --all-features
