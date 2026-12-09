@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use saddler_core::attach::images_in_marker_order;
+use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
 use saddler_core::permission::{server_tools, summary};
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, McpServerStatus, PermissionAsker,
@@ -198,11 +199,19 @@ async fn drive(
         let (state, emitter, sid) = (Arc::clone(&state), Arc::clone(&emitter), sid.clone());
         a.conn
             .on_notification(Some(Arc::new(move |method: &str, p: &Value| {
-                if method != "session/update" || p["sessionId"].as_str().is_some_and(|s| s != sid) {
+                let xai = is_xai_notification(method);
+                if !(xai || method == "session/update")
+                    || p["sessionId"].as_str().is_some_and(|s| s != sid)
+                {
                     return;
                 }
                 let mut st = state.lock();
-                for ev in st.on_update(&p["update"], partials) {
+                let evs = if xai {
+                    st.on_xai_update(&p["update"])
+                } else {
+                    st.on_update(&p["update"], partials)
+                };
+                for ev in evs {
                     emitter.emit(ev);
                 }
             })));
@@ -347,6 +356,12 @@ fn settle(st: &State, v: &Value, base: TurnResult) -> (TurnResult, TurnResult) {
 }
 
 /// Replays a recorded agent stdout without a process: `session/update`s for
+/// Grok's session extension notification (ACP sends extensions with a
+/// leading `_`).
+fn is_xai_notification(method: &str) -> bool {
+    method.trim_start_matches('_') == "x.ai/session_notification"
+}
+
 /// `sid` and permission requests go through the turn state and the
 /// `session/prompt` reply settles the turn. Returns the events as the turn
 /// emits them, before the context tracker, the TurnEnd (session
@@ -366,6 +381,9 @@ pub fn replay(fixture: &str, agent: &str, sid: &str, servers: &[&str]) -> Vec<Ag
         match v["method"].as_str() {
             Some("session/update") if p["sessionId"] == sid => {
                 evs.extend(st.on_update(&p["update"], false));
+            }
+            Some(m) if is_xai_notification(m) && p["sessionId"] == sid => {
+                evs.extend(st.on_xai_update(&p["update"]));
             }
             Some("session/request_permission") => {
                 let tc = &p["toolCall"];
@@ -754,6 +772,26 @@ impl State {
                 }]
             }
         }
+    }
+
+    /// Grok's auto-compaction updates. `summary_preview` is only the first
+    /// ~100 characters, so no summary is recorded.
+    fn on_xai_update(&mut self, u: &Value) -> Vec<AgentEvent> {
+        let (status, pre_tokens) = match u["sessionUpdate"].as_str() {
+            Some("auto_compact_started") => (COMPACT_STARTED, &u["tokens_used"]),
+            Some("auto_compact_completed") => (COMPACT_DONE, &u["tokens_before"]),
+            _ => return Vec::new(),
+        };
+        let mut evs = self.flush();
+        evs.push(AgentEvent::Compact {
+            status: status.into(),
+            trigger: "auto".into(),
+            summary: String::new(),
+            pre_tokens: pre_tokens.as_i64().unwrap_or_default(),
+            uuid: String::new(),
+            parent: String::new(),
+        });
+        evs
     }
 
     fn on_update(&mut self, u: &Value, partials: bool) -> Vec<AgentEvent> {
@@ -1599,6 +1637,35 @@ mod tests {
             display(&read.name, &read.input).input,
             r#"{"file_path":"/w/hi.txt","limit":3,"offset":1}"#
         );
+    }
+
+    #[test]
+    fn grok_auto_compact_becomes_compact_events() {
+        let n = |update: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"g1","update":{update}}}}}"#
+            )
+        };
+        let fixture = [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working"}}}}"#.to_owned(),
+            n(r#"{"sessionUpdate":"auto_compact_started","tokens_used":9000,"context_window":10000,"percentage":90,"reason":"threshold"}"#),
+            n(r#"{"sessionUpdate":"auto_compact_completed","tokens_before":9000,"tokens_after":2000,"summary_preview":"…"}"#),
+            n(r#"{"sessionUpdate":"retry_state"}"#),
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"other","update":{"sessionUpdate":"auto_compact_started","tokens_used":1}}}"#.to_owned(),
+        ]
+        .join("\n");
+        let (evs, _) = replay(&fixture, "g1", &[]);
+        assert_eq!(summary(&evs), [r#"text "Working""#, "compact", "compact"]);
+        let compacts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Compact {
+                    status, pre_tokens, ..
+                } => Some((status.as_str(), *pre_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compacts, [(COMPACT_STARTED, 9000), (COMPACT_DONE, 9000)]);
     }
 
     #[test]

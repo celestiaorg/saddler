@@ -82,6 +82,7 @@ const MEMBER_LIMIT: u64 = 512 << 20;
 /// One install step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum InstallPhase {
     /// Looking up the pinned release.
     Resolving,

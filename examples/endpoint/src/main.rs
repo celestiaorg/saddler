@@ -17,8 +17,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use saddler_core::{
-    AgentEvent, ContentBlock, EventSink, OutputSchema, Provider, Role, StreamStatus, ToolCallMeta,
-    ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest, TurnResult,
+    AgentEvent, ContentBlock, EventSink, OutputSchema, Provider, Role, SessionId, StreamStatus,
+    ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest, TurnResult,
 };
 use saddler_providers::compatible::{
     Client, CompatibleApi, CompatibleConfig, CompatibleHarness, CompatibleProvider,
@@ -72,7 +72,7 @@ fn env(key: &str, default: &str) -> String {
 async fn turn(
     provider: &dyn Provider,
     store: &Arc<dyn SessionStore>,
-    session: &str,
+    session: &SessionId,
     model: &str,
     prompt: &str,
     output_schema: Option<OutputSchema>,
@@ -111,7 +111,7 @@ async fn turn(
         model: model.into(),
         cwd: std::env::current_dir()?,
         include_partials: true,
-        session_id: session.into(),
+        session_id: session.clone(),
         // The rebuild skips this row and appends `prompt` itself.
         user_message_id: user.id,
         output_schema,

@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -18,7 +21,7 @@ serde_json.workspace = true
 saddler-core = { workspace = true, features = ["testing"] }
 saddler-store = { workspace = true, default-features = false, features = ["memory"] }
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tokio-util.workspace = true
 
 [lints]

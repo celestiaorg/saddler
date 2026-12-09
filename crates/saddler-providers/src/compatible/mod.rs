@@ -25,7 +25,7 @@ use saddler_core::{
 
 #[cfg(test)]
 use catalog::compatible_catalog_models;
-pub use client::Client;
+pub use client::{Client, ClientError};
 pub use config::{
     CompatibleApi, CompatibleError, CompatibleFlagDim, CompatibleFlagOption, CompatibleModel,
     CompatibleProvider, compatible_flag_preset, normalize_compatible_provider,
@@ -93,6 +93,7 @@ impl CompatibleHarness {
     }
 
     /// Uses `http` for every request (tests, shared pools).
+    #[must_use]
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
@@ -123,7 +124,7 @@ impl CompatibleHarness {
         if !self.cfg.provider.models.is_empty() {
             return Ok(self.cfg.provider.models.clone());
         }
-        let models = c.list_models().await?;
+        let models = c.list_models().await.map_err(|e| e.to_string())?;
         *self.listed.lock() = models.clone();
         Ok(models)
     }
@@ -175,7 +176,7 @@ impl Provider for CompatibleHarness {
             let models = self.fetch_models(&c).await?;
             st.model_count = i64::try_from(models.len()).unwrap_or(0);
             let model = models.first().map(|m| m.id.clone()).unwrap_or_default();
-            c.ping(&model).await
+            c.ping(&model).await.map_err(|e| e.to_string())
         };
         match tokio::time::timeout(TEST_TIMEOUT, check).await {
             Err(_) => st.error = format!("Post {:?}: context deadline exceeded", c.endpoint()),

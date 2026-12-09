@@ -147,8 +147,43 @@ pub struct ProviderCaps {
 }
 
 impl ProviderCaps {
+    /// A provider with no optional capability: no permission prompts, no
+    /// steering, provider-kept history, tools over MCP. Start from it so a
+    /// capability added later does not break the provider:
+    ///
+    /// ```
+    /// use saddler_core::{ProviderCaps, SteerSupport};
+    ///
+    /// const CAPS: ProviderCaps = ProviderCaps {
+    ///     steer: SteerSupport::Live,
+    ///     images: true,
+    ///     ..ProviderCaps::BASELINE
+    /// };
+    /// assert!(!CAPS.structured_output);
+    /// ```
+    pub const BASELINE: Self = Self {
+        permission: PermissionRoute::None,
+        steer: SteerSupport::None,
+        history: HistoryMode::Native,
+        tool_transport: ToolTransport::Mcp,
+        native_fork: false,
+        images: false,
+        can_disable_tools: false,
+        max_turns: false,
+        partials: false,
+        user_mcp: McpTransports {
+            http: false,
+            stdio: false,
+        },
+        structured_output: false,
+    };
+
     /// Fails a request that needs a capability `label` lacks, so it is not
     /// silently ignored. Call first in [`Provider::run_turn`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] naming the missing capability.
     pub fn check(&self, req: &TurnRequest, label: &str) -> Result<(), ProviderError> {
         if req.output_schema.is_some() && !self.structured_output {
             return Err(ProviderError::new(
@@ -160,9 +195,17 @@ impl ProviderCaps {
     }
 }
 
+impl Default for ProviderCaps {
+    /// [`ProviderCaps::BASELINE`].
+    fn default() -> Self {
+        Self::BASELINE
+    }
+}
+
 /// How a provider asks the human about a tool call under
 /// [`crate::PermissionMode::Ask`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PermissionRoute {
     /// The app's MCP server serves [`crate::permission::prompt_tool`] and the
     /// provider passes it as the CLI prompt tool (Claude).
@@ -177,6 +220,7 @@ pub enum PermissionRoute {
 
 /// Whether a running turn accepts [`crate::Steer`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SteerSupport {
     /// No steering (ACP): send the follow-up as the next turn.
     None,
@@ -190,6 +234,7 @@ pub enum SteerSupport {
 
 /// Who keeps the conversation between turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryMode {
     /// The provider keeps the conversation; a resume handle continues it.
     Native,
@@ -200,6 +245,7 @@ pub enum HistoryMode {
 
 /// How the app's tools reach the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToolTransport {
     /// App tools over the MCP server (`TurnRequest.host_mcp`).
     Mcp,
@@ -219,6 +265,7 @@ pub struct McpTransports {
 /// Whether a provider can run turns right now (cheap, no I/O beyond a
 /// binary lookup).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Availability {
     /// The binary or endpoint is configured. Login is not checked; see
     /// [`Provider::status`].

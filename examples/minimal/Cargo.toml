@@ -15,7 +15,7 @@ saddler-providers = { workspace = true, default-features = false, features = ["c
 saddler-store = { workspace = true, default-features = false, features = ["memory"] }
 async-trait.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tokio-util.workspace = true
 
 [lints]

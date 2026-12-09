@@ -20,6 +20,7 @@ const PING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A failed request. `Canceled` means the turn's token fired.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ClientError {
     /// The turn's cancellation token fired.
     #[error("context canceled")]
@@ -70,6 +71,7 @@ impl Client {
     }
 
     /// Uses `http` for every request (tests, shared pools).
+    #[must_use]
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
@@ -201,7 +203,17 @@ impl Client {
     /// Sends a tiny non-tool request to verify the endpoint speaks the
     /// selected API. A token-capped probe that comes back incomplete still
     /// passes.
-    pub async fn ping(&self, model: &str) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Failed`] with the reason: a blank model, a transport
+    /// error, the HTTP status and body, or a body that is not the selected
+    /// API's.
+    pub async fn ping(&self, model: &str) -> Result<(), ClientError> {
+        self.ping_text(model).await.map_err(ClientError::Failed)
+    }
+
+    async fn ping_text(&self, model: &str) -> Result<(), String> {
         let model = model.trim();
         if model.is_empty() {
             return Err("model is required".into());
@@ -282,7 +294,16 @@ impl Client {
 
     /// `GET {base}/v1/models`, sorted by id. Errors read like
     /// [`Client::ping`]'s.
-    pub async fn list_models(&self) -> Result<Vec<CompatibleModel>, String> {
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Failed`] with the transport error, the HTTP status
+    /// and body, or the decode error.
+    pub async fn list_models(&self) -> Result<Vec<CompatibleModel>, ClientError> {
+        self.list_models_text().await.map_err(ClientError::Failed)
+    }
+
+    async fn list_models_text(&self) -> Result<Vec<CompatibleModel>, String> {
         let url = self.url("/v1/models");
         let mut resp = self
             .http

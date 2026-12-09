@@ -19,8 +19,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 use saddler_core::{
     AgentEvent, ContentBlock, ErrorKind, EventSink, HistoryMode, Message, PermissionMode, Provider,
-    Role, StreamStatus, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, ToolTransport, TurnContext,
-    TurnRequest, TurnResult,
+    Role, SessionId, StreamStatus, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, ToolTransport,
+    TurnContext, TurnRequest, TurnResult,
 };
 use saddler_mcp::Server;
 use saddler_providers::claude::{ClaudeConfig, ClaudeProvider};
@@ -104,7 +104,7 @@ impl App {
         }
     }
 
-    async fn new_session(&self, provider: &str) -> String {
+    async fn new_session(&self, provider: &str) -> SessionId {
         self.store
             .create_session(NewSession {
                 scope: "project-1".into(),
@@ -119,7 +119,7 @@ impl App {
     /// One turn the way an app runs it: write the user row, wire history and
     /// tools per the provider's caps, record events, end the turn after a
     /// halting MCP tool's result, then `finish`.
-    async fn turn(&self, p: &dyn Provider, session: &str, prompt: &str) -> TurnResult {
+    async fn turn(&self, p: &dyn Provider, session: &SessionId, prompt: &str) -> TurnResult {
         let user = self
             .store
             .append_message(
@@ -136,7 +136,7 @@ impl App {
             .unwrap();
         let mut req = TurnRequest {
             prompt: prompt.into(),
-            session_id: session.into(),
+            session_id: session.clone(),
             user_message_id: user.id,
             allowed_tools: Some(vec![TOOL.into()]),
             permission_mode: PermissionMode::Deny,
@@ -154,7 +154,7 @@ impl App {
                 let halted = reg.halted();
                 (Some(reg), halted)
             }
-            ToolTransport::InProcess => (None, CancellationToken::new()),
+            _ => (None, CancellationToken::new()),
         };
         let rec = Arc::new(Recorder::new(self.store.clone(), session, p.id(), ""));
         let cancel = CancellationToken::new();
@@ -178,7 +178,7 @@ impl App {
                 let s = self.store.get_session(session).await.unwrap().unwrap();
                 req.resume_session = s.provider_ref.unwrap_or_default();
             }
-            HistoryMode::App => cx.history = Some(Arc::new(StoreHistory::new(self.store.clone()))),
+            _ => cx.history = Some(Arc::new(StoreHistory::new(self.store.clone()))),
         }
 
         let res = match tokio::time::timeout(Duration::from_secs(10), p.run_turn(req, cx))
@@ -192,7 +192,7 @@ impl App {
         res
     }
 
-    async fn transcript(&self, session: &str) -> Vec<Message> {
+    async fn transcript(&self, session: &SessionId) -> Vec<Message> {
         self.store.transcript(session).await.unwrap()
     }
 
@@ -223,7 +223,7 @@ fn text(m: &Message) -> String {
 /// The stored tool turn: user prompt, assistant tool_use, user tool_result
 /// answering it, assistant text closing the turn with usage and duration.
 /// Returns the tool_use's name as the harness reported it.
-async fn assert_tool_turn(app: &App, session: &str, provider_ref: &str) -> String {
+async fn assert_tool_turn(app: &App, session: &SessionId, provider_ref: &str) -> String {
     let t = app.transcript(session).await;
     assert_eq!(
         shape(&t),

@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use saddler_core::{ContentBlock, Message, StreamStatus, TokenUsage};
+use saddler_core::{ContentBlock, Message, MessageId, SessionId, StreamStatus, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -123,7 +123,7 @@ impl Log {
                 }
             }
             Record::Truncate { after } => {
-                if let Some(i) = self.messages.iter().position(|m| m.id == after) {
+                if let Some(i) = self.messages.iter().position(|m| m.id.as_str() == after) {
                     self.messages.truncate(i + 1);
                 }
             }
@@ -240,7 +240,7 @@ impl Index {
             let log = replay(&path, &data)?;
             ix.insert(
                 log.session,
-                log.messages.into_iter().map(|m| m.id).collect(),
+                log.messages.into_iter().map(|m| m.id.into()).collect(),
             );
         }
         Ok(ix)
@@ -253,7 +253,7 @@ impl Index {
     fn entry(&mut self, id: &str) -> Result<&mut Entry> {
         self.sessions
             .get_mut(id)
-            .ok_or_else(|| StoreError::NotFound("session", id.to_owned()))
+            .ok_or_else(|| StoreError::NotFound("session", id.to_string()))
     }
 
     fn position(&mut self, session: &str, message: &str) -> Result<usize> {
@@ -261,14 +261,14 @@ impl Index {
             .messages
             .iter()
             .position(|m| m == message)
-            .ok_or_else(|| StoreError::NotFound("message", message.to_owned()))
+            .ok_or_else(|| StoreError::NotFound("message", message.to_string()))
     }
 
     fn holders(&self, message: &str) -> Result<Vec<String>> {
         self.holders
             .get(message)
             .cloned()
-            .ok_or_else(|| StoreError::NotFound("message", message.to_owned()))
+            .ok_or_else(|| StoreError::NotFound("message", message.to_string()))
     }
 
     fn insert(&mut self, session: Session, messages: Vec<String>) {
@@ -276,10 +276,10 @@ impl Index {
             self.holders
                 .entry(m.clone())
                 .or_default()
-                .push(session.id.clone());
+                .push(session.id.to_string());
         }
         self.sessions
-            .insert(session.id.clone(), Entry { session, messages });
+            .insert(session.id.to_string(), Entry { session, messages });
     }
 
     fn release(&mut self, session: &str, messages: Vec<String>) {
@@ -298,10 +298,10 @@ impl Index {
         if !valid_id(&s.id) {
             return Err(StoreError::Invalid(format!("session id: {:?}", s.id)));
         }
-        if self.sessions.contains_key(&s.id) {
+        if self.sessions.contains_key(s.id.as_str()) {
             return Err(StoreError::Invalid(format!("session exists: {}", s.id)));
         }
-        let ids = messages.iter().map(|m| m.id.clone()).collect();
+        let ids = messages.iter().map(|m| m.id.to_string()).collect();
         let records: Vec<Record> = std::iter::once(Record::Session { session: s.clone() })
             .chain(messages.into_iter().map(|m| Record::Message {
                 at: s.created_at,
@@ -359,6 +359,11 @@ pub struct JsonlStore(Arc<Mutex<Index>>);
 
 impl JsonlStore {
     /// Opens (creating if needed) a store in `dir` and indexes its logs.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Backend`] when `dir` cannot be created or a log cannot
+    /// be read.
     pub async fn open(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         let ix = tokio::task::spawn_blocking(move || Index::load(dir))
@@ -391,8 +396,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        let id = id.to_owned();
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>> {
+        let id = id.to_string();
         self.call(move |ix| Ok(ix.sessions.get(&id).map(|e| e.session.clone())))
             .await
     }
@@ -412,8 +417,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn set_provider_ref(&self, id: &str, r: Option<&str>) -> Result<()> {
-        let (id, provider_ref) = (id.to_owned(), r.map(str::to_owned));
+    async fn set_provider_ref(&self, id: &SessionId, r: Option<&str>) -> Result<()> {
+        let (id, provider_ref) = (id.to_string(), r.map(str::to_owned));
         self.call(move |ix| {
             ix.update(
                 &id,
@@ -426,8 +431,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn set_status(&self, id: &str, status: SessionStatus) -> Result<()> {
-        let id = id.to_owned();
+    async fn set_status(&self, id: &SessionId, status: SessionStatus) -> Result<()> {
+        let id = id.to_string();
         self.call(move |ix| {
             ix.update(
                 &id,
@@ -440,8 +445,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn patch_config(&self, id: &str, patch: &Value) -> Result<()> {
-        let (id, patch) = (id.to_owned(), patch.clone());
+    async fn patch_config(&self, id: &SessionId, patch: &Value) -> Result<()> {
+        let (id, patch) = (id.to_string(), patch.clone());
         self.call(move |ix| {
             ix.update(
                 &id,
@@ -454,13 +459,13 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn append_message(&self, session: &str, m: NewMessage) -> Result<Message> {
+    async fn append_message(&self, session: &SessionId, m: NewMessage) -> Result<Message> {
         let m = new_message(session, m);
         self.call(move |ix| {
-            if ix.holders.contains_key(&m.id) {
+            if ix.holders.contains_key(m.id.as_str()) {
                 return Err(StoreError::Invalid(format!("message exists: {}", m.id)));
             }
-            let session = m.origin_session_id.clone();
+            let session = m.origin_session_id.to_string();
             ix.entry(&session)?;
             let at = now_ms();
             ix.append(
@@ -472,22 +477,22 @@ impl SessionStore for JsonlStore {
                 false,
             )?;
             let e = ix.entry(&session)?;
-            e.messages.push(m.id.clone());
+            e.messages.push(m.id.to_string());
             e.session.updated_at = at;
-            ix.holders.insert(m.id.clone(), vec![session]);
+            ix.holders.insert(m.id.to_string(), vec![session]);
             Ok(m)
         })
         .await
     }
 
-    async fn append_block(&self, message: &str, b: ContentBlock) -> Result<()> {
-        let (message, block) = (message.to_owned(), stamp(b, now_ms()));
+    async fn append_block(&self, message: &MessageId, b: ContentBlock) -> Result<()> {
+        let (message, block) = (message.to_string(), stamp(b, now_ms()));
         self.call(move |ix| ix.fan_out(&message.clone(), Record::Block { message, block }, false))
             .await
     }
 
-    async fn complete_message(&self, message: &str, c: Completion) -> Result<()> {
-        let message = message.to_owned();
+    async fn complete_message(&self, message: &MessageId, c: Completion) -> Result<()> {
+        let message = message.to_string();
         self.call(move |ix| {
             let r = Record::Complete {
                 message: message.clone(),
@@ -502,8 +507,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn transcript(&self, session: &str) -> Result<Vec<Message>> {
-        let session = session.to_owned();
+    async fn transcript(&self, session: &SessionId) -> Result<Vec<Message>> {
+        let session = session.to_string();
         self.call(move |ix| {
             ix.entry(&session)?;
             let path = ix.path(&session);
@@ -512,8 +517,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn truncate_after(&self, session: &str, message: &str) -> Result<()> {
-        let (session, message) = (session.to_owned(), message.to_owned());
+    async fn truncate_after(&self, session: &SessionId, message: &MessageId) -> Result<()> {
+        let (session, message) = (session.to_string(), message.to_string());
         self.call(move |ix| {
             let at = ix.position(&session, &message)?;
             ix.append(&session, &Record::Truncate { after: message }, false)?;
@@ -524,8 +529,13 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn fork(&self, session: &str, at_message: &str, into: NewSession) -> Result<Session> {
-        let (session, at_message) = (session.to_owned(), at_message.to_owned());
+    async fn fork(
+        &self,
+        session: &SessionId,
+        at_message: &MessageId,
+        into: NewSession,
+    ) -> Result<Session> {
+        let (session, at_message) = (session.to_string(), at_message.to_string());
         let s = new_session(into, Some((&session, &at_message)))?;
         self.call(move |ix| {
             let at = ix.position(&session, &at_message)?;
@@ -538,8 +548,8 @@ impl SessionStore for JsonlStore {
         .await
     }
 
-    async fn delete_session(&self, id: &str) -> Result<()> {
-        let id = id.to_owned();
+    async fn delete_session(&self, id: &SessionId) -> Result<()> {
+        let id = id.to_string();
         self.call(move |ix| {
             if !ix.sessions.contains_key(&id) {
                 return Ok(());
@@ -575,7 +585,7 @@ mod tests {
     async fn say(store: &JsonlStore, session: &str, text: &str) -> Message {
         store
             .append_message(
-                session,
+                &session.into(),
                 NewMessage {
                     role: Role::User,
                     content: vec![ContentBlock::text(text)],
@@ -588,7 +598,7 @@ mod tests {
 
     async fn texts(store: &JsonlStore, session: &str) -> Vec<String> {
         store
-            .transcript(session)
+            .transcript(&session.into())
             .await
             .unwrap()
             .iter()
@@ -749,7 +759,7 @@ mod tests {
         )
         .await;
         let b = say(&store, "s", "b").await;
-        store.truncate_after("s", &a.id).await.unwrap();
+        store.truncate_after(&"s".into(), &a.id).await.unwrap();
         say(&store, "s", "c").await;
         assert!(matches!(
             store.append_block(&b.id, ContentBlock::text("x")).await,
@@ -797,12 +807,12 @@ mod tests {
             ids.push(m.id);
         }
         let f = store
-            .fork("big", &ids[999], session("big-fork"))
+            .fork(&"big".into(), &ids[999], session("big-fork"))
             .await
             .unwrap();
         drop(store);
         let store = JsonlStore::open(dir.path()).await.unwrap();
-        let t = store.transcript("big").await.unwrap();
+        let t = store.transcript(&"big".into()).await.unwrap();
         assert_eq!(t.len(), 2000);
         assert!(
             t.iter()

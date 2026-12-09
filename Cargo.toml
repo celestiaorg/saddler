@@ -8,6 +8,9 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/celestiaorg/saddler"
+readme = "README.md"
+keywords = ["agent", "llm", "claude", "codex", "mcp"]
+categories = ["api-bindings", "asynchronous"]
 publish = false
 
 [workspace.dependencies]
@@ -21,7 +24,7 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = "1"
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 tempfile = "3"
@@ -45,9 +48,12 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 [workspace.lints.rust]
 unsafe_code = "deny"
 unused_must_use = "deny"
+missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 dbg_macro = "deny"
+missing_errors_doc = "warn"
+return_self_not_must_use = "warn"
 todo = "deny"
 unimplemented = "deny"

@@ -164,8 +164,8 @@ fn history_matches_go() {
         let req = TurnRequest {
             prompt: s(&sp["prompt"]),
             display_text: s(&sp["displayText"]),
-            user_message_id: s(&sp["userMessageId"]),
-            history_after_id: s(&sp["historyAfterId"]),
+            user_message_id: s(&sp["userMessageId"]).into(),
+            history_after_id: s(&sp["historyAfterId"]).into(),
             images,
             ..Default::default()
         };

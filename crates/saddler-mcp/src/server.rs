@@ -55,9 +55,23 @@ const PROMPT_TOOL_SCHEMA: &str = r#"{
 }"#;
 
 /// Server start/stop failures.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct ServerError(pub String);
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServerError {
+    /// The listen address could not be bound.
+    #[error("mcp listen: bind {addr}: {source}")]
+    Bind {
+        /// The address [`Server::start`] tried.
+        addr: String,
+        /// Why binding failed.
+        #[source]
+        source: std::io::Error,
+    },
+    /// In-flight requests were still running when [`Server::close`] gave
+    /// up waiting.
+    #[error("mcp close: timed out waiting for in-flight requests")]
+    CloseTimeout,
+}
 
 /// One registered turn.
 pub(crate) struct Turn {
@@ -186,6 +200,7 @@ impl Server {
     }
 
     /// Overrides the listen address (default `127.0.0.1:0`, a free port).
+    #[must_use]
     pub fn with_addr(mut self, addr: impl Into<String>) -> Server {
         self.addr = Some(addr.into());
         self
@@ -193,11 +208,16 @@ impl Server {
 
     /// Binds and serves until [`Server::close`]. Returns once listening, so
     /// [`Server::port`] and registered URLs work immediately.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Bind`] when the address cannot be bound.
     pub async fn start(&self) -> Result<(), ServerError> {
         let addr = self.addr.clone().unwrap_or_else(|| "127.0.0.1:0".into());
-        let listener = TcpListener::bind(&addr)
-            .await
-            .map_err(|e| ServerError(format!("mcp listen: listen tcp {addr}: bind: {e}")))?;
+        let listener = match TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(source) => return Err(ServerError::Bind { addr, source }),
+        };
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         self.inner.port.store(port, Ordering::SeqCst);
         let stop = CancellationToken::new();
@@ -208,6 +228,10 @@ impl Server {
 
     /// Stops accepting, closes idle connections and waits up to 3 s for
     /// in-flight requests. A timeout leaves those connections running.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::CloseTimeout`] when requests outlive the wait.
     pub async fn close(&self) -> Result<(), ServerError> {
         let Some(run) = self.running.lock().take() else {
             return Ok(());
@@ -215,7 +239,7 @@ impl Server {
         run.stop.cancel();
         match tokio::time::timeout(CLOSE_TIMEOUT, run.task).await {
             Ok(_) => Ok(()),
-            Err(_) => Err(ServerError("context deadline exceeded".into())),
+            Err(_) => Err(ServerError::CloseTimeout),
         }
     }
 

@@ -514,6 +514,9 @@ async fn browser_login_end_to_end() {
     f.p.shutdown().await;
 
     let none = fixture(true, "");
-    assert_eq!(none.p.start_login().await.unwrap_err(), NO_AUTH_FILE);
-    assert_eq!(none.p.logout().await.unwrap_err(), NO_AUTH_FILE);
+    assert_eq!(
+        none.p.start_login().await.unwrap_err().message,
+        NO_AUTH_FILE
+    );
+    assert_eq!(none.p.logout().await.unwrap_err().message, NO_AUTH_FILE);
 }

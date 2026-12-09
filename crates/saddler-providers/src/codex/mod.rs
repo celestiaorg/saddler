@@ -127,8 +127,14 @@ impl CodexProvider {
 
     /// Starts a ChatGPT browser sign-in. Credentials land in the provider's
     /// `CODEX_HOME`, never `~/.codex`.
-    pub async fn start_login(&self) -> Result<CodexLogin, String> {
-        let bin = locate::locate(&self.cfg.bin)?;
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when the Codex binary is not found,
+    /// [`ErrorKind::Auth`] when the sign-in cannot start.
+    pub async fn start_login(&self) -> Result<CodexLogin, ProviderError> {
+        let bin = locate::locate(&self.cfg.bin)
+            .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
         let env = self.cfg.probe_env();
         self.logins
             .start(server::ServerConfig {
@@ -147,11 +153,21 @@ impl CodexProvider {
                 ..Default::default()
             })
             .await
+            .map_err(|e| ProviderError::new(ErrorKind::Auth, e))
     }
 
     /// Waits for the sign-in and remembers the models it listed.
-    pub async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, String> {
-        let out = self.logins.wait(login_id).await?;
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Auth`] when the sign-in fails, expires, is cancelled or
+    /// `login_id` is unknown.
+    pub async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, ProviderError> {
+        let out = self
+            .logins
+            .wait(login_id)
+            .await
+            .map_err(|e| ProviderError::new(ErrorKind::Auth, e))?;
         self.remember(out.models);
         Ok(out.status)
     }

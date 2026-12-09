@@ -20,7 +20,7 @@ use crate::cursor::catalog::cursor_catalog_models;
 use crate::cursor::client::Model;
 use crate::cursor::connect::Error;
 use crate::cursor::context::resolve_context_window;
-use crate::cursor::install::{InstallProgress, install};
+use crate::cursor::install::InstallProgress;
 use crate::cursor::locate::{locate, sdk_version};
 use crate::cursor::login::{
     Auth, AuthEndpoints, CursorLogin, CursorSession, LOGIN_TIMEOUT, Logins, read_session,
@@ -185,15 +185,31 @@ impl CursorProvider {
     /// Starts a browser sign-in and returns the URL to open; a second call
     /// while one is pending returns the same sign-in. It expires after 3
     /// minutes.
-    pub async fn start_login(&self) -> Result<CursorLogin, String> {
-        let auth = self.auth.clone().ok_or(NO_AUTH_FILE)?;
-        self.logins.start(auth, LOGIN_TIMEOUT).await
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] without a [`CursorConfig::auth_file`],
+    /// [`ErrorKind::Auth`] when the sign-in cannot start.
+    pub async fn start_login(&self) -> Result<CursorLogin, ProviderError> {
+        let auth = self.auth.clone().ok_or_else(no_auth_file)?;
+        self.logins
+            .start(auth, LOGIN_TIMEOUT)
+            .await
+            .map_err(|e| ProviderError::new(ErrorKind::Auth, e))
     }
 
     /// Waits for the sign-in to finish (session saved, key minted), then
     /// reports [`Provider::status`]. New turns pick up the key.
-    pub async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, String> {
-        self.logins.wait(login_id).await?;
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Auth`] when the sign-in fails, expires, is cancelled or
+    /// `login_id` is unknown.
+    pub async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, ProviderError> {
+        self.logins
+            .wait(login_id)
+            .await
+            .map_err(|e| ProviderError::new(ErrorKind::Auth, e))?;
         Ok(self.status().await)
     }
 
@@ -204,11 +220,17 @@ impl CursorProvider {
 
     /// Cancels a pending sign-in, revokes the minted key and deletes
     /// [`CursorConfig::auth_file`]. Bridges on that key stop.
-    pub async fn logout(&self) -> Result<(), String> {
-        let auth = self.auth.as_ref().ok_or(NO_AUTH_FILE)?;
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] without a [`CursorConfig::auth_file`],
+    /// [`ErrorKind::Failed`] when the key cannot be revoked or the file
+    /// cannot be deleted.
+    pub async fn logout(&self) -> Result<(), ProviderError> {
+        let auth = self.auth.as_ref().ok_or_else(no_auth_file)?;
         self.logins.cancel(None).await;
         let _g = self.auth_lock.lock().await;
-        auth.logout().await?;
+        auth.logout().await.map_err(ProviderError::failed)?;
         if self.cfg.api_key.trim().is_empty() {
             self.pool.close().await;
         }
@@ -286,12 +308,17 @@ impl CursorProvider {
     /// reports each step ([`InstallProgress::event_payload`]); on failure an
     /// app can show [`crate::cursor::install_error_payload`]. Warm bridges
     /// keep running the old tree until [`Provider::shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Canceled`] when `cancel` fires, else
+    /// [`ErrorKind::Failed`] with the step that failed.
     pub async fn install(
         &self,
         cancel: &CancellationToken,
         progress: &(dyn Fn(InstallProgress) + Send + Sync),
-    ) -> Result<PathBuf, String> {
-        let bin = install(&self.cfg.install_dir, cancel, progress).await?;
+    ) -> Result<PathBuf, ProviderError> {
+        let bin = crate::cursor::install(&self.cfg.install_dir, cancel, progress).await?;
         if let Some(path) = attribution_config_path(&self.cfg.install_dir)
             && let Err(e) = write_attribution_config(
                 &path,
@@ -319,6 +346,10 @@ impl CursorProvider {
         drop(res);
         Ok(out)
     }
+}
+
+fn no_auth_file() -> ProviderError {
+    ProviderError::new(ErrorKind::Unavailable, NO_AUTH_FILE)
 }
 
 fn unavailable(e: PoolError) -> ProviderError {

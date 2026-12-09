@@ -161,6 +161,7 @@ pub struct CompatibleFlagOption {
 
 /// Why a compatible provider was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum CompatibleError {
     /// `id` is not lowercase kebab-case.
     #[error("compatible provider id {0:?} must be kebab-case (a-z, digits, hyphen)")]
@@ -280,6 +281,11 @@ impl CompatibleProvider {
 
 /// The first validation error, without omitting any provider, so a bad edit
 /// cannot drop a saved provider.
+///
+/// # Errors
+///
+/// The [`CompatibleError`] of the first provider that fails
+/// [`normalize_compatible_provider`].
 pub fn validate_compatible_providers(
     providers: &[CompatibleProvider],
 ) -> Result<(), CompatibleError> {
@@ -295,6 +301,11 @@ pub fn validate_compatible_providers(
 /// id, base URL without a trailing slash, invalid extra-header keys dropped,
 /// models/flags/options trimmed and deduped. `seen` holds ids already
 /// accepted in this slice (duplicates are rejected).
+///
+/// # Errors
+///
+/// A [`CompatibleError`] for a bad or duplicate id, a missing base URL, or
+/// an invalid model, flag or option.
 pub fn normalize_compatible_provider(
     mut p: CompatibleProvider,
     seen: &HashSet<String>,

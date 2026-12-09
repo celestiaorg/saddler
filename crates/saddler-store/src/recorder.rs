@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use saddler_core::event::COMPACT_DONE;
 use saddler_core::message::{BLOCK_TOOL_RESULT, ToolResultPayload};
 use saddler_core::{
-    AgentEvent, ContentBlock, EventSink, HistorySource, Message, Role, StreamStatus,
+    AgentEvent, ContentBlock, EventSink, HistorySource, Message, MessageId, Role, SessionId,
+    StreamStatus,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -26,12 +27,12 @@ use crate::{Completion, NewMessage, Result, SessionStatus, SessionStore, StoreEr
 
 enum Op {
     Open(NewMessage),
-    Block(String, ContentBlock),
-    Complete(String, Completion),
+    Block(MessageId, ContentBlock),
+    Complete(MessageId, Completion),
     Ref(String),
     Status(SessionStatus),
     /// Drop these messages (provider fallback retraction).
-    Retract(Vec<String>),
+    Retract(Vec<MessageId>),
 }
 
 /// An [`EventSink`] that records one turn into a session.
@@ -64,7 +65,7 @@ struct State {
     provider: String,
     provider_ref: String,
     streaming: bool,
-    cur_msg: String,
+    cur_msg: MessageId,
     cur_role: Option<Role>,
     /// Provider tool-use id → the internal id minted for it.
     tool_ids: HashMap<String, String>,
@@ -79,7 +80,7 @@ struct State {
     think_token_uuid: String,
     last_fallback_to: String,
     /// Provider frame uuid → messages written under it.
-    uuid_msgs: HashMap<String, Vec<String>>,
+    uuid_msgs: HashMap<String, Vec<MessageId>>,
     /// The latest top-level assistant text.
     last_text: String,
     /// Parent-turn text deltas not yet covered by a complete `Text`.
@@ -87,11 +88,17 @@ struct State {
 }
 
 impl Recorder {
-    /// Records into `session`, stamping assistant messages with `model` and
+    /// Records into `session`, stamping assistant messages with `model` (empty:
+    /// the model the harness reports in [`AgentEvent::Init`]) and
     /// every message with `provider`.
-    pub fn new(store: Arc<dyn SessionStore>, session: &str, provider: &str, model: &str) -> Self {
+    pub fn new(
+        store: Arc<dyn SessionStore>,
+        session: &SessionId,
+        provider: &str,
+        model: &str,
+    ) -> Self {
         let (tx, rx) = unbounded_channel();
-        let worker = tokio::spawn(drain(store, session.to_owned(), rx));
+        let worker = tokio::spawn(drain(store, session.clone(), rx));
         Self {
             state: Mutex::new(State {
                 tx: Some(tx),
@@ -108,7 +115,11 @@ impl Recorder {
     }
 
     /// Completes the open message, sets the session idle and waits for every
-    /// queued write. Returns the first write error. Later events are ignored.
+    /// queued write. Later events are ignored.
+    ///
+    /// # Errors
+    ///
+    /// The first write that failed during the turn.
     pub async fn finish(&self) -> Result<()> {
         self.close_all(StreamStatus::Complete).await
     }
@@ -116,6 +127,10 @@ impl Recorder {
     /// [`Recorder::finish`] after `run_turn` returned `Err`: a failed turn
     /// emits no `TurnEnd`, so the open message is closed as
     /// [`StreamStatus::Error`] instead of complete.
+    ///
+    /// # Errors
+    ///
+    /// The first write that failed during the turn.
     pub async fn finish_failed(&self) -> Result<()> {
         self.close_all(StreamStatus::Error).await
     }
@@ -152,7 +167,7 @@ impl Recorder {
 
 async fn drain(
     store: Arc<dyn SessionStore>,
-    session: String,
+    session: SessionId,
     mut rx: UnboundedReceiver<Op>,
 ) -> Result<()> {
     let mut first = Ok(());
@@ -165,7 +180,7 @@ async fn drain(
     first
 }
 
-async fn apply(store: &dyn SessionStore, session: &str, op: Op) -> Result<()> {
+async fn apply(store: &dyn SessionStore, session: &SessionId, op: Op) -> Result<()> {
     match op {
         Op::Open(m) => store.append_message(session, m).await.map(drop),
         Op::Block(m, b) => store.append_block(&m, b).await,
@@ -205,7 +220,14 @@ impl State {
 
     fn event(&mut self, ev: AgentEvent) {
         match ev {
-            AgentEvent::Init { session_id, .. } => self.set_ref(session_id),
+            AgentEvent::Init {
+                session_id, model, ..
+            } => {
+                if self.model.is_empty() {
+                    self.model = model;
+                }
+                self.set_ref(session_id);
+            }
             AgentEvent::Text { text, uuid, parent } => {
                 self.ensure(Role::Assistant);
                 self.note_uuid(&uuid);
@@ -383,7 +405,8 @@ impl State {
             AgentEvent::ThinkingDelta { .. }
             | AgentEvent::Usage(_)
             | AgentEvent::Notice { .. }
-            | AgentEvent::PlanProposal { .. } => {}
+            | AgentEvent::PlanProposal { .. }
+            | _ => {}
         }
     }
 
@@ -411,7 +434,7 @@ impl State {
         };
         self.close(Completion::complete());
         self.pending_text = pending;
-        let id = uuid::Uuid::now_v7().to_string();
+        let id = MessageId::from(uuid::Uuid::now_v7().to_string());
         self.send(Op::Open(NewMessage {
             id: id.clone(),
             role,
@@ -457,7 +480,7 @@ impl State {
             self.think_token_uuid.clear();
         }
         let mut seen = HashSet::new();
-        let ids: Vec<String> = uuids
+        let ids: Vec<MessageId> = uuids
             .iter()
             .filter_map(|u| self.uuid_msgs.get(u.trim()))
             .flatten()
@@ -468,7 +491,7 @@ impl State {
             return;
         }
         if seen.contains(&self.cur_msg) {
-            self.cur_msg.clear();
+            self.cur_msg = MessageId::default();
             self.cur_role = None;
         }
         self.send(Op::Retract(ids));
@@ -497,6 +520,7 @@ impl StoreHistory {
 
     /// The directory relative image paths in the transcript resolve under
     /// ([`HistorySource::image_root`]).
+    #[must_use]
     pub fn with_image_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.image_root = Some(root.into());
         self
@@ -505,7 +529,7 @@ impl StoreHistory {
 
 #[async_trait]
 impl HistorySource for StoreHistory {
-    async fn transcript(&self, session_id: &str) -> Vec<Message> {
+    async fn transcript(&self, session_id: &SessionId) -> Vec<Message> {
         self.store.transcript(session_id).await.unwrap_or_default()
     }
 
@@ -513,7 +537,7 @@ impl HistorySource for StoreHistory {
         self.image_root.clone()
     }
 
-    async fn history_after(&self, session_id: &str) -> String {
+    async fn history_after(&self, session_id: &SessionId) -> MessageId {
         let t = self.transcript(session_id).await;
         t.iter()
             .rev()
@@ -568,7 +592,21 @@ mod tests {
         session: &str,
         events: Vec<AgentEvent>,
     ) -> Result<()> {
-        let rec = Arc::new(Recorder::new(store.clone(), session, "scripted", "m1"));
+        record_as(store, session, "m1", events).await
+    }
+
+    async fn record_as(
+        store: &Arc<MemoryStore>,
+        session: &str,
+        model: &str,
+        events: Vec<AgentEvent>,
+    ) -> Result<()> {
+        let rec = Arc::new(Recorder::new(
+            store.clone(),
+            &session.into(),
+            "scripted",
+            model,
+        ));
         let cx = TurnContext::new(CancellationToken::new(), rec.clone());
         ScriptedProvider::from_events(events)
             .run_turn(TurnRequest::default(), cx)
@@ -643,7 +681,7 @@ mod tests {
     async fn emit_then(
         events: Vec<AgentEvent>,
         failed: bool,
-    ) -> (Arc<MemoryStore>, String, Vec<Message>) {
+    ) -> (Arc<MemoryStore>, SessionId, Vec<Message>) {
         let (store, s) = setup().await;
         let rec = Recorder::new(store.clone(), &s.id, "scripted", "m1");
         for ev in events {
@@ -970,6 +1008,30 @@ mod tests {
         assert_eq!(t[1].model, "m2");
     }
 
+    #[tokio::test]
+    async fn default_model_comes_from_init() {
+        let (store, s) = setup().await;
+        let init = |model: &str| AgentEvent::Init {
+            session_id: String::new(),
+            model: model.into(),
+            mcp_servers: vec![],
+        };
+        record_as(&store, &s.id, "", vec![init("reported"), text("hi", "u1")])
+            .await
+            .unwrap();
+        record_as(
+            &store,
+            &s.id,
+            "picked",
+            vec![init("reported"), text("hi", "u2")],
+        )
+        .await
+        .unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(t[1].model, "reported", "no pick: the model the harness ran");
+        assert_eq!(t[2].model, "picked", "the app's pick wins");
+    }
+
     /// Claude answers through a tool call, so the JSON lands as a text block;
     /// Codex's last text already is the JSON, so nothing is added.
     #[tokio::test]
@@ -1040,6 +1102,6 @@ mod tests {
         let t = h.transcript(&s.id).await;
         assert_eq!(t.len(), 4);
         assert_eq!(h.history_after(&s.id).await, t[1].id);
-        assert_eq!(h.history_after("missing").await, "");
+        assert_eq!(h.history_after(&"missing".into()).await, "");
     }
 }

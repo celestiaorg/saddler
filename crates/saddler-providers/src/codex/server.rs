@@ -67,23 +67,31 @@ impl Server {
         if cfg.home.as_os_str().is_empty() {
             return Err("codex server: CODEX_HOME required".into());
         }
-        if let Err(e) = std::fs::create_dir_all(&cfg.home) {
-            return Err(format!(
-                "codex server: mkdir CODEX_HOME: {}: {e}",
-                cfg.home.display()
-            ));
-        }
         let auth = cfg.home.join("auth.json");
-        let seeded = match &cfg.seed_auth_from {
-            Some(from) => seed_auth(from, &auth)?.map(|s| (from.clone(), s)),
-            None => None,
-        };
-        // An isolated CODEX_HOME has no project trust table; without this,
-        // sandbox writes in the cwd fail with "workspace tool failed to
-        // start".
-        if !cfg.cwd.as_os_str().is_empty() {
-            ensure_trusted_project(&cfg.home, &cfg.cwd)?;
-        }
+        // The auth sync waits on a file lock another turn may hold.
+        let (home, cwd, from, to) = (
+            cfg.home.clone(),
+            cfg.cwd.clone(),
+            cfg.seed_auth_from.clone(),
+            auth.clone(),
+        );
+        let seeded = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&home)
+                .map_err(|e| format!("codex server: mkdir CODEX_HOME: {}: {e}", home.display()))?;
+            let seeded = match from {
+                Some(from) => seed_auth(&from, &to)?.map(|s| (from, s)),
+                None => None,
+            };
+            // An isolated CODEX_HOME has no project trust table; without
+            // this, sandbox writes in the cwd fail with "workspace tool
+            // failed to start".
+            if !cwd.as_os_str().is_empty() {
+                ensure_trusted_project(&home, &cwd)?;
+            }
+            Ok::<_, String>(seeded)
+        })
+        .await
+        .map_err(|e| format!("codex server: prepare CODEX_HOME: {e}"))??;
 
         let mut cmd = Command::new(&cfg.bin);
         cmd.arg("app-server")

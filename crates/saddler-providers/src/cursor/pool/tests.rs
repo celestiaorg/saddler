@@ -205,6 +205,32 @@ async fn pools_bridges_by_cwd() {
     f.pool.close().await;
 }
 
+/// A cold start holds only its own directory: other directories get their
+/// bridges meanwhile, and a second start for the same one waits.
+#[tokio::test]
+async fn cold_start_holds_only_its_cwd() {
+    let f = fixture(true);
+    let (slow, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Stands in for a start in flight.
+    let starting = {
+        let mut p = f.pool.state.lock().await;
+        let gate = p.gates.entry(slow.path().to_path_buf()).or_default();
+        gate.clone().lock_owned().await
+    };
+
+    let r = tokio::time::timeout(Duration::from_secs(30), ensure(&f, other.path()))
+        .await
+        .expect("another cwd waited on the start")
+        .unwrap();
+    let same = tokio::time::timeout(Duration::from_millis(200), ensure(&f, slow.path())).await;
+    assert!(same.is_err(), "two starts ran for one cwd");
+
+    drop((starting, r));
+    f.pool.close().await;
+    let p = f.pool.state.lock().await;
+    assert!(p.entries.is_empty() && p.gates.is_empty());
+}
+
 #[tokio::test]
 async fn config_reaches_the_runner() {
     let f = fixture_with(true, |c| {

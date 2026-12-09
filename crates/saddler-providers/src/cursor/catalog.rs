@@ -10,7 +10,7 @@ use crate::cursor::client::{Model, ModelParameterDefinition, ModelVariant};
 use crate::cursor::context::{VENDOR_ORDER, base_context_window, vendor};
 
 /// Catalog rows for ListModels entries. Drops id "default" (a second "Auto"
-/// for the account default: turns always name an explicit model) and puts
+/// for the account default, which an empty model already sends) and puts
 /// house models (Composer, Auto, Grok) first, then the rest by lab.
 pub fn cursor_catalog_models(models: &[Model]) -> Vec<ModelChoice> {
     let out: Vec<ModelChoice> = models

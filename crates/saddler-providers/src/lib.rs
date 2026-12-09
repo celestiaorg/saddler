@@ -55,8 +55,6 @@
 //! `CursorProvider::new(CursorConfig { api_key, install_dir, .. })` and
 //! `CompatibleHarness::new(CompatibleConfig { provider, .. })`.
 
-#![warn(missing_docs)]
-
 /// Declares modules integration tests reach into: `pub` and hidden under the
 /// `testing` feature, private otherwise.
 #[allow(unused_macros)]

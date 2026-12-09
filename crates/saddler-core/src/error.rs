@@ -73,6 +73,7 @@ pub(crate) const CODEX_LOGIN_EXPIRED: &str = "Codex login expired: run `codex lo
 
 /// How a provider failed, as far as the provider can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The turn's cancellation token fired.
     Canceled,
@@ -125,6 +126,7 @@ impl ProviderError {
     }
 
     /// Attaches what the turn produced before failing.
+    #[must_use]
     pub fn with_partial(mut self, partial: TurnResult) -> Self {
         self.partial = Box::new(partial);
         self
@@ -277,7 +279,8 @@ fn err_text(err: Option<&(dyn Error + 'static)>) -> String {
     err.map(|e| e.to_string()).unwrap_or_default()
 }
 
-/// Drops CSI/OSC/DCS and other C0 controls except newline, tab and CR.
+/// Drops CSI/OSC/DCS sequences (7-bit and C1 forms) and other C0/C1 controls
+/// except newline, tab and CR.
 fn strip_vt(s: &str) -> String {
     let p = s.as_bytes();
     let mut out = Vec::with_capacity(p.len());
@@ -286,8 +289,15 @@ fn strip_vt(s: &str) -> String {
         let c = p[i];
         match c {
             0x1b => i = skip_esc(p, i),
-            0x9b => i = skip_until_final(p, i + 1),
-            0x9d => i = skip_osc(p, i + 1),
+            // C1 controls (U+0080..=U+009F) are `C2 80..=9F` in UTF-8.
+            0xc2 if matches!(p.get(i + 1), Some(0x80..=0x9f)) => {
+                i = match p[i + 1] {
+                    0x9b => skip_until_final(p, i + 2),
+                    0x9d => skip_osc(p, i + 2),
+                    0x90 | 0x98 | 0x9e | 0x9f => skip_st(p, i + 2),
+                    _ => i + 2,
+                }
+            }
             b'\n' | b'\t' | b'\r' => {
                 out.push(c);
                 i += 1;
@@ -460,6 +470,10 @@ mod tests {
         );
         assert_eq!(strip_vt("x\u{0}\u{7f}\ty\r\n"), "x\ty\r\n");
         assert_eq!(strip_vt("\u{1b}é!"), "!");
+        assert_eq!(
+            strip_vt("a\u{9b}1;31mb\u{9d}0;t\u{7}c\u{90}q\u{1b}\\d\u{85}é"),
+            "abcdé"
+        );
     }
 
     #[test]

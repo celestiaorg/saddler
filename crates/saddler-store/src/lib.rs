@@ -24,8 +24,8 @@
 //! use std::sync::{Arc, Mutex};
 //!
 //! use saddler_core::{
-//!     AgentEvent, ContentBlock, EventSink, Provider, Role, StreamStatus, TurnContext,
-//!     TurnRequest, TurnResult,
+//!     AgentEvent, ContentBlock, EventSink, Provider, Role, SessionId, StreamStatus,
+//!     TurnContext, TurnRequest, TurnResult,
 //! };
 //! use saddler_store::sqlite::SqliteStore;
 //! use saddler_store::{NewMessage, NewSession, Recorder, SessionStore};
@@ -34,7 +34,7 @@
 //! async fn turn(
 //!     provider: &dyn Provider,
 //!     store: Arc<dyn SessionStore>,
-//!     session: &str,
+//!     session: &SessionId,
 //!     prompt: &str,
 //! ) -> Result<TurnResult, Box<dyn std::error::Error>> {
 //!     let user = store
@@ -50,7 +50,7 @@
 //!     let cx = TurnContext::new(CancellationToken::new(), recorder.clone());
 //!     let req = TurnRequest {
 //!         prompt: prompt.into(),
-//!         session_id: session.into(),
+//!         session_id: session.clone(),
 //!         user_message_id: user.id,
 //!         ..Default::default()
 //!     };
@@ -94,7 +94,6 @@
 //! `memory::MemoryStore::new()` and `jsonl::JsonlStore::open(dir)` drop in
 //! for `SqliteStore`.
 
-#![warn(missing_docs)]
 // Engine helpers below are unused when only the trait and recorder are built.
 #![cfg_attr(
     not(any(test, feature = "memory", feature = "sqlite", feature = "jsonl")),
@@ -112,7 +111,7 @@ mod recorder;
 pub mod sqlite;
 
 use async_trait::async_trait;
-use saddler_core::{ContentBlock, Message, Role, StreamStatus, TokenUsage};
+use saddler_core::{ContentBlock, Message, MessageId, Role, SessionId, StreamStatus, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -123,6 +122,7 @@ pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
 /// Why a store call failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// The named thing (`"session"`, `"message"`) with this id does not
     /// exist.
@@ -149,6 +149,7 @@ impl StoreError {
 /// `Streaming` after a restart had its turn interrupted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SessionStatus {
     /// No turn is recording.
     #[default]
@@ -181,7 +182,7 @@ impl SessionStatus {
 #[serde(default, rename_all = "camelCase")]
 pub struct Session {
     /// A UUIDv7 unless the creator chose one.
-    pub id: String,
+    pub id: SessionId,
     /// The app's grouping key (a project, a connection, a workspace).
     pub scope: String,
     /// The [`saddler_core::Provider::id`] the session was created for.
@@ -189,9 +190,9 @@ pub struct Session {
     /// The provider's resume handle (Claude session, Codex thread, ...).
     pub provider_ref: Option<String>,
     /// Set on forks: the session forked from and the last shared message.
-    pub parent_session_id: Option<String>,
+    pub parent_session_id: Option<SessionId>,
     /// On forks: the last message shared with the parent.
-    pub fork_message_id: Option<String>,
+    pub fork_message_id: Option<MessageId>,
     /// Whether a turn is recording into it.
     pub status: SessionStatus,
     /// App-specific session fields. Always a JSON object.
@@ -206,7 +207,7 @@ pub struct Session {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewSession {
     /// Empty mints a UUIDv7.
-    pub id: String,
+    pub id: SessionId,
     /// [`Session::scope`].
     pub scope: String,
     /// [`Session::provider`].
@@ -243,7 +244,7 @@ impl Completion {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewMessage {
     /// Empty mints a UUIDv7.
-    pub id: String,
+    pub id: MessageId,
     /// [`Message::role`].
     pub role: Role,
     /// [`Message::model`]; empty on user messages.
@@ -267,37 +268,42 @@ pub trait SessionStore: Send + Sync {
     /// or null.
     async fn create_session(&self, s: NewSession) -> Result<Session>;
     /// `None` when absent.
-    async fn get_session(&self, id: &str) -> Result<Option<Session>>;
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>>;
     /// Sessions of `scope`, oldest first.
     async fn list_sessions(&self, scope: &str) -> Result<Vec<Session>>;
     /// Sets (or clears) [`Session::provider_ref`].
-    async fn set_provider_ref(&self, id: &str, r: Option<&str>) -> Result<()>;
+    async fn set_provider_ref(&self, id: &SessionId, r: Option<&str>) -> Result<()>;
     /// Sets [`Session::status`].
-    async fn set_status(&self, id: &str, status: SessionStatus) -> Result<()>;
+    async fn set_status(&self, id: &SessionId, status: SessionStatus) -> Result<()>;
     /// Applies an RFC 7396 JSON merge patch to the session config
     /// ([`merge_patch`]).
-    async fn patch_config(&self, id: &str, patch: &Value) -> Result<()>;
+    async fn patch_config(&self, id: &SessionId, patch: &Value) -> Result<()>;
 
     /// Appends a message (and its initial blocks) at the end of the session.
-    async fn append_message(&self, session: &str, m: NewMessage) -> Result<Message>;
+    async fn append_message(&self, session: &SessionId, m: NewMessage) -> Result<Message>;
     /// Appends a block to the end of a message. An empty block id is minted;
     /// a zero `created_at` is the write time.
-    async fn append_block(&self, message: &str, b: ContentBlock) -> Result<()>;
+    async fn append_block(&self, message: &MessageId, b: ContentBlock) -> Result<()>;
     /// Sets the final status, usage, turn totals, duration and
     /// `completed_at`.
-    async fn complete_message(&self, message: &str, c: Completion) -> Result<()>;
+    async fn complete_message(&self, message: &MessageId, c: Completion) -> Result<()>;
 
     /// The session's messages in order, each with its blocks in order.
-    async fn transcript(&self, session: &str) -> Result<Vec<Message>>;
+    async fn transcript(&self, session: &SessionId) -> Result<Vec<Message>>;
     /// Drops every message after `message` from the session. Messages still
     /// in another session (through a fork) are kept there.
-    async fn truncate_after(&self, session: &str, message: &str) -> Result<()>;
+    async fn truncate_after(&self, session: &SessionId, message: &MessageId) -> Result<()>;
     /// A new session sharing `session`'s messages up to and including
     /// `at_message`.
-    async fn fork(&self, session: &str, at_message: &str, into: NewSession) -> Result<Session>;
+    async fn fork(
+        &self,
+        session: &SessionId,
+        at_message: &MessageId,
+        into: NewSession,
+    ) -> Result<Session>;
     /// Deletes the session and every message no other session contains.
     /// Deleting an absent session is a no-op.
-    async fn delete_session(&self, id: &str) -> Result<()>;
+    async fn delete_session(&self, id: &SessionId) -> Result<()>;
 }
 
 /// RFC 7396 JSON merge patch: objects merge recursively, `null` removes a
@@ -359,8 +365,8 @@ pub(crate) fn new_message(session: &str, m: NewMessage) -> Message {
     let now = now_ms();
     let created_at = if m.created_at == 0 { now } else { m.created_at };
     Message {
-        id: id_or_new(&m.id),
-        origin_session_id: session.to_owned(),
+        id: id_or_new(&m.id).into(),
+        origin_session_id: session.into(),
         role: m.role,
         model: m.model,
         provider: m.provider,
@@ -374,12 +380,12 @@ pub(crate) fn new_message(session: &str, m: NewMessage) -> Message {
 pub(crate) fn new_session(s: NewSession, parent: Option<(&str, &str)>) -> Result<Session> {
     let now = now_ms();
     Ok(Session {
-        id: id_or_new(&s.id),
+        id: id_or_new(&s.id).into(),
         scope: s.scope,
         provider: s.provider,
         provider_ref: None,
-        parent_session_id: parent.map(|p| p.0.to_owned()),
-        fork_message_id: parent.map(|p| p.1.to_owned()),
+        parent_session_id: parent.map(|p| p.0.into()),
+        fork_message_id: parent.map(|p| p.1.into()),
         status: SessionStatus::Idle,
         config: config_or_empty(s.config)?,
         created_at: now,

@@ -77,6 +77,7 @@ impl Ctx {
     }
 
     /// A child with a deadline no later than `d` from now.
+    #[must_use]
     pub fn with_timeout(&self, d: std::time::Duration) -> Self {
         let at = Instant::now() + d;
         Self {

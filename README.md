@@ -247,7 +247,7 @@ user message of each agent. It has no permission prompts either:
 `AcpProvider` is one client for any Agent Client Protocol agent on stdio.
 `acp::builtin_agents()` lists the shipped ones; describe others with an
 `AcpAgent` (`id`, `label`, `bin`, `args`, `install_hint`, `login_hint`,
-`blocked_tools`, `tool_block`).
+`blocked_tools`, `tool_block`, `env`).
 
 | Agent | `id` | Binary | Login |
 |---|---|---|---|
@@ -275,6 +275,11 @@ user message of each agent. It has no permission prompts either:
   `question` is denied, and outside `Bypass` edits, shell and fetches are
   set to `ask` so they reach the permission gate. Nothing is written to the
   user's config or the working directory.
+- **Grok.** Grok Build's own agent. Its built-in `env` turns off its
+  loading of Claude and Cursor skills (`GROK_CLAUDE_SKILLS_ENABLED=0`,
+  `GROK_CURSOR_SKILLS_ENABLED=0`); clear `agent.env` to keep them. Skills in
+  `.grok/skills` still load. Auto-compaction (`_x.ai/session_notification`)
+  arrives as `AgentEvent::Compact` with no summary.
 
 ### OpenAI-compatible endpoints
 
@@ -551,13 +556,15 @@ pieces it uses).
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{AgentEvent, Provider, ProviderError, TurnContext, TurnRequest, TurnResult};
+use saddler_core::{
+    AgentEvent, Provider, ProviderError, SessionId, TurnContext, TurnRequest, TurnResult,
+};
 use saddler_session::Sessions;
 use tokio_util::sync::CancellationToken;
 
 async fn send(
     sessions: &Sessions,
-    session: &str,
+    session: &SessionId,
     provider: &dyn Provider,
     prompt: &str,
 ) -> Result<TurnResult, ProviderError> {
@@ -584,6 +591,11 @@ handle as the session's `provider_ref`, noting which provider owns it. It
 sets `session_id`, `user_message_id`, `resume_session` and `fork_session`
 on the request; set everything else (tools, permissions, model) as usual.
 Run one turn per session at a time.
+
+Stored ids are typed: `saddler_core::SessionId` and `MessageId`, so one
+cannot be passed for the other. They deref to `str`; make one from an id
+the app kept with `SessionId::from(text)`. A provider's resume handle
+(`TurnResult.session_id`, `resume_session`) is a plain string.
 
 **Resume.** When the stored handle came from this provider and
 `resume_handle_fits` accepts it, the turn resumes it.
@@ -623,9 +635,10 @@ from the transcript themselves, so they never get a preamble.
 **Fork and rewind.**
 
 ```rust
+use saddler_core::SessionId;
 use saddler_session::Sessions;
 
-async fn branch(sessions: &Sessions, session: &str) -> saddler_store::Result<String> {
+async fn branch(sessions: &Sessions, session: &SessionId) -> saddler_store::Result<SessionId> {
     let t = sessions.store().transcript(session).await?;
     // Keep the first exchange in a new session and continue there.
     let fork = sessions.fork(session, &t[1].id).await?;
@@ -723,7 +736,8 @@ their own tools.
   `Transient` (the provider knows it clears), `Auth` (see
   `status().login_hint`), `Unavailable` (not installed or configured) or
   `Failed`. `partial` holds the resume handle, partial text and the CLI's
-  stderr tail.
+  stderr tail. `ErrorKind`, like `AgentEvent` and the capability enums, is
+  `#[non_exhaustive]`: match it with a `_` arm.
 - `Ok(TurnResult { is_error: true, .. })`: the harness finished but reported
   failure (max turns, an execution error, an answer that did not match
   `output_schema`); `subtype` and `text` say why.
@@ -782,14 +796,14 @@ The app writes the user message itself (`append_message` with
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{Provider, TurnContext, TurnRequest};
+use saddler_core::{Provider, SessionId, TurnContext, TurnRequest};
 use saddler_store::{Recorder, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 async fn record(
     provider: &dyn Provider,
     store: Arc<dyn SessionStore>,
-    session: &str,
+    session: &SessionId,
     req: TurnRequest,
 ) -> saddler_store::Result<()> {
     let recorder = Arc::new(Recorder::new(store, session, provider.id(), &req.model));

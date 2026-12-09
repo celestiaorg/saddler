@@ -2,7 +2,7 @@
 //! call [`run`] from their own tests on a fresh, empty store; it panics on
 //! the first violation.
 
-use saddler_core::{ContentBlock, Message, Role, StreamStatus, TokenUsage};
+use saddler_core::{ContentBlock, Message, Role, SessionId, StreamStatus, TokenUsage};
 use serde_json::json;
 
 use crate::{Completion, NewMessage, NewSession, SessionStatus, SessionStore, StoreError};
@@ -28,7 +28,7 @@ fn session(scope: &str) -> NewSession {
     }
 }
 
-async fn say(store: &dyn SessionStore, session: &str, role: Role, text: &str) -> Message {
+async fn say(store: &dyn SessionStore, session: &SessionId, role: Role, text: &str) -> Message {
     store
         .append_message(
             session,
@@ -54,7 +54,7 @@ fn texts(t: &[Message]) -> Vec<String> {
         .collect()
 }
 
-async fn texts_of(store: &dyn SessionStore, session: &str) -> Vec<String> {
+async fn texts_of(store: &dyn SessionStore, session: &SessionId) -> Vec<String> {
     texts(&store.transcript(session).await.expect("transcript"))
 }
 
@@ -82,7 +82,7 @@ async fn sessions(store: &dyn SessionStore) {
         .await
         .expect("create_session");
 
-    let listed: Vec<String> = store
+    let listed: Vec<SessionId> = store
         .list_sessions("conf-sessions")
         .await
         .expect("list_sessions")
@@ -111,14 +111,22 @@ async fn sessions(store: &dyn SessionStore) {
     assert_eq!(got.status, SessionStatus::Streaming);
     assert!(got.updated_at >= a.updated_at);
 
-    assert!(store.get_session("conf-missing").await.unwrap().is_none());
+    assert!(
+        store
+            .get_session(&"conf-missing".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
-        store.set_status("conf-missing", SessionStatus::Idle).await,
+        store
+            .set_status(&"conf-missing".into(), SessionStatus::Idle)
+            .await,
         Err(StoreError::NotFound(..))
     ));
     assert!(matches!(
         store
-            .append_message("conf-missing", NewMessage::default())
+            .append_message(&"conf-missing".into(), NewMessage::default())
             .await,
         Err(StoreError::NotFound(..))
     ));
@@ -156,7 +164,7 @@ async fn append_and_order(store: &dyn SessionStore) {
     say(store, &s.id, Role::User, "next").await;
     assert!(matches!(
         store
-            .append_block("conf-missing", ContentBlock::text("x"))
+            .append_block(&"conf-missing".into(), ContentBlock::text("x"))
             .await,
         Err(StoreError::NotFound(..))
     ));
@@ -190,7 +198,7 @@ async fn append_and_order(store: &dyn SessionStore) {
             .all(|b| !b.id.is_empty() && b.created_at > 0)
     );
     assert!(matches!(
-        store.transcript("conf-missing").await,
+        store.transcript(&"conf-missing".into()).await,
         Err(StoreError::NotFound(..))
     ));
 }
@@ -230,7 +238,7 @@ async fn complete_with_usage(store: &dyn SessionStore) {
     assert!(t[0].completed_at > 0);
     assert!(matches!(
         store
-            .complete_message("conf-missing", Completion::default())
+            .complete_message(&"conf-missing".into(), Completion::default())
             .await,
         Err(StoreError::NotFound(..))
     ));
@@ -246,7 +254,7 @@ async fn truncate(store: &dyn SessionStore) {
     say(store, &s.id, Role::Assistant, "d").await;
     assert_eq!(texts_of(store, &s.id).await, ["a", "d"], "appends follow");
     assert!(matches!(
-        store.truncate_after(&s.id, "conf-missing").await,
+        store.truncate_after(&s.id, &"conf-missing".into()).await,
         Err(StoreError::NotFound(..))
     ));
 }
@@ -316,7 +324,9 @@ async fn provider_ref(store: &dyn SessionStore) {
     let got = store.get_session(&s.id).await.unwrap().unwrap();
     assert_eq!(got.provider_ref, None);
     assert!(matches!(
-        store.set_provider_ref("conf-missing", Some("x")).await,
+        store
+            .set_provider_ref(&"conf-missing".into(), Some("x"))
+            .await,
         Err(StoreError::NotFound(..))
     ));
 }

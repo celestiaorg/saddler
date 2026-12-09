@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attach::UserImage;
 use crate::event::AgentEvent;
+use crate::id::{MessageId, SessionId};
 use crate::message::Message;
 use crate::permission::{PermissionDecision, PermissionMode, PermissionRequest};
 use crate::provider::Flags;
@@ -59,7 +60,7 @@ pub struct TurnRequest {
     /// before the turn. [`crate::HistoryMode::App`] providers skip that row
     /// when they rebuild input (they append `prompt` themselves), so set it
     /// or the prompt is sent twice.
-    pub user_message_id: String,
+    pub user_message_id: MessageId,
     /// Pasted images, in marker order ([`crate::attach`]).
     pub images: Vec<UserImage>,
     /// The agent's working directory: the project it reads and edits. Use
@@ -92,10 +93,10 @@ pub struct TurnRequest {
     pub max_turns: u32,
     /// The store session this turn records into ([`crate::HistoryMode::App`]
     /// providers rebuild input from it).
-    pub session_id: String,
+    pub session_id: SessionId,
     /// Drop transcript messages through this id (inclusive) when rebuilding
     /// input.
-    pub history_after_id: String,
+    pub history_after_id: MessageId,
     /// Constrain the final answer to a JSON Schema; the parsed answer comes
     /// back as [`crate::TurnResult::structured_output`]. Check
     /// [`crate::ProviderCaps::structured_output`] first.
@@ -377,9 +378,9 @@ pub struct PermissionAbandoned;
 #[async_trait::async_trait]
 pub trait HistorySource: Send + Sync {
     /// The session's messages in order; empty when unavailable.
-    async fn transcript(&self, session_id: &str) -> Vec<Message>;
+    async fn transcript(&self, session_id: &SessionId) -> Vec<Message>;
     /// The message id history is rebuilt after; empty when none.
-    async fn history_after(&self, session_id: &str) -> String;
+    async fn history_after(&self, session_id: &SessionId) -> MessageId;
     /// The directory relative paths in stored `image` blocks resolve under
     /// (where the app keeps attachment bytes); `None` drops stored images
     /// from rebuilt history.

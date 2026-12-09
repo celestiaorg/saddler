@@ -47,10 +47,35 @@ impl Entry {
 pub(crate) struct PoolState {
     /// Keyed by cleaned absolute cwd.
     pub(crate) entries: HashMap<PathBuf, Entry>,
+    /// One gate per cwd, held across that cwd's cold start so other cwds
+    /// are not held up by it. Lock order: a gate first, then `Pool::state`;
+    /// never wait for a gate while holding the state.
+    gates: HashMap<PathBuf, Arc<Mutex<()>>>,
+}
+
+impl PoolState {
+    /// The live runner for `dir` on `api_key`, marked used.
+    fn live(&mut self, dir: &Path, api_key: &str) -> Option<Arc<CursorRunner>> {
+        let e = self.entries.get_mut(dir)?;
+        let r = e.runner.clone()?;
+        if !e.bridge.as_ref().is_some_and(|b| b.alive()) || r.api_key != api_key {
+            return None;
+        }
+        e.last_used = Instant::now();
+        Some(r)
+    }
+
+    /// Forgets gates nobody holds. Gates are only cloned under the state
+    /// lock, so a count of one means no start is using or awaiting it.
+    fn prune_gates(&mut self) {
+        self.gates.retain(|_, g| Arc::strong_count(g) > 1);
+    }
 }
 
 pub(crate) struct Pool {
     pub(crate) state: Mutex<PoolState>,
+    /// Serializes patching the shared install tree across cold starts.
+    patching: Mutex<()>,
     cfg: Arc<CursorConfig>,
 }
 
@@ -62,13 +87,15 @@ impl Pool {
     pub(crate) fn new(cfg: Arc<CursorConfig>) -> Self {
         Self {
             state: Mutex::new(PoolState::default()),
+            patching: Mutex::new(()),
             cfg,
         }
     }
 
     /// A runner backed by a live bridge for `cwd`, starting or restarting
     /// that cwd's bridge when needed. The runner is reserved before the lock
-    /// drops; dropping the reservation releases it.
+    /// drops; dropping the reservation releases it. A cold start holds only
+    /// its own cwd's gate, so turns in other cwds keep going.
     ///
     /// A bridge started on another key is restarted: the key rides its
     /// environment and its agents. That kills a turn still running on it,
@@ -79,7 +106,6 @@ impl Pool {
         cwd: &Path,
         api_key: &str,
     ) -> Result<Reservation, PoolError> {
-        let mut p = self.state.lock().await;
         let cfg = &self.cfg;
         if api_key.is_empty() {
             return Err(PoolError(NO_API_KEY.into()));
@@ -87,37 +113,51 @@ impl Pool {
         let dir = normalize_cursor_cwd(cwd)?;
         let bin = locate(&cfg.install_dir, &cfg.bridge_path).map_err(PoolError)?;
 
-        if let Some(e) = p.entries.get_mut(&dir)
-            && e.bridge.as_ref().is_some_and(|b| b.alive())
-            && let Some(r) = e.runner.clone()
-            && r.api_key == api_key
+        let gate = {
+            let mut p = self.state.lock().await;
+            if let Some(r) = p.live(&dir, api_key) {
+                return Ok(Reservation::new(self.clone(), r));
+            }
+            p.gates.entry(dir.clone()).or_default().clone()
+        };
+        let _starting = gate.lock().await;
         {
-            e.last_used = Instant::now();
-            return Ok(Reservation::new(self.clone(), r));
+            let mut p = self.state.lock().await;
+            // Another turn may have started it while this one waited.
+            if let Some(r) = p.live(&dir, api_key) {
+                return Ok(Reservation::new(self.clone(), r));
+            }
+            // Dead, missing or on an old key: close just that slot.
+            close_entry_locked(&mut p, &dir).await;
+            evict_locked(&mut p, MAX_CURSOR_BRIDGES.saturating_sub(1)).await;
         }
-        // Dead, missing or on an old key: close just that slot.
-        close_entry_locked(&mut p, &dir).await;
-        evict_locked(&mut p, MAX_CURSOR_BRIDGES.saturating_sub(1)).await;
 
         // Cold start: patch the install_dir bridge (install patches too).
         // Overrides run as is. An unrecognized SDK cannot honor the
         // attribution and skills switches: fail closed.
         let attr_path = if let Some(root) = owned_bridge_root(&cfg.install_dir, &bin) {
-            ensure_attribution_patch(&root).map_err(|e| {
-                PoolError(format!(
-                    "cursor bridge patch failed; reinstall the bridge: {e}"
-                ))
-            })?;
             let path = attribution_config_path(&cfg.install_dir);
-            if let Some(path) = &path {
+            let (to, cfg) = (path.clone(), cfg.clone());
+            let _patching = self.patching.lock().await;
+            tokio::task::spawn_blocking(move || {
+                ensure_attribution_patch(&root).map_err(|e| {
+                    PoolError(format!(
+                        "cursor bridge patch failed; reinstall the bridge: {e}"
+                    ))
+                })?;
+                let Some(to) = &to else {
+                    return Ok(());
+                };
                 write_attribution_config(
-                    path,
+                    to,
                     cfg.attribute_commits,
                     cfg.attribute_prs,
                     !cfg.disable_skills,
                 )
-                .map_err(|e| PoolError(format!("cursor attribution config: {e}")))?;
-            }
+                .map_err(|e| PoolError(format!("cursor attribution config: {e}")))
+            })
+            .await
+            .map_err(|e| PoolError(format!("cursor bridge patch: {e}")))??;
             path
         } else {
             None
@@ -192,6 +232,7 @@ impl Pool {
         r.disallowed_tools = cfg.disallowed_tools.clone();
         r.skip_observe = !v.has("run.observe");
         let r = Arc::new(r);
+        let mut p = self.state.lock().await;
         p.entries.insert(
             dir,
             Entry {
@@ -207,22 +248,45 @@ impl Pool {
     /// the next turn starts fresh: used when the process is gone but not
     /// reaped yet, and before a directory is removed.
     pub(crate) async fn invalidate(&self, cwd: &Path) {
-        let mut p = self.state.lock().await;
         if cwd.to_string_lossy().trim().is_empty() {
-            close_all_locked(&mut p).await;
-            return;
+            return self.close().await;
         }
         // The path may already be gone: still drop the cleaned absolute key.
         let dir = normalize_cursor_cwd(cwd).unwrap_or_else(|_| {
             let c = clean(cwd);
             abs(&c).unwrap_or(c)
         });
+        // Waits out a cold start in flight, then closes what it started.
+        let gate = self.state.lock().await.gates.get(&dir).cloned();
+        let starting = match gate {
+            Some(g) => Some(g.lock_owned().await),
+            None => None,
+        };
+        let mut p = self.state.lock().await;
         close_entry_locked(&mut p, &dir).await;
+        drop(starting);
+        p.prune_gates();
     }
 
-    /// Stops every bridge.
+    /// Stops every bridge, waiting out cold starts in flight.
     pub(crate) async fn close(&self) {
-        close_all_locked(&mut *self.state.lock().await).await;
+        let mut gates: Vec<_> = {
+            let p = self.state.lock().await;
+            p.gates
+                .iter()
+                .map(|(k, g)| (k.clone(), g.clone()))
+                .collect()
+        };
+        // One order for every caller, so two closes cannot deadlock.
+        gates.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut starting = Vec::with_capacity(gates.len());
+        for (_, g) in gates {
+            starting.push(g.lock_owned().await);
+        }
+        let mut p = self.state.lock().await;
+        close_all_locked(&mut p).await;
+        drop(starting);
+        p.prune_gates();
     }
 
     /// Trims idle overflow once a runner's last handout returns.

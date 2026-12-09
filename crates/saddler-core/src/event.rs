@@ -170,6 +170,7 @@ pub struct ToolResultEvent {
 /// parent turn; see [`AgentEvent::nested`]). `uuid` fields are provider frame
 /// ids that a later [`AgentEvent::Fallback`] may retract.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AgentEvent {
     /// The harness started (or resumed) its session. Usually first.
     Init {

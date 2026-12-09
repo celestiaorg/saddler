@@ -64,17 +64,16 @@
 //! # }
 //! ```
 
-#![warn(missing_docs)]
-
 pub mod preamble;
 pub mod transcript;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use saddler_core::attach::user_content_blocks;
 use saddler_core::{
-    AgentEvent, EventSink, HistoryMode, Message, Provider, ProviderError, Role, StreamStatus,
-    TurnContext, TurnRequest, TurnResult,
+    AgentEvent, EventSink, HistoryMode, Message, MessageId, Provider, ProviderError, Role,
+    SessionId, StreamStatus, TurnContext, TurnRequest, TurnResult,
 };
 use saddler_store::{NewMessage, NewSession, Session, SessionStore, StoreError, StoreHistory};
 use serde::Deserialize;
@@ -119,7 +118,7 @@ impl State {
 #[derive(Clone)]
 pub struct Sessions {
     store: Arc<dyn SessionStore>,
-    image_root: String,
+    image_root: Option<PathBuf>,
 }
 
 impl Sessions {
@@ -127,7 +126,7 @@ impl Sessions {
     pub fn new(store: Arc<dyn SessionStore>) -> Self {
         Self {
             store,
-            image_root: String::new(),
+            image_root: None,
         }
     }
 
@@ -135,8 +134,9 @@ impl Sessions {
     /// stored `image` blocks resolve under it, both in an injected
     /// transcript (so the agent can open the files; bytes are never re-sent)
     /// and in history rebuilt for app-history providers.
-    pub fn with_image_root(mut self, root: impl Into<String>) -> Self {
-        self.image_root = root.into();
+    #[must_use]
+    pub fn with_image_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.image_root = Some(root.into());
         self
     }
 
@@ -157,11 +157,15 @@ impl Sessions {
     /// and the store. The new provider handle is stored as the session's
     /// `provider_ref`, owned by `provider`.
     ///
-    /// Store failures come back as [`saddler_core::ErrorKind::Failed`]
-    /// errors, carrying the turn's result when it ran.
+    /// # Errors
+    ///
+    /// The provider's [`ProviderError`]. Store failures (an unknown
+    /// session, a failed write) come back as
+    /// [`saddler_core::ErrorKind::Failed`], carrying the turn's result when
+    /// it ran.
     pub async fn run_turn(
         &self,
-        session_id: &str,
+        session_id: &SessionId,
         provider: &dyn Provider,
         mut req: TurnRequest,
         mut cx: TurnContext,
@@ -171,7 +175,7 @@ impl Sessions {
             .get_session(session_id)
             .await
             .map_err(store_err)?
-            .ok_or_else(|| store_err(StoreError::NotFound("session", session_id.into())))?;
+            .ok_or_else(|| store_err(StoreError::NotFound("session", session_id.to_string())))?;
         let st = State::of(&s);
         let msgs = store.transcript(session_id).await.map_err(store_err)?;
         let prior = self.user_row(session_id, provider, &mut req, &msgs).await?;
@@ -182,21 +186,21 @@ impl Sessions {
         let native_fork =
             owned && st.fork && provider.caps().native_fork && self.parent_at_fork(&s).await;
         let resume = owned && (!st.fork || native_fork);
-        req.session_id = session_id.to_owned();
+        req.session_id = session_id.clone();
         req.resume_session = if resume { held.clone() } else { String::new() };
         req.fork_session = native_fork;
         match provider.caps().history {
             HistoryMode::App => {
                 if cx.history.is_none() {
                     let mut h = StoreHistory::new(store.clone());
-                    if !self.image_root.is_empty() {
-                        h = h.with_image_root(&self.image_root);
+                    if let Some(root) = &self.image_root {
+                        h = h.with_image_root(root);
                     }
                     cx.history = Some(Arc::new(h));
                 }
             }
-            HistoryMode::Native if !resume => self.inject(&mut req, prior),
-            HistoryMode::Native => {}
+            _ if !resume => self.inject(&mut req, prior),
+            _ => {}
         }
 
         let rec = Arc::new(saddler_store::Recorder::new(
@@ -233,7 +237,7 @@ impl Sessions {
     /// messages before it.
     async fn user_row<'a>(
         &self,
-        session_id: &str,
+        session_id: &SessionId,
         provider: &dyn Provider,
         req: &mut TurnRequest,
         msgs: &'a [Message],
@@ -276,7 +280,12 @@ impl Sessions {
             req.prompt_on_stdin = true;
             return;
         }
-        let preamble = history_preamble(prior, &self.image_root);
+        let root = self
+            .image_root
+            .as_deref()
+            .map(Path::to_string_lossy)
+            .unwrap_or_default();
+        let preamble = history_preamble(prior, &root);
         if preamble.is_empty() {
             return;
         }
@@ -305,7 +314,7 @@ impl Sessions {
     /// Stores a new handle from the turn and marks `provider` as its owner.
     async fn keep_ref(
         &self,
-        session_id: &str,
+        session_id: &SessionId,
         provider: &dyn Provider,
         held: &str,
         r: &TurnResult,
@@ -343,12 +352,21 @@ impl Sessions {
     /// with [`saddler_core::ProviderCaps::native_fork`] that owns the handle
     /// forks its own session instead (as long as the parent has not moved
     /// on). App config fields are copied.
-    pub async fn fork(&self, session_id: &str, at_message: &str) -> saddler_store::Result<Session> {
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for an unknown session or a message not in
+    /// it, else the store's own failure.
+    pub async fn fork(
+        &self,
+        session_id: &SessionId,
+        at_message: &MessageId,
+    ) -> saddler_store::Result<Session> {
         let parent = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| StoreError::NotFound("session", session_id.into()))?;
+            .ok_or_else(|| StoreError::NotFound("session", session_id.to_string()))?;
         let st = State::of(&parent);
         let tip = self.store.transcript(session_id).await?.pop().map(|m| m.id);
         let handle = parent.provider_ref.clone().filter(|r| !r.is_empty());
@@ -388,7 +406,16 @@ impl Sessions {
     /// Drops every message after `to_message` and the provider handle, so
     /// the next turn starts a fresh provider session from the remaining
     /// transcript.
-    pub async fn rewind(&self, session_id: &str, to_message: &str) -> saddler_store::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for an unknown session or a message not in
+    /// it, else the store's own failure.
+    pub async fn rewind(
+        &self,
+        session_id: &SessionId,
+        to_message: &MessageId,
+    ) -> saddler_store::Result<()> {
         self.store.truncate_after(session_id, to_message).await?;
         self.store.set_provider_ref(session_id, None).await?;
         self.store

@@ -9,9 +9,9 @@ use saddler_core::attach::marker;
 use saddler_core::event::COMPACT_DONE;
 use saddler_core::testing::ScriptedProvider;
 use saddler_core::{
-    AgentEvent, Availability, ContentBlock, HistoryMode, McpTransports, ModelChoice,
-    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, Role, SteerSupport,
-    StreamStatus, ToolTransport, TurnContext, TurnRequest, TurnResult, UserImage,
+    AgentEvent, Availability, ContentBlock, HistoryMode, McpTransports, MessageId, ModelChoice,
+    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, Role, SessionId,
+    SteerSupport, StreamStatus, ToolTransport, TurnContext, TurnRequest, TurnResult, UserImage,
 };
 use saddler_session::Sessions;
 use saddler_session::preamble::PREAMBLE_LEAD;
@@ -162,7 +162,7 @@ impl Fx {
         }
     }
 
-    async fn session(&self) -> String {
+    async fn session(&self) -> SessionId {
         self.store
             .create_session(NewSession::default())
             .await
@@ -172,7 +172,7 @@ impl Fx {
 
     async fn send(
         &self,
-        session: &str,
+        session: &SessionId,
         p: &Fake,
         req: TurnRequest,
     ) -> Result<TurnResult, ProviderError> {
@@ -180,12 +180,12 @@ impl Fx {
         self.sessions.run_turn(session, p, req, cx).await
     }
 
-    async fn turn(&self, session: &str, p: &Fake, prompt: &str) -> TurnRequest {
+    async fn turn(&self, session: &SessionId, p: &Fake, prompt: &str) -> TurnRequest {
         self.send(session, p, ask(prompt)).await.unwrap();
         p.last()
     }
 
-    async fn ids(&self, session: &str) -> Vec<String> {
+    async fn ids(&self, session: &SessionId) -> Vec<MessageId> {
         self.store
             .transcript(session)
             .await
@@ -195,7 +195,7 @@ impl Fx {
             .collect()
     }
 
-    async fn handle(&self, session: &str) -> Option<String> {
+    async fn handle(&self, session: &SessionId) -> Option<String> {
         self.store
             .get_session(session)
             .await

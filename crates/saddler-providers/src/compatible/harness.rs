@@ -132,7 +132,7 @@ impl Harness<'_> {
         let mut final_text = None;
 
         emitter.emit(AgentEvent::Init {
-            session_id: req.session_id.clone(),
+            session_id: req.session_id.to_string(),
             model: model.clone(),
             mcp_servers: Vec::new(),
         });
@@ -261,7 +261,7 @@ impl Harness<'_> {
         {
             msgs = h.transcript(&req.session_id).await;
             if after.is_empty() {
-                after = h.history_after(&req.session_id).await.trim().to_owned();
+                after = h.history_after(&req.session_id).await.trim().into();
             }
         }
         let req = TurnRequest {
@@ -372,7 +372,7 @@ impl Harness<'_> {
             .map_or(0, |m| m.context_window);
         TurnResult {
             session_id: if resp_id.is_empty() {
-                req.session_id.clone()
+                req.session_id.to_string()
             } else {
                 resp_id.to_owned()
             },

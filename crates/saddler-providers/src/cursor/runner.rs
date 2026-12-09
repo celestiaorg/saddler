@@ -655,8 +655,13 @@ impl CursorRunner {
                 .collect();
         }
         AgentOptions {
-            model: (!req.model.is_empty()).then(|| ModelSelection {
-                id: req.model.clone(),
+            // Local agents need an explicit model; "default" is the account default.
+            model: Some(ModelSelection {
+                id: if req.model.is_empty() {
+                    "default".into()
+                } else {
+                    req.model.clone()
+                },
                 params: params_from_flags(&req.flags),
             }),
             api_key: self.api_key.clone(),

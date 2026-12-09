@@ -76,12 +76,11 @@
 //! MCP harnesses reach a [`ToolHost`] through `saddler_mcp::Server`; the
 //! compatible provider calls it in process through [`TurnContext::tools`].
 
-#![warn(missing_docs)]
-
 pub mod attach;
 pub mod catalog;
 pub mod error;
 pub mod event;
+pub mod id;
 pub(crate) mod json;
 pub mod message;
 pub mod permission;
@@ -97,6 +96,7 @@ pub use event::{
     AgentEvent, ContextUsageTracker, McpServerStatus, TokenUsage, ToolResultEvent, ToolStep,
     TurnResult,
 };
+pub use id::{MessageId, SessionId};
 pub use message::{ContentBlock, Message, Role, StreamStatus};
 pub use permission::{PermissionDecision, PermissionMode, PermissionRequest};
 pub use provider::{

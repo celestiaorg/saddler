@@ -1464,7 +1464,12 @@ fn agent_options_wire_inline_mcp() {
 #[test]
 fn agent_options_omit_mcp_when_unset() {
     assert!(opts(&bare(), TurnRequest::default()).mcp_servers.is_empty());
-    assert!(opts(&bare(), TurnRequest::default()).model.is_none());
+}
+
+#[test]
+fn agent_options_default_model_when_unset() {
+    let m = opts(&bare(), TurnRequest::default()).model.unwrap();
+    assert_eq!(m.id, "default");
 }
 
 #[test]

@@ -48,6 +48,8 @@ pub struct AcpAgent {
     pub blocked_tools: Vec<(String, String)>,
     /// How `blocked_tools` are switched off.
     pub tool_block: AcpToolBlock,
+    /// Variables set on the agent process.
+    pub env: Vec<(String, String)>,
 }
 
 /// How an agent's [`AcpAgent::blocked_tools`] are switched off. Nothing is
@@ -88,6 +90,7 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             login_hint: s("agy"),
             blocked_tools: blocked(&["ask_question", "manage_task", "schedule"]),
             tool_block: AcpToolBlock::GeminiDirHook,
+            env: Vec::new(),
         },
         AcpAgent {
             id: s(PROVIDER_OPENCODE),
@@ -98,6 +101,7 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             login_hint: s("opencode auth login"),
             blocked_tools: blocked(&["question"]),
             tool_block: AcpToolBlock::OpenCodeConfig,
+            env: Vec::new(),
         },
         AcpAgent {
             id: s(PROVIDER_GROK),
@@ -108,6 +112,11 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             login_hint: s("grok login"),
             blocked_tools: Vec::new(),
             tool_block: AcpToolBlock::None,
+            // Grok also loads Claude and Cursor skills; the app picks the agent.
+            env: vec![
+                (s("GROK_CLAUDE_SKILLS_ENABLED"), s("0")),
+                (s("GROK_CURSOR_SKILLS_ENABLED"), s("0")),
+            ],
         },
     ]
 }
@@ -173,16 +182,20 @@ impl AcpProvider {
     }
 
     /// [`AcpConfig::bin`], else `agent.bin` via [`find_binary`].
-    pub fn locate(&self) -> Result<PathBuf, String> {
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when the binary is missing or not
+    /// executable; the message carries the agent's install hint.
+    pub fn locate(&self) -> Result<PathBuf, ProviderError> {
         let a = &self.cfg.agent;
-        if let Some(p) = &self.cfg.bin {
-            return if crate::discover::executable(p) {
-                Ok(p.clone())
-            } else {
-                Err(format!("{} is not an executable", p.display()))
-            };
-        }
-        find_binary(&a.bin).ok_or_else(|| format!("{} not found: {}", a.bin, a.install_hint))
+        let found = match &self.cfg.bin {
+            Some(p) if crate::discover::executable(p) => Ok(p.clone()),
+            Some(p) => Err(format!("{} is not an executable", p.display())),
+            None => find_binary(&a.bin)
+                .ok_or_else(|| format!("{} not found: {}", a.bin, a.install_hint)),
+        };
+        found.map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))
     }
 
     fn scrub(&self, extra: &[String]) -> Vec<String> {
@@ -238,7 +251,12 @@ impl Provider for AcpProvider {
         };
         let bin = match self.locate() {
             Ok(b) => b,
-            Err(error) => return ProviderStatus { error, ..st },
+            Err(e) => {
+                return ProviderStatus {
+                    error: e.message,
+                    ..st
+                };
+            }
         };
         st.installed = true;
         st.path = bin.to_string_lossy().into_owned();
@@ -267,7 +285,7 @@ impl Provider for AcpProvider {
             return Ok(m.clone());
         }
         let unavailable = |e: String| ProviderError::new(ErrorKind::Unavailable, e);
-        let bin = self.locate().map_err(unavailable)?;
+        let bin = self.locate()?;
         let p = self.probe(&bin).await.map_err(unavailable)?;
         p.session
             .map(|info| info.choices(&self.cfg.agent))
@@ -299,7 +317,7 @@ impl Provider for AcpProvider {
         CAPS.check(&req, self.label())?;
         let a = &self.cfg.agent;
         let unavailable = |e: String| ProviderError::new(ErrorKind::Unavailable, e);
-        let bin = self.locate().map_err(unavailable)?;
+        let bin = self.locate()?;
         let launch = launch::Launch::new(
             a,
             &bin,

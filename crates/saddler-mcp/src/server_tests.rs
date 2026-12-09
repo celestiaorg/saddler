@@ -694,8 +694,7 @@ async fn start_reports_bind_failure_and_close_is_idempotent() {
     let b = Server::new().with_addr(taken.clone());
     let err = b.start().await.unwrap_err();
     assert!(
-        err.0
-            .starts_with(&format!("mcp listen: listen tcp {taken}: bind: ")),
+        matches!(&err, ServerError::Bind { addr, .. } if *addr == taken),
         "{err}"
     );
     assert_eq!(b.port(), 0);

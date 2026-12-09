@@ -811,6 +811,7 @@ async fn ping(answer: (u16, &'static str, String)) -> Result<(), String> {
     })
     .ping("gpt-5")
     .await
+    .map_err(|e| e.to_string())
 }
 
 #[tokio::test]
@@ -848,7 +849,10 @@ async fn client_ping_cases() {
     .await
     .unwrap();
     let c = Client::new(&Config::default());
-    assert_eq!(c.ping(" ").await.unwrap_err(), "model is required");
+    assert_eq!(
+        c.ping(" ").await.unwrap_err().to_string(),
+        "model is required"
+    );
 }
 
 #[test]

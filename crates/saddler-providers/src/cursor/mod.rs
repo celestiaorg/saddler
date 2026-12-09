@@ -62,10 +62,25 @@ pub(crate) use tools::cursor_tool_result_text;
 
 /// Installs and patches the pinned bridge into `<install_dir>/cursor-bridge`
 /// without a provider.
+///
+/// # Errors
+///
+/// [`saddler_core::ErrorKind::Canceled`] when `cancel` fires, else
+/// [`saddler_core::ErrorKind::Failed`] with the step that failed.
 pub async fn install(
     install_dir: &std::path::Path,
     cancel: &tokio_util::sync::CancellationToken,
     progress: &(dyn Fn(InstallProgress) + Send + Sync),
-) -> Result<std::path::PathBuf, String> {
-    install::install(install_dir, cancel, progress).await
+) -> Result<std::path::PathBuf, saddler_core::ProviderError> {
+    use saddler_core::{ErrorKind, ProviderError};
+    install::install(install_dir, cancel, progress)
+        .await
+        .map_err(|e| {
+            let kind = if cancel.is_cancelled() {
+                ErrorKind::Canceled
+            } else {
+                ErrorKind::Failed
+            };
+            ProviderError::new(kind, e)
+        })
 }

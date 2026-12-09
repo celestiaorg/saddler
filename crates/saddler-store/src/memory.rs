@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use saddler_core::{ContentBlock, Message};
+use saddler_core::{ContentBlock, Message, MessageId, SessionId};
 use serde_json::Value;
 
 use crate::{
@@ -18,10 +18,10 @@ pub struct MemoryStore(Mutex<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    sessions: HashMap<String, Session>,
+    sessions: HashMap<SessionId, Session>,
     /// Session id → message ids; the position is the message's index.
-    order: HashMap<String, Vec<String>>,
-    messages: HashMap<String, Message>,
+    order: HashMap<SessionId, Vec<MessageId>>,
+    messages: HashMap<MessageId, Message>,
 }
 
 impl Inner {
@@ -83,7 +83,7 @@ impl SessionStore for MemoryStore {
         Ok(s)
     }
 
-    async fn get_session(&self, id: &str) -> Result<Option<Session>> {
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>> {
         Ok(self.lock().sessions.get(id).cloned())
     }
 
@@ -99,20 +99,20 @@ impl SessionStore for MemoryStore {
         Ok(out)
     }
 
-    async fn set_provider_ref(&self, id: &str, r: Option<&str>) -> Result<()> {
+    async fn set_provider_ref(&self, id: &SessionId, r: Option<&str>) -> Result<()> {
         self.lock()
             .touch(id, |s| s.provider_ref = r.map(str::to_owned))
     }
 
-    async fn set_status(&self, id: &str, status: SessionStatus) -> Result<()> {
+    async fn set_status(&self, id: &SessionId, status: SessionStatus) -> Result<()> {
         self.lock().touch(id, |s| s.status = status)
     }
 
-    async fn patch_config(&self, id: &str, patch: &Value) -> Result<()> {
+    async fn patch_config(&self, id: &SessionId, patch: &Value) -> Result<()> {
         self.lock().touch(id, |s| merge_patch(&mut s.config, patch))
     }
 
-    async fn append_message(&self, session: &str, m: NewMessage) -> Result<Message> {
+    async fn append_message(&self, session: &SessionId, m: NewMessage) -> Result<Message> {
         let m = new_message(session, m);
         let mut g = self.lock();
         if g.messages.contains_key(&m.id) {
@@ -127,13 +127,13 @@ impl SessionStore for MemoryStore {
         Ok(m)
     }
 
-    async fn append_block(&self, message: &str, b: ContentBlock) -> Result<()> {
+    async fn append_block(&self, message: &MessageId, b: ContentBlock) -> Result<()> {
         let b = stamp(b, now_ms());
         self.lock().message(message)?.content.push(b);
         Ok(())
     }
 
-    async fn complete_message(&self, message: &str, c: Completion) -> Result<()> {
+    async fn complete_message(&self, message: &MessageId, c: Completion) -> Result<()> {
         let mut g = self.lock();
         let m = g.message(message)?;
         m.stream_status = c.status;
@@ -144,19 +144,19 @@ impl SessionStore for MemoryStore {
         Ok(())
     }
 
-    async fn transcript(&self, session: &str) -> Result<Vec<Message>> {
+    async fn transcript(&self, session: &SessionId) -> Result<Vec<Message>> {
         let g = self.lock();
         let ids = g
             .order
             .get(session)
-            .ok_or_else(|| StoreError::NotFound("session", session.to_owned()))?;
+            .ok_or_else(|| StoreError::NotFound("session", session.to_string()))?;
         Ok(ids
             .iter()
             .filter_map(|id| g.messages.get(id).cloned())
             .collect())
     }
 
-    async fn truncate_after(&self, session: &str, message: &str) -> Result<()> {
+    async fn truncate_after(&self, session: &SessionId, message: &MessageId) -> Result<()> {
         let mut g = self.lock();
         let at = g.position(session, message)?;
         if let Some(ids) = g.order.get_mut(session) {
@@ -166,7 +166,12 @@ impl SessionStore for MemoryStore {
         Ok(())
     }
 
-    async fn fork(&self, session: &str, at_message: &str, into: NewSession) -> Result<Session> {
+    async fn fork(
+        &self,
+        session: &SessionId,
+        at_message: &MessageId,
+        into: NewSession,
+    ) -> Result<Session> {
         let s = new_session(into, Some((session, at_message)))?;
         let mut g = self.lock();
         let at = g.position(session, at_message)?;
@@ -179,7 +184,7 @@ impl SessionStore for MemoryStore {
         Ok(s)
     }
 
-    async fn delete_session(&self, id: &str) -> Result<()> {
+    async fn delete_session(&self, id: &SessionId) -> Result<()> {
         let mut g = self.lock();
         g.sessions.remove(id);
         g.order.remove(id);

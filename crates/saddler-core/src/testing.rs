@@ -85,18 +85,21 @@ impl ScriptedProvider {
     }
 
     /// `cwd`-relative path → contents, written before the script replays.
+    #[must_use]
     pub fn with_edits(mut self, edits: impl IntoIterator<Item = (String, String)>) -> Self {
         self.edits.extend(edits);
         self
     }
 
     /// Called once at the start of every turn with the request.
+    #[must_use]
     pub fn on_run(mut self, f: impl Fn(&TurnRequest) + Send + Sync + 'static) -> Self {
         self.on_run = Some(Arc::new(f));
         self
     }
 
     /// Delegates everything but `run_turn` to `provider`.
+    #[must_use]
     pub fn imitating(mut self, provider: Arc<dyn Provider>) -> Self {
         self.imitate = Some(provider);
         self

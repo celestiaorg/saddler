@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::event::TokenUsage;
+use crate::id::{MessageId, SessionId};
 use crate::json::{is_false, is_zero, null_default};
 
 // Content-block types. The set is OPEN: a stored type a reader doesn't
@@ -108,10 +109,10 @@ impl StreamStatus {
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
     /// A UUIDv7 minted by the store unless the writer chose one.
-    pub id: String,
+    pub id: MessageId,
     /// The session that first wrote this message (differs from the reader's
     /// session for messages shared through a fork).
-    pub origin_session_id: String,
+    pub origin_session_id: SessionId,
     /// Who the message is from.
     pub role: Role,
     /// The model that wrote an assistant message; empty on user messages.
@@ -515,6 +516,7 @@ impl ContentBlock {
     /// can be reconstructed without a schema migration. The payload
     /// is re-encoded with sorted keys. Blank parents and payloads that are
     /// not JSON objects are left unchanged.
+    #[must_use]
     pub fn with_parent(mut self, parent: &str) -> Self {
         let parent = parent.trim();
         if parent.is_empty() || self.content_json.is_empty() {

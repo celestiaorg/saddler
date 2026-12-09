@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use saddler_core::{ContentBlock, Message, Role, StreamStatus, TokenUsage};
+use saddler_core::{ContentBlock, Message, MessageId, Role, SessionId, StreamStatus, TokenUsage};
 use serde_json::Value;
 
 use crate::{
@@ -100,6 +100,11 @@ impl SqliteStore {
     /// Wraps `conn` and applies pending migrations. `prefix` (ASCII
     /// alphanumerics and `_`) is prepended to every table, index and trigger
     /// name.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`] for a bad `prefix`, [`StoreError::Backend`]
+    /// when a migration fails.
     pub async fn open(conn: Arc<Mutex<Connection>>, prefix: &str) -> Result<Self> {
         if !prefix
             .chars()
@@ -172,12 +177,12 @@ fn migrate(c: &Transaction<'_>, p: &str) -> Result<()> {
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
-        id: r.get(0)?,
+        id: r.get::<_, String>(0)?.into(),
         scope: r.get(1)?,
         provider: r.get(2)?,
         provider_ref: r.get(3)?,
-        parent_session_id: r.get(4)?,
-        fork_message_id: r.get(5)?,
+        parent_session_id: r.get::<_, Option<String>>(4)?.map(Into::into),
+        fork_message_id: r.get::<_, Option<String>>(5)?.map(Into::into),
         status: SessionStatus::parse(&r.get::<_, String>(6)?).unwrap_or_default(),
         config: r.get(7)?,
         created_at: r.get(8)?,
@@ -187,8 +192,8 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
 
 fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
-        id: r.get(0)?,
-        origin_session_id: r.get(1)?,
+        id: r.get::<_, String>(0)?.into(),
+        origin_session_id: r.get::<_, String>(1)?.into(),
         role: Role::parse(&r.get::<_, String>(2)?).unwrap_or_default(),
         model: r.get(3)?,
         provider: r.get(4)?,
@@ -218,12 +223,12 @@ fn insert_session(c: &Transaction<'_>, p: &str, s: &Session) -> Result<()> {
     c.execute(
         &q(p, &format!("INSERT INTO {{p}}session ({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")),
         params![
-            s.id,
+            s.id.as_str(),
             s.scope,
             s.provider,
             s.provider_ref,
-            s.parent_session_id,
-            s.fork_message_id,
+            s.parent_session_id.as_deref(),
+            s.fork_message_id.as_deref(),
             s.status.as_str(),
             s.config,
             s.created_at,
@@ -261,7 +266,7 @@ fn update_session(
         params![id, v, now_ms()],
     )?;
     if n == 0 {
-        return Err(StoreError::NotFound("session", id.to_owned()));
+        return Err(StoreError::NotFound("session", id.to_string()));
     }
     Ok(())
 }
@@ -276,7 +281,7 @@ fn message_idx(c: &Transaction<'_>, p: &str, session: &str, message: &str) -> Re
         |r| r.get(0),
     )
     .optional()?
-    .ok_or_else(|| StoreError::NotFound("message", message.to_owned()))
+    .ok_or_else(|| StoreError::NotFound("message", message.to_string()))
 }
 
 fn insert_block(c: &Transaction<'_>, p: &str, message: &str, b: &ContentBlock) -> Result<()> {
@@ -303,8 +308,8 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        let id = id.to_owned();
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>> {
+        let id = id.to_string();
         self.call(move |c, p| get_session(c, p, &id)).await
     }
 
@@ -323,20 +328,20 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn set_provider_ref(&self, id: &str, r: Option<&str>) -> Result<()> {
-        let (id, r) = (id.to_owned(), r.map(str::to_owned));
+    async fn set_provider_ref(&self, id: &SessionId, r: Option<&str>) -> Result<()> {
+        let (id, r) = (id.to_string(), r.map(str::to_owned));
         self.call(move |c, p| update_session(c, p, &id, "provider_session_ref", r))
             .await
     }
 
-    async fn set_status(&self, id: &str, status: SessionStatus) -> Result<()> {
-        let id = id.to_owned();
+    async fn set_status(&self, id: &SessionId, status: SessionStatus) -> Result<()> {
+        let id = id.to_string();
         self.call(move |c, p| update_session(c, p, &id, "status", status.as_str()))
             .await
     }
 
-    async fn patch_config(&self, id: &str, patch: &Value) -> Result<()> {
-        let (id, patch) = (id.to_owned(), patch.clone());
+    async fn patch_config(&self, id: &SessionId, patch: &Value) -> Result<()> {
+        let (id, patch) = (id.to_string(), patch.clone());
         self.call(move |c, p| {
             let mut s = get_session(c, p, &id)?
                 .ok_or_else(|| StoreError::NotFound("session", id.clone()))?;
@@ -346,7 +351,7 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn append_message(&self, session: &str, m: NewMessage) -> Result<Message> {
+    async fn append_message(&self, session: &SessionId, m: NewMessage) -> Result<Message> {
         let m = new_message(session, m);
         self.call(move |c, p| {
             update_session(c, p, &m.origin_session_id, "updated_at", now_ms())?;
@@ -357,8 +362,8 @@ impl SessionStore for SqliteStore {
                      stream_status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 ),
                 params![
-                    m.id,
-                    m.origin_session_id,
+                    m.id.as_str(),
+                    m.origin_session_id.as_str(),
                     m.role.as_str(),
                     m.model,
                     m.provider,
@@ -373,7 +378,7 @@ impl SessionStore for SqliteStore {
                      SELECT ?1, ?2, COALESCE(MAX(idx) + 1, 0)
                      FROM {p}session_message WHERE session_id = ?1",
                 ),
-                [&m.origin_session_id, &m.id],
+                [m.origin_session_id.as_str(), m.id.as_str()],
             )?;
             for b in &m.content {
                 insert_block(c, p, &m.id, b)?;
@@ -383,8 +388,8 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn append_block(&self, message: &str, b: ContentBlock) -> Result<()> {
-        let (message, b) = (message.to_owned(), stamp(b, now_ms()));
+    async fn append_block(&self, message: &MessageId, b: ContentBlock) -> Result<()> {
+        let (message, b) = (message.to_string(), stamp(b, now_ms()));
         self.call(move |c, p| {
             let exists = c
                 .query_row(
@@ -401,8 +406,8 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn complete_message(&self, message: &str, done: Completion) -> Result<()> {
-        let message = message.to_owned();
+    async fn complete_message(&self, message: &MessageId, done: Completion) -> Result<()> {
+        let message = message.to_string();
         self.call(move |c, p| {
             let n = c.execute(
                 &q(
@@ -437,8 +442,8 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn transcript(&self, session: &str) -> Result<Vec<Message>> {
-        let session = session.to_owned();
+    async fn transcript(&self, session: &SessionId) -> Result<Vec<Message>> {
+        let session = session.to_string();
         self.call(move |c, p| {
             if get_session(c, p, &session)?.is_none() {
                 return Err(StoreError::NotFound("session", session));
@@ -477,7 +482,7 @@ impl SessionStore for SqliteStore {
             let mut i = 0;
             for row in blocks {
                 let (mid, b) = row?;
-                while msgs[i].id != mid {
+                while msgs[i].id.as_str() != mid {
                     i += 1;
                 }
                 msgs[i].content.push(b);
@@ -487,8 +492,8 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn truncate_after(&self, session: &str, message: &str) -> Result<()> {
-        let (session, message) = (session.to_owned(), message.to_owned());
+    async fn truncate_after(&self, session: &SessionId, message: &MessageId) -> Result<()> {
+        let (session, message) = (session.to_string(), message.to_string());
         self.call(move |c, p| {
             let at = message_idx(c, p, &session, &message)?;
             c.execute(
@@ -503,8 +508,13 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn fork(&self, session: &str, at_message: &str, into: NewSession) -> Result<Session> {
-        let (session, at_message) = (session.to_owned(), at_message.to_owned());
+    async fn fork(
+        &self,
+        session: &SessionId,
+        at_message: &MessageId,
+        into: NewSession,
+    ) -> Result<Session> {
+        let (session, at_message) = (session.to_string(), at_message.to_string());
         let s = new_session(into, Some((&session, &at_message)))?;
         self.call(move |c, p| {
             let at = message_idx(c, p, &session, &at_message)?;
@@ -516,15 +526,15 @@ impl SessionStore for SqliteStore {
                      SELECT ?1, message_id, idx FROM {p}session_message
                      WHERE session_id = ?2 AND idx <= ?3",
                 ),
-                params![s.id, session, at],
+                params![s.id.as_str(), session, at],
             )?;
             Ok(s)
         })
         .await
     }
 
-    async fn delete_session(&self, id: &str) -> Result<()> {
-        let id = id.to_owned();
+    async fn delete_session(&self, id: &SessionId) -> Result<()> {
+        let id = id.to_string();
         self.call(move |c, p| {
             c.execute(
                 &q(p, "DELETE FROM {p}session_message WHERE session_id = ?1"),

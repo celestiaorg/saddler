@@ -93,7 +93,7 @@ fn normalize(ev: &AgentEvent) -> Value {
             "kind": kind, "from": from_model, "to": to_model, "retracted": retracted_uuids, "uuid": uuid,
         }),
         AgentEvent::TurnEnd(r) => json!({"kind": kind, "result": result(r)}),
-        AgentEvent::User { .. } | AgentEvent::PlanProposal { .. } => {
+        _ => {
             panic!("the Claude parser never emits {kind}")
         }
     }

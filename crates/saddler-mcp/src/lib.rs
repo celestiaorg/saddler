@@ -62,8 +62,6 @@
 //! # }
 //! ```
 
-#![warn(missing_docs)]
-
 mod config;
 mod json;
 mod protocol;

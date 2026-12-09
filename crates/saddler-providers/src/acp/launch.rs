@@ -38,7 +38,7 @@ impl Launch {
         let mut l = Self {
             bin: bin.into(),
             args: agent.args.clone(),
-            env: Vec::new(),
+            env: agent.env.clone(),
             scrub,
             own_dir: None,
         };
@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_launches_plain() {
+    fn grok_launches_without_foreign_skills() {
         let grok = builtin_agent("grok").unwrap();
         let l = Launch::new(
             &grok,
@@ -215,7 +215,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.args, ["agent", "stdio"]);
-        assert!(l.env.is_empty());
+        let env: Vec<_> = l.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(
+            env,
+            [
+                "GROK_CLAUDE_SKILLS_ENABLED=0",
+                "GROK_CURSOR_SKILLS_ENABLED=0"
+            ]
+        );
         assert_eq!(l.scrub, ["SECRET"]);
     }
 }

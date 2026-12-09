@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use saddler_core::{
     AgentEvent, ContentBlock, ContextUsageTracker, EventSink, Message, OutputSchema, Provider,
-    Role, StreamStatus, TokenUsage, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext,
-    TurnRequest,
+    Role, SessionId, StreamStatus, TokenUsage, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec,
+    TurnContext, TurnRequest,
 };
 use saddler_store::memory::MemoryStore;
 use saddler_store::{NewMessage, NewSession, Recorder, Session, SessionStatus, SessionStore};
@@ -39,7 +39,7 @@ struct Stored {
     session: Session,
 }
 
-async fn open() -> (Arc<MemoryStore>, String) {
+async fn open() -> (Arc<MemoryStore>, SessionId) {
     let store = Arc::new(MemoryStore::new());
     let s = store
         .create_session(NewSession {
@@ -63,7 +63,7 @@ async fn open() -> (Arc<MemoryStore>, String) {
     (store, s.id)
 }
 
-async fn close(store: Arc<MemoryStore>, id: &str, rec: &Recorder) -> Stored {
+async fn close(store: Arc<MemoryStore>, id: &SessionId, rec: &Recorder) -> Stored {
     rec.finish().await.unwrap();
     let session = store.get_session(id).await.unwrap().unwrap();
     assert_eq!(session.status, SessionStatus::Idle);

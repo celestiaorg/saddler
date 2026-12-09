@@ -676,7 +676,7 @@ async fn list_models_sends_auth_and_parses() {
         .list_models()
         .await
         .unwrap_err();
-    assert_eq!(err, "401 Unauthorized: bad key");
+    assert_eq!(err.to_string(), "401 Unauthorized: bad key");
 }
 
 #[tokio::test]
@@ -719,7 +719,7 @@ async fn chat_ping(answer: (u16, &'static str, String)) -> Result<(), String> {
     let s = seen.lock()[0].clone();
     assert_eq!(s.path, "/v1/chat/completions");
     assert_eq!(body(&s)["max_completion_tokens"], 16);
-    r
+    r.map_err(|e| e.to_string())
 }
 
 #[tokio::test]
