@@ -50,12 +50,7 @@ impl Agent {
                     tries += 1;
                     tokio::time::sleep(LOCKED_BACKOFF * tries).await;
                 }
-                r => {
-                    if r.is_err() {
-                        launch.remove_scratch();
-                    }
-                    return r;
-                }
+                r => return r,
             }
         }
     }
@@ -173,7 +168,7 @@ impl Agent {
         }
     }
 
-    /// Closes the agent and removes the launch's scratch dir. With `forget`,
+    /// Closes the agent. With `forget`,
     /// first deletes that session (one this process opened) as
     /// [`AcpAgent::ephemeral`] says; a failed delete is only logged.
     pub async fn finish(&self, def: &AcpAgent, launch: &Launch, cwd: &Path, forget: Option<&str>) {
@@ -212,7 +207,6 @@ impl Agent {
                 Err(_) => tracing::warn!("{} {args:?} {sid}: timed out", def.label),
             }
         }
-        launch.remove_scratch();
     }
 }
 

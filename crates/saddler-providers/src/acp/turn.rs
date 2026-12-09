@@ -61,10 +61,7 @@ pub async fn run(
     let a = tokio::select! {
         a = Agent::start(launch, &req.cwd) => a
             .map_err(|e| fail(&cx.cancel, format!("{}: {e}", def.label)))?,
-        () = cx.cancel.cancelled() => {
-            launch.remove_scratch();
-            return Err(ProviderError::canceled());
-        }
+        () = cx.cancel.cancelled() => return Err(ProviderError::canceled()),
     };
     let mut opened = None;
     let res = drive(

@@ -537,8 +537,8 @@ while next; do :; done
     );
 }
 
-/// Grok deletes over ACP, OpenCode through its CLI, Antigravity drops a
-/// scratch data dir; a resumed session is never deleted.
+/// Grok deletes over ACP, OpenCode through its CLI, Antigravity keeps the
+/// session; a resumed session is never deleted.
 #[tokio::test]
 async fn ephemeral_turns_delete_the_session_they_opened() {
     let turn = r#"next; reply "$(id_of "$line")" '{"sessionId":"s1"}'
@@ -610,7 +610,8 @@ while next; do :; done
 
     let dir = tempfile::tempdir().unwrap();
     let body = format!(
-        "printf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$2/$4/conversations\"\n{turn}",
+        "printf '%s\n' \"$@\" > '{}'
+{turn}",
         dir.path().join("argv").display()
     );
     let p = fake_as("antigravity", dir.path(), CAPS, &body);
@@ -618,10 +619,8 @@ while next; do :; done
         .await
         .unwrap();
     let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
-    let argv: Vec<&str> = argv.lines().collect();
-    assert_eq!(argv[2], "--app-data-dir", "{argv:?}");
-    assert!(!std::path::Path::new(argv[1]).join(argv[3]).exists());
-    assert!(std::path::Path::new(argv[1]).join("config").is_dir());
+    assert!(!argv.contains("--app-data-dir"), "{argv}");
+    assert!(find(&logged(dir.path()), "delete").is_empty());
 }
 
 #[tokio::test]
@@ -1031,11 +1030,6 @@ async fn live_ephemeral(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
 #[tokio::test]
 async fn opencode_live_ephemeral() {
     live_ephemeral("opencode", |_| "opencode/big-pickle".into()).await;
-}
-
-#[tokio::test]
-async fn antigravity_live_ephemeral() {
-    live_ephemeral("antigravity", first_model).await;
 }
 
 #[tokio::test]

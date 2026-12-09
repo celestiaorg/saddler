@@ -292,8 +292,9 @@ user message of each agent. It has no permission prompts either:
   the agent's history, so `ephemeral: true` deletes the session the turn
   opened, as `agent.ephemeral` (`AcpEphemeral`) says: Grok with its
   `_x.ai/session/delete` request, OpenCode with `opencode session delete
-  <id>` after the agent exits, Antigravity by running with a throwaway
-  `--app-data-dir` inside its saddler-owned dir. An ephemeral turn that
+  <id>` after the agent exits. Antigravity has no way that keeps the
+  sign-in (a throwaway `--app-data-dir` lost it), so its one-off turns stay
+  in its history. An ephemeral turn that
   resumes a session continues it and deletes nothing. Model probes delete
   their session the same way. `AcpEphemeral::None` (the default for
   app-described agents) leaves `ephemeral` unhonored.

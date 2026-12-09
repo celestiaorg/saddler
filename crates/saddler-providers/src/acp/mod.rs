@@ -70,10 +70,6 @@ pub enum AcpEphemeral {
     /// `<bin> <args…> <session id>` in `cwd` after the agent exits, with
     /// the agent's environment (OpenCode: `session delete`).
     Command(Vec<String>),
-    /// A throwaway `--app-data-dir` inside the [`AcpToolBlock::GeminiDirHook`]
-    /// dir, removed after the turn (Antigravity). The sign-in is in the
-    /// system keychain, so it carries over.
-    AppDataDir,
 }
 
 /// How an agent's [`AcpAgent::blocked_tools`] are switched off. Nothing is
@@ -115,7 +111,8 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             blocked_tools: blocked(&["ask_question", "manage_task", "schedule"]),
             tool_block: AcpToolBlock::GeminiDirHook,
             env: Vec::new(),
-            ephemeral: AcpEphemeral::AppDataDir,
+            // A throwaway --app-data-dir lost the keychain sign-in in testing.
+            ephemeral: AcpEphemeral::None,
         },
         AcpAgent {
             id: s(PROVIDER_OPENCODE),
@@ -246,7 +243,7 @@ impl AcpProvider {
     async fn probe(&self, bin: &Path) -> Result<agent::Probe, String> {
         let dir = self.cache_dir();
         let a = &self.cfg.agent;
-        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask, true)?;
+        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask)?;
         let p = agent::probe(a, &launch, &dir).await?;
         if let Ok(info) = &p.session {
             *self.last_models.lock() = Some((Instant::now(), info.choices(a)));
@@ -356,7 +353,6 @@ impl Provider for AcpProvider {
             &self.cache_dir(),
             self.scrub(&req.env_scrub),
             req.permission_mode,
-            req.ephemeral && turn::resume_id(a, &req).is_none(),
         )
         .map_err(unavailable)?;
         turn::run(a, &launch, self.cfg.idle_timeout, req, cx).await
