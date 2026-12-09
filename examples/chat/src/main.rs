@@ -1,12 +1,16 @@
 //! An interactive chat with any provider, stored in SQLite and resumed
-//! across runs.
+//! across runs. `saddler_session::Sessions` runs the turns, so the chat can
+//! switch providers, fork and rewind without losing the conversation.
 //!
 //! ```text
 //! cargo run -p chat                  # Claude Code
 //! cargo run -p chat -- codex         # or opencode | antigravity | grok | cursor
 //! ```
 //!
-//! Commands: `/history`, `/new`, `/quit`. Ctrl-C cancels the running turn;
+//! Commands: `/history` (numbered messages), `/switch <provider>`,
+//! `/fork <n>` (continue in a new session that branches after message `n`),
+//! `/rewind <n>` (drop everything after message `n`), `/new`, `/quit`.
+//! Ctrl-C cancels the running turn;
 //! Ctrl-C at the prompt twice exits. The database (and Cursor's bridge and
 //! sign-in) live in `$CHAT_DIR`, default `<tmp>/saddler-chat`. Cursor uses
 //! `$CURSOR_API_KEY`, else a browser sign-in.
@@ -20,16 +24,17 @@ use std::sync::{Arc, PoisonError};
 use rusqlite::Connection;
 use saddler_core::permission::summary;
 use saddler_core::{
-    AgentEvent, Availability, ContentBlock, ErrorKind, EventSink, PermissionAbandoned,
-    PermissionAsker, PermissionDecision, PermissionMode, PermissionRequest, Provider, Role,
-    StreamStatus, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
+    AgentEvent, Availability, ErrorKind, PermissionAbandoned, PermissionAsker, PermissionDecision,
+    PermissionMode, PermissionRequest, Provider, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec,
+    TurnContext, TurnRequest,
 };
 use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
 use saddler_providers::claude::{ClaudeConfig, ClaudeProvider};
 use saddler_providers::codex::{CodexConfig, CodexProvider};
 use saddler_providers::cursor::{CursorConfig, CursorProvider};
+use saddler_session::Sessions;
 use saddler_store::sqlite::SqliteStore;
-use saddler_store::{NewMessage, NewSession, Recorder, Session, SessionStore};
+use saddler_store::{NewSession, Session, SessionStore};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -163,6 +168,8 @@ async fn cursor(dir: &Path) -> Result<CursorProvider, Box<dyn Error>> {
 /// Everything one turn needs besides the prompt.
 struct Chat {
     provider: Box<dyn Provider>,
+    dir: PathBuf,
+    sessions: Sessions,
     store: Arc<dyn SessionStore>,
     session: Session,
     mcp: saddler_mcp::Server,
@@ -186,19 +193,6 @@ impl Chat {
     /// Runs one turn; returns whether Ctrl-C cancelled it.
     async fn turn(&mut self, prompt: &str) -> Result<bool, Box<dyn Error>> {
         let p = &*self.provider;
-        let user = self
-            .store
-            .append_message(
-                &self.session.id,
-                NewMessage {
-                    role: Role::User,
-                    provider: p.id().into(),
-                    stream_status: StreamStatus::Complete,
-                    content: vec![ContentBlock::text(prompt)],
-                    ..Default::default()
-                },
-            )
-            .await?;
         let allowed = Some(vec![format!("mcp__{SERVER}__note")]);
         let (host_mcp, _reg) = self.mcp.register(
             SERVER,
@@ -206,26 +200,17 @@ impl Chat {
             allowed.clone(),
             Some(self.asker.clone()),
         );
-        let recorder = Arc::new(Recorder::new(
-            self.store.clone(),
-            &self.session.id,
-            p.id(),
-            "",
-        ));
-        let rec = recorder.clone();
         let streamed = AtomicBool::new(false);
         let sink = move |ev: AgentEvent| {
             if !ev.nested() {
                 show(&ev, &streamed);
             }
-            rec.emit(ev);
         };
 
         let cancel = CancellationToken::new();
         let mut cx = TurnContext::new(cancel.clone(), Arc::new(sink));
         // Claude asks through the MCP server; Codex and ACP agents call this.
         cx.permissions = Some(self.asker.clone());
-        let resume = self.session.provider_ref.clone().unwrap_or_default();
         let req = TurnRequest {
             prompt: prompt.into(),
             cwd: std::env::current_dir()?,
@@ -233,17 +218,11 @@ impl Chat {
             allowed_tools: allowed,
             permission_mode: PermissionMode::Ask,
             include_partials: true,
-            session_id: self.session.id.clone(),
-            user_message_id: user.id,
-            resume_session: if p.resume_handle_fits(&resume) {
-                resume
-            } else {
-                String::new()
-            },
             ..Default::default()
         };
 
-        let run = p.run_turn(req, cx);
+        // Records the turn and picks resume, transcript inject or app history.
+        let run = self.sessions.run_turn(&self.session.id, p, req, cx);
         tokio::pin!(run);
         let mut cancelled = false;
         let result = loop {
@@ -255,21 +234,6 @@ impl Chat {
                 }
             }
         };
-        match &result {
-            Ok(_) => recorder.finish().await?,
-            Err(_) => recorder.finish_failed().await?,
-        }
-
-        let r = match &result {
-            Ok(r) => r,
-            Err(e) => &e.partial,
-        };
-        if !r.session_id.is_empty() {
-            self.store
-                .set_provider_ref(&self.session.id, Some(&r.session_id))
-                .await?;
-            self.session.provider_ref = Some(r.session_id.clone());
-        }
         match result {
             Ok(r) if r.is_error => println!("\n  error: {}", r.text),
             Ok(_) => println!(),
@@ -285,11 +249,52 @@ impl Chat {
         Ok(cancelled)
     }
 
+    async fn switch(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
+        let next = provider(name, &self.dir).await?;
+        if let Availability::Unavailable(why) = next.availability() {
+            return Err(why.into());
+        }
+        std::mem::replace(&mut self.provider, next).shutdown().await;
+        println!("now on {}", self.provider.label());
+        Ok(())
+    }
+
+    /// The id of message `n` as `/history` numbers them.
+    async fn message_id(&self, n: &str) -> Result<String, Box<dyn Error>> {
+        let n: usize = n
+            .trim()
+            .parse()
+            .map_err(|_| "usage: /fork <n>, /rewind <n>")?;
+        let t = self.store.transcript(&self.session.id).await?;
+        Ok(t.get(n).ok_or(format!("no message {n}"))?.id.clone())
+    }
+
+    async fn fork(&mut self, n: &str) -> Result<(), Box<dyn Error>> {
+        let at = self.message_id(n).await?;
+        self.session = self.sessions.fork(&self.session.id, &at).await?;
+        println!("forked into {}", self.session.id);
+        Ok(())
+    }
+
+    async fn rewind(&mut self, n: &str) -> Result<(), Box<dyn Error>> {
+        let to = self.message_id(n).await?;
+        self.sessions.rewind(&self.session.id, &to).await?;
+        println!("rewound to message {}", n.trim());
+        Ok(())
+    }
+
     async fn history(&self) -> Result<(), Box<dyn Error>> {
-        for m in self.store.transcript(&self.session.id).await? {
+        for (n, m) in self
+            .store
+            .transcript(&self.session.id)
+            .await?
+            .iter()
+            .enumerate()
+        {
+            println!("[{n}] {} ({})", m.role.as_str(), m.provider);
             for b in &m.content {
                 if let Some(t) = b.as_text() {
-                    println!("{:>9}: {}", m.role.as_str(), t.text);
+                    println!("{:>9}  {}", "", t.text);
                 } else if let Some(u) = b.as_tool_use() {
                     println!("{:>9}  → {}", "", summary(&u.name, &u.input));
                 } else if let Some(r) = b.as_tool_result() {
@@ -353,16 +358,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let db: Db = Arc::new(std::sync::Mutex::new(conn));
     let store: Arc<dyn SessionStore> = Arc::new(SqliteStore::open(db.clone(), "saddler_").await?);
 
-    let last = store
-        .list_sessions(SCOPE)
-        .await?
-        .into_iter()
-        .rfind(|s| s.provider == provider.id());
+    let last = store.list_sessions(SCOPE).await?.pop();
     let mcp = saddler_mcp::Server::new();
     mcp.start().await?;
     let lines = stdin_lines();
     let mut chat = Chat {
         provider,
+        dir,
+        sessions: Sessions::new(store.clone()),
         store,
         session: Session::default(),
         mcp,
@@ -376,7 +379,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         None => chat.new_session().await?,
     }
-    println!("{} · /history /new /quit", chat.provider.label());
+    println!(
+        "{} · /history /switch <provider> /fork <n> /rewind <n> /new /quit",
+        chat.provider.label()
+    );
 
     // Set by any Ctrl-C; a Ctrl-C at the prompt while set exits.
     let mut armed = false;
@@ -405,6 +411,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 println!("new session {}", chat.session.id);
             }
             "/history" => chat.history().await?,
+            cmd if cmd.starts_with('/') => {
+                let (cmd, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+                let done = match cmd {
+                    "/switch" => chat.switch(arg.trim()).await,
+                    "/fork" => chat.fork(arg).await,
+                    "/rewind" => chat.rewind(arg).await,
+                    _ => Err(format!("unknown command {cmd}").into()),
+                };
+                if let Err(e) = done {
+                    println!("  {e}");
+                }
+            }
             prompt => armed = chat.turn(prompt).await?,
         }
     }

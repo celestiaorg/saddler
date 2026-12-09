@@ -1,6 +1,6 @@
 # saddler: shared agent SDK plan
 
-Name: `saddler` (a saddler makes harness and tack). Repo: `~/Development/celestiaorg/saddler`. Crates: `saddler-core`, `saddler-providers`, `saddler-mcp`, `saddler-store`.
+Name: `saddler` (a saddler makes harness and tack). Repo: `~/Development/celestiaorg/saddler`. Crates: `saddler-core`, `saddler-providers`, `saddler-mcp`, `saddler-store`, `saddler-session`.
 
 ## Scope
 
@@ -43,6 +43,7 @@ saddler-providers  claude, codex, cursor, acp, openai-compatible (one feature ea
 saddler-mcp        in-process HTTP MCP server, tool registry, allowlist/permission routing
 saddler-store      SessionStore trait, recorder, conformance tests
   features: sqlite (default), memory, jsonl
+saddler-session    Sessions: resume, provider switch, fork, rewind over core + store
 examples/minimal   one provider, one tool, memory store
 ```
 
@@ -166,6 +167,11 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 - [x] `Provider::release_cwd` (default no-op) to drop per-cwd processes and state; `shutdown` stops all bridges.
 - [x] The SDK patch (attribution, skills, summary deltas) is always applied to the PyPI-wheel install, with runtime switches `attribute_commits` / `attribute_prs` (default off) and `disable_skills`; `bridge_path` / `CURSOR_SDK_BRIDGE_BIN` bridges run as is.
 - [x] Unit, golden, runner, turn, pool, install, bridge and Connect tests against a fake bridge; opt-in live smoke; restriction case.
+
+### Phase 4c: sessions
+- [x] `saddler-session` (core + store only): `Sessions::{run_turn, fork, rewind}` decide resume vs transcript inject vs App history per turn; state in session `config` under `saddler` (owning provider id, pending native fork). No `SessionStore` trait change.
+- [x] Ported recur's fork preamble, compaction watermark, retry guard and `transcript_xml` with their tests; hermetic tests for resume, switch, App history, fork, rewind, compaction, retry, native fork and images.
+- [x] `examples/chat`: `/switch`, `/fork`, `/rewind`.
 
 ### Phase 5: example + docs
 - [x] `examples/minimal`: one turn with a real harness, one custom tool, memory store, events printed.

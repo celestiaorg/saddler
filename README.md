@@ -23,18 +23,20 @@ front page has a compiling example.
 | `saddler-providers` | The harnesses: `claude`, `codex`, `cursor`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
 | `saddler-mcp` | An MCP server on 127.0.0.1 that serves an app's `ToolHost` to harnesses, with an allowlist for each turn and permission routing. |
 | `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite`, `jsonl` and `memory` engines, and a conformance suite. |
+| `saddler-session` | `Sessions`: turns on a stored session with resume, provider switching (the transcript carries over), fork and rewind. Also `transcript::transcript_xml`, the provider-neutral transcript replay. |
 
 ## Examples
 
 | Example | Shows | Run |
 |---|---|---|
 | [`minimal`](examples/minimal/src/main.rs) | One turn with a real harness, one MCP tool (`add`), the allowlist, events printed, the transcript recorded into a `MemoryStore`. | `cargo run -p minimal [-- codex \| opencode \| antigravity \| grok] [prompt]` |
-| [`chat`](examples/chat/src/main.rs) | A multi-turn terminal chat: SQLite in the app's own database, resume across runs, y/n permission prompts, Ctrl-C cancel, a `note` tool, Cursor install and browser sign-in. | `cargo run -p chat [-- codex \| cursor \| opencode \| antigravity \| grok]` |
+| [`chat`](examples/chat/src/main.rs) | A multi-turn terminal chat on `Sessions`: SQLite in the app's own database, resume across runs, `/switch` provider mid-chat, `/fork` and `/rewind`, y/n permission prompts, Ctrl-C cancel, a `note` tool, Cursor install and browser sign-in. | `cargo run -p chat [-- codex \| cursor \| opencode \| antigravity \| grok]` |
 | [`endpoint`](examples/endpoint/src/main.rs) | The compatible provider: `/v1/models` listing, an in-process tool, history rebuilt from the store each turn, structured output. | `cargo run -p endpoint` (LM Studio on `localhost:1234`) |
 
 `chat` keeps its database (and Cursor's bridge and sign-in) in `$CHAT_DIR`,
 default `<tmp>/saddler-chat`; Cursor uses `$CURSOR_API_KEY` if set, else a
-browser sign-in. Commands: `/history`, `/new`, `/quit`. `endpoint` reads
+browser sign-in. Commands: `/history` (numbered messages),
+`/switch <provider>`, `/fork <n>`, `/rewind <n>`, `/new`, `/quit`. `endpoint` reads
 `SADDLER_BASE_URL`, `SADDLER_API_KEY`, `SADDLER_MODEL` and `SADDLER_API`
 (`chat`, the default, or `responses`):
 
@@ -98,8 +100,9 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   Anything not on the list follows `permission_mode` (see
   [Permissions](#permissions)).
 - **History.** Claude, Codex, Cursor and ACP keep the conversation
-  themselves; `compatible` rebuilds input from the stored transcript. See
-  [Resume and fork](#resume-and-fork).
+  themselves; `compatible` rebuilds input from the stored transcript.
+  `saddler_session::Sessions` handles both, plus provider switches, forks
+  and rewinds. See [Sessions](#sessions).
 - **Pooled processes.** Cursor keeps one bridge process per working
   directory. Call `provider.release_cwd(dir)` before deleting a directory and
   `provider.shutdown()` on exit. The other harnesses spawn per turn.
@@ -537,8 +540,123 @@ async fn run_until_ctrl_c(
 }
 ```
 
+### Sessions
+
+`saddler_session::Sessions` runs turns on a stored session and works out
+how the provider gets the conversation so far. Use it unless the app needs
+its own turn plumbing ([Resume and fork](#resume-and-fork) shows the
+pieces it uses).
+
+```rust
+use std::sync::Arc;
+
+use saddler_core::{AgentEvent, Provider, ProviderError, TurnContext, TurnRequest, TurnResult};
+use saddler_session::Sessions;
+use tokio_util::sync::CancellationToken;
+
+async fn send(
+    sessions: &Sessions,
+    session: &str,
+    provider: &dyn Provider,
+    prompt: &str,
+) -> Result<TurnResult, ProviderError> {
+    let sink = |ev: AgentEvent| {
+        if let AgentEvent::TextDelta { text, .. } = ev {
+            print!("{text}");
+        }
+    };
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(sink));
+    let req = TurnRequest {
+        prompt: prompt.into(),
+        cwd: std::env::current_dir().unwrap_or_default(),
+        include_partials: true,
+        ..Default::default()
+    };
+    sessions.run_turn(session, provider, req, cx).await
+}
+```
+
+`run_turn` writes the user row (text and `image` blocks through
+`attach::user_content_blocks`), records the turn's events with a `Recorder`
+(the app's sink still sees every event), and stores the provider's new
+handle as the session's `provider_ref`, noting which provider owns it. It
+sets `session_id`, `user_message_id`, `resume_session` and `fork_session`
+on the request; set everything else (tools, permissions, model) as usual.
+Run one turn per session at a time.
+
+**Resume.** When the stored handle came from this provider and
+`resume_handle_fits` accepts it, the turn resumes it.
+
+**Switching providers.** Run the next turn with a different provider; there
+is no switch call. A provider that keeps its own history
+(`HistoryMode::Native`) but does not own the stored handle gets the stored
+transcript as a preamble in front of the prompt, sent on stdin:
+
+```text
+This chat was forked from an earlier conversation. Continue from the <transcript> below. Do not re-greet; pick up where it left off.
+
+<transcript>
+<message role="user">
+<text>My cat is named Miso.</text>
+</message>
+...
+</transcript>
+
+What is my cat's name?
+```
+
+The transcript keeps text, tool calls and their results (tool bodies
+clipped to 8 KiB) and drops thinking. After a finished compaction with a
+summary it starts at that summary. Images appear as
+`<image name mime path/>` references; set
+`Sessions::new(store).with_image_root(dir)` to the directory the app keeps
+them in (the compatible provider's `data_dir`) so relative paths resolve.
+Image bytes are not sent again. The stored user row holds only the prompt.
+From then on the new provider resumes its own handle. Switching back
+resumes the first provider's handle only if no other provider has stored a
+handle since and it still fits; otherwise it injects too. `HistoryMode::App`
+providers (compatible) get `cx.history = StoreHistory` and rebuild input
+from the transcript themselves, so they never get a preamble.
+
+**Fork and rewind.**
+
+```rust
+use saddler_session::Sessions;
+
+async fn branch(sessions: &Sessions, session: &str) -> saddler_store::Result<String> {
+    let t = sessions.store().transcript(session).await?;
+    // Keep the first exchange in a new session and continue there.
+    let fork = sessions.fork(session, &t[1].id).await?;
+    // Drop the last exchange from the original.
+    if t.len() > 2 {
+        sessions.rewind(session, &t[t.len() - 3].id).await?;
+    }
+    Ok(fork.id)
+}
+```
+
+- `fork(session, at_message)` makes a new session that shares the messages
+  up to and including `at_message` (`SessionStore::fork`); app `config`
+  fields are copied. Its first turn injects that prefix. The parent keeps
+  its handle and resumes as before. A fork at the latest message of a
+  parent with a handle uses the provider's own fork instead
+  (`caps().native_fork`, Claude): the first turn resumes the parent's handle
+  with `fork_session`, as long as the same provider runs it and the parent
+  has not moved on.
+- `rewind(session, to_message)` drops every message after `to_message` and
+  the provider handle, so the next turn injects the rest.
+- **Retry.** Set `user_message_id` to your own id on the first attempt and
+  pass the same request again to retry: a row with that id is reused and
+  anything after it dropped, so the transcript and the preamble do not
+  repeat the prompt. A prompt that already starts with the preamble is not
+  wrapped again.
+
+Its state lives in the session `config` under the `saddler` key (the owning
+provider id, a pending native fork); leave that key alone.
+
 ### Resume and fork
 
+The pieces `Sessions` uses, for apps that run turns themselves.
 `caps().history` says who keeps the conversation.
 
 **Native** (Claude, Codex, Cursor, ACP): the harness keeps it. Store

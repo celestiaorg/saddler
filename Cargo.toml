@@ -15,6 +15,7 @@ saddler-core = { path = "crates/saddler-core" }
 saddler-providers = { path = "crates/saddler-providers" }
 saddler-mcp = { path = "crates/saddler-mcp" }
 saddler-store = { path = "crates/saddler-store" }
+saddler-session = { path = "crates/saddler-session" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,6 @@
 [package]
 name = "chat"
-description = "An interactive terminal chat with any provider, persisted to SQLite and resumed across runs."
+description = "An interactive terminal chat with any provider: persisted to SQLite, resumed across runs, with provider switching, fork and rewind."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ publish = false
 saddler-core.workspace = true
 saddler-mcp.workspace = true
 saddler-providers = { workspace = true, default-features = false, features = ["claude", "codex", "cursor", "acp"] }
+saddler-session.workspace = true
 saddler-store.workspace = true
 async-trait.workspace = true
 rusqlite.workspace = true

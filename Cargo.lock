@@ -134,6 +134,7 @@ dependencies = [
  "saddler-core",
  "saddler-mcp",
  "saddler-providers",
+ "saddler-session",
  "saddler-store",
  "serde_json",
  "tokio",
@@ -1316,6 +1317,7 @@ dependencies = [
  "saddler-core",
  "saddler-mcp",
  "saddler-providers",
+ "saddler-session",
  "saddler-store",
  "serde",
  "serde_json",
@@ -1328,6 +1330,19 @@ dependencies = [
  "tracing",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "saddler-session"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "saddler-core",
+ "saddler-store",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
