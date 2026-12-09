@@ -11,14 +11,13 @@ repository = "https://github.com/celestiaorg/saddler"
 readme = "README.md"
 keywords = ["agent", "llm", "claude", "codex", "mcp"]
 categories = ["api-bindings", "asynchronous"]
-publish = false
 
 [workspace.dependencies]
-saddler-core = { path = "crates/saddler-core" }
-saddler-providers = { path = "crates/saddler-providers" }
-saddler-mcp = { path = "crates/saddler-mcp" }
-saddler-store = { path = "crates/saddler-store" }
-saddler-session = { path = "crates/saddler-session" }
+saddler-core = { path = "crates/saddler-core", version = "0.1.0" }
+saddler-providers = { path = "crates/saddler-providers", version = "0.1.0" }
+saddler-mcp = { path = "crates/saddler-mcp", version = "0.1.0" }
+saddler-store = { path = "crates/saddler-store", version = "0.1.0" }
+saddler-session = { path = "crates/saddler-session", version = "0.1.0" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
