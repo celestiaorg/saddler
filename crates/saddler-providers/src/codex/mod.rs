@@ -103,7 +103,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     history: HistoryMode::Native,
     tool_transport: ToolTransport::Mcp,
     native_fork: false,
-    images: false,
+    images: true,
     can_disable_tools: true,
     max_turns: false,
     partials: true,

@@ -206,6 +206,15 @@ impl UserInput {
             ..Default::default()
         }
     }
+
+    /// An `image` item carrying the bytes as a `data:` URL.
+    pub fn image_data(mime: &str, base64: &str) -> Self {
+        Self {
+            typ: "image".into(),
+            url: format!("data:{mime};base64,{base64}"),
+            ..Default::default()
+        }
+    }
 }
 
 /// The turn's sandbox override. `network_access` is omitted when false so
