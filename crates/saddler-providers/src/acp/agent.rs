@@ -78,7 +78,7 @@ impl Agent {
         };
         let ring: Arc<Mutex<VecDeque<String>>> = Arc::default();
         let tail = Arc::clone(&ring);
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
                 let mut r = tail.lock();
@@ -119,9 +119,11 @@ impl Agent {
                 Ok(agent)
             }
             Err(e) => {
-                let e = with_tail(e, &agent.stderr_tail());
                 agent.close().await;
-                Err(e)
+                // The reader may still hold the agent's last lines (the
+                // retried `database is locked` among them).
+                let _ = tokio::time::timeout(KILL_GRACE, reader).await;
+                Err(with_tail(e, &agent.stderr_tail()))
             }
         }
     }
