@@ -285,7 +285,7 @@ fn wire_prompts_match_go() {
             ..Default::default()
         };
         assert_eq!(
-            r.wire_prompt(&req, row["standing"].as_bool().unwrap()),
+            r.wire_prompt(&req, &req.prompt, row["standing"].as_bool().unwrap()),
             s(&row["wire"]),
             "{row}"
         );

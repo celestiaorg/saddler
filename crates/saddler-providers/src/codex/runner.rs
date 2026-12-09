@@ -10,7 +10,7 @@
 //! | `turn_append_prompt` | user-text suffix every turn |
 //! | `images` | `image` items (`data:` URLs) after the text, in marker order; markers kept in the text |
 //! | `host_mcp`, `mcp_servers` | `-c mcp_servers…` overrides (nothing written to the cwd) |
-//! | `resume_session` | thread/resume, falling back to a new thread |
+//! | `resume_session` | thread/resume, falling back to a new thread that gets `resume_fallback_prompt` |
 //! | `ephemeral` | `ephemeral` thread (not persisted) |
 //! | steers | `turn/steer` (30 s each) |
 //! | cancel | `turn/interrupt` + process-group kill |
@@ -230,9 +230,10 @@ async fn drive(
 
 /// The `turn/start` user text. `system_prompt` is already
 /// `developerInstructions`, so it is never repeated here. `append_system_prompt` has no Codex flag, so it rides
-/// in-band on a fresh thread and on remounts, not on an ordinary resume.
+/// in-band on a fresh thread and on remounts, not on an ordinary resume. A
+/// failed resume sends [`TurnRequest::resume_fallback_prompt`].
 pub fn user_prompt(req: &TurnRequest, resumed: bool) -> String {
-    let prompt = join_append_prompt(&req.prompt, &req.turn_append_prompt);
+    let prompt = join_append_prompt(req.prompt_for(resumed), &req.turn_append_prompt);
     if !req.append_system_prompt.is_empty() && standing_in_user_prompt(req, resumed) {
         return join_append_prompt(&prompt, &req.append_system_prompt);
     }

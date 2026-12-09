@@ -16,6 +16,7 @@ use saddler_core::{
 };
 use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
 use saddler_providers::discover::find_binary;
+use saddler_session::preamble::PREAMBLE_LEAD;
 use tokio_util::sync::CancellationToken;
 
 #[path = "support/acp.rs"]
@@ -399,7 +400,7 @@ while next; do :; done
 }
 
 #[tokio::test]
-async fn load_drops_replay_and_failed_resume_starts_fresh() {
+async fn load_drops_replay_and_failed_load_starts_fresh_with_history() {
     let caps = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#;
     let dir = tempfile::tempdir().unwrap();
     let body = r#"next
@@ -438,14 +439,71 @@ while next; do :; done
         system_prompt: "Role.".into(),
         prompt: "go".into(),
         resume_session: "opencode:gone".into(),
+        resume_fallback_prompt: format!("{PREAMBLE_LEAD} <transcript>Ada</transcript> go"),
         cwd: dir.path().into(),
         ..Default::default()
     };
     let res = run(&p, req, cx(&EventRecorder::default())).await.unwrap();
     assert_eq!(res.session_id, "opencode:s2");
+    let prompt = find(&logged(dir.path()), "session/prompt");
     assert!(
-        find(&logged(dir.path()), "session/prompt").contains("<role-instructions>"),
-        "a failed resume re-attaches the role"
+        prompt.contains("<role-instructions>"),
+        "a failed load re-attaches the role"
+    );
+    assert!(
+        prompt.contains(&format!("{PREAMBLE_LEAD} <transcript>Ada</transcript> go")),
+        "a failed load sends the history: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn failed_resume_starts_fresh_with_history() {
+    let caps = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"no such session"}}\n' "$(id_of "$line")"
+next; reply "$(id_of "$line")" '{"sessionId":"s2"}'
+next; reply "$(id_of "$line")" '{"stopReason":"end_turn"}'
+while next; do :; done
+"#;
+    let p = fake(dir.path(), caps, body);
+    let fallback = format!("{PREAMBLE_LEAD} <transcript>Ada</transcript> go");
+    let req = TurnRequest {
+        prompt: "go".into(),
+        resume_session: "opencode:gone".into(),
+        resume_fallback_prompt: fallback.clone(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = run(&p, req, cx(&EventRecorder::default())).await.unwrap();
+    assert_eq!(res.session_id, "opencode:s2");
+    let log = logged(dir.path());
+    assert!(find(&log, "session/resume").contains(r#""sessionId":"gone""#));
+    assert!(
+        find(&log, "session/load").is_empty(),
+        "resume is the only try"
+    );
+    assert!(
+        find(&log, "session/prompt").contains(&format!(r#""text":"{fallback}""#)),
+        "{log:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; reply "$(id_of "$line")" '{}'
+next; reply "$(id_of "$line")" '{"stopReason":"end_turn"}'
+while next; do :; done
+"#;
+    let p = fake(dir.path(), caps, body);
+    let req = TurnRequest {
+        prompt: "go".into(),
+        resume_session: "opencode:s1".into(),
+        resume_fallback_prompt: fallback,
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    run(&p, req, cx(&EventRecorder::default())).await.unwrap();
+    assert!(
+        find(&logged(dir.path()), "session/prompt").contains(r#""text":"go""#),
+        "a live resume sends the bare prompt"
     );
 }
 

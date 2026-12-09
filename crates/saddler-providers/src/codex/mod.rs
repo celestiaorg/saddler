@@ -276,10 +276,11 @@ impl Provider for CodexProvider {
         runner::run(rc, req, cx).await
     }
 
-    /// Codex persists UUIDs; `agent-` ids belong to another harness.
+    /// Codex persists UUIDs; `agent-` ids belong to another harness. A
+    /// thread whose rollout is gone from `home` no longer fits either.
     fn resume_handle_fits(&self, handle: &str) -> bool {
         let h = handle.trim();
-        h.is_empty() || !h.starts_with("agent-")
+        h.is_empty() || (!h.starts_with("agent-") && rollout_kept(&self.cfg.home(), h))
     }
 
     fn display_tool(&self, name: &str, input: &str) -> ToolDisplay {
@@ -293,6 +294,26 @@ impl Provider for CodexProvider {
     async fn shutdown(&self) {
         self.logins.shutdown().await;
     }
+}
+
+/// Whether `home/sessions/<yyyy>/<mm>/<dd>/` holds `rollout-…-<id>.jsonl`
+/// (the Codex 0.170 layout). True when `sessions` is unreadable: only a
+/// confirmed miss drops a handle.
+fn rollout_kept(home: &std::path::Path, id: &str) -> bool {
+    fn find(dir: &std::path::Path, depth: u8, suffix: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|e| match depth {
+            0 => e.file_name().to_string_lossy().ends_with(suffix),
+            _ => find(&e.path(), depth - 1, suffix),
+        })
+    }
+    let sessions = home.join("sessions");
+    if id.contains(['/', '\\']) || std::fs::read_dir(&sessions).is_err() {
+        return true;
+    }
+    find(&sessions, 3, &format!("-{id}.jsonl"))
 }
 
 #[cfg(test)]
@@ -318,10 +339,27 @@ mod tests {
             (d.name.as_str(), d.input.as_str()),
             ("Bash", r#"{"command":"ls"}"#)
         );
-        assert!(p.resume_handle_fits("019a-uuid"));
-        assert!(!p.resume_handle_fits("agent-x"));
         assert_eq!(p.model_label("gpt-5.6-sol"), "GPT-5.6 Sol");
         assert_eq!(p.context_window("gpt-5.6-sol", &Flags::new()), 0);
         assert!(p.cached_models().is_empty());
+    }
+
+    #[test]
+    fn a_thread_without_a_rollout_does_not_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = CodexProvider::new(CodexConfig {
+            home: tmp.path().into(),
+            ..Default::default()
+        });
+        assert!(
+            p.resume_handle_fits("019a-uuid"),
+            "no sessions dir: unchecked"
+        );
+        assert!(!p.resume_handle_fits("agent-x"));
+        let day = tmp.path().join("sessions/2026/12/09");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-12-09T10-00-00-019a-kept.jsonl"), "").unwrap();
+        assert!(p.resume_handle_fits("019a-kept") && p.resume_handle_fits(""));
+        assert!(!p.resume_handle_fits("019a-gone"));
     }
 }

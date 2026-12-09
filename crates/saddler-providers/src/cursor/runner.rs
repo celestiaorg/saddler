@@ -137,7 +137,8 @@ impl CursorRunner {
 
         // Continue the session when asked; a resumed agent can be gone
         // (bridge restarted, state pruned), so fall back to a fresh one whose
-        // first message must carry the standing notes again.
+        // first message must carry the standing notes and the
+        // `resume_fallback_prompt` history again.
         let (created, resumed) = if req.resume_session.is_empty() {
             (cl.create_agent(cancel, &opts).await, false)
         } else {
@@ -260,7 +261,11 @@ impl CursorRunner {
         send: &SendCtl,
         steers: &SteerBuf,
     ) -> Result<TurnResult, RunFailure> {
-        let mut prompt = self.wire_prompt(req, standing_in_user_prompt(req, resumed));
+        let mut prompt = self.wire_prompt(
+            req,
+            req.prompt_for(resumed),
+            standing_in_user_prompt(req, resumed),
+        );
         let mut images = cursor_images(req);
         let mut follow_up = false;
         loop {
@@ -683,14 +688,20 @@ impl CursorRunner {
     #[cfg(test)]
     pub(crate) fn prompt(&self, req: &TurnRequest) -> String {
         let resumed = !req.resume_session.is_empty() && !req.refresh_standing;
-        self.wire_prompt(req, standing_in_user_prompt(req, resumed))
+        self.wire_prompt(req, &req.prompt, standing_in_user_prompt(req, resumed))
     }
 
     /// The user message. Cursor has no system prompt, so the standing
     /// instructions ride in-band on a fresh (or remounted) session, fenced;
-    /// an ordinary follow-up already has them in history.
-    pub(crate) fn wire_prompt(&self, req: &TurnRequest, include_standing: bool) -> String {
-        let body = wrap_attached_images_for_cursor(&req.prompt, &req.images);
+    /// an ordinary follow-up already has them in history. `prompt` is
+    /// `req.prompt` or, after a failed resume, the fallback prompt.
+    pub(crate) fn wire_prompt(
+        &self,
+        req: &TurnRequest,
+        prompt: &str,
+        include_standing: bool,
+    ) -> String {
+        let body = wrap_attached_images_for_cursor(prompt, &req.images);
         let body = join_append_prompt(&body, &req.turn_append_prompt);
         if !include_standing {
             return body;

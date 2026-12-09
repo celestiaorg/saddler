@@ -154,7 +154,9 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   itself), `turn_pid_dir` (records each turn's pid; call
   `reap_stale_turns()` at startup to kill what a crash left running) and
   `projects_dir` (Claude's `~/.claude/projects`; lets `resume_handle_fits`
-  drop handles whose transcript Claude has pruned).
+  drop handles whose transcript Claude has pruned, and makes a turn that
+  still resumes one start fresh with `resume_fallback_prompt`; unset, Claude
+  refuses the `--resume` and the turn fails).
   `replace_system_prompt` sends `system_prompt` as `--system-prompt`, replacing
   Claude Code's coding-agent prompt (for apps that are not coding tools).
 - **Quirks.** By default the system prompt is appended to Claude's own
@@ -174,8 +176,10 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   the allowlisted ones.
 - **Home.** Codex runs with a provider-owned `CODEX_HOME`
   (`CodexConfig::home`, default `<tmp>/saddler-codex-home`). Use a durable
-  dir so threads resume across restarts. Of `~/.codex`, only `auth.json`
-  is touched (the login sync below).
+  dir so threads resume across restarts. `resume_handle_fits` drops a thread
+  whose rollout (`sessions/<yyyy>/<mm>/<dd>/rollout-…-<id>.jsonl`) is gone
+  from it. Of `~/.codex`, only `auth.json` is touched (the login sync
+  below).
 - **Login.** `CodexConfig::api_key` sets `CODEX_API_KEY`. Without one, the
   ChatGPT login comes from `seed_auth_from` (default `~/.codex/auth.json`,
   written by `codex login`) or is made in the app: `start_login()` returns
@@ -619,7 +623,12 @@ the app kept with `SessionId::from(text)`. A provider's resume handle
 (`TurnResult.session_id`, `resume_session`) is a plain string.
 
 **Resume.** When the stored handle came from this provider and
-`resume_handle_fits` accepts it, the turn resumes it.
+`resume_handle_fits` accepts it, the turn resumes it. The request also
+carries the prompt an inject would have sent (preamble + prompt, see below)
+as `resume_fallback_prompt`: if the harness no longer knows the session
+(a Codex thread missing from its home, an ACP or Cursor session gone) and
+starts a fresh one, that is what the model gets, so the conversation
+survives.
 
 **Switching providers.** Run the next turn with a different provider; there
 is no switch call. A provider that keeps its own history
@@ -698,7 +707,9 @@ The pieces `Sessions` uses, for apps that run turns themselves.
 **Native** (Claude, Codex, Cursor, ACP): the harness keeps it. Store
 `TurnResult.session_id` (the `Recorder` saves it as the session's
 `provider_ref`) and pass it back as `resume_session` after checking it still
-fits. A handle the harness no longer knows starts a fresh session.
+fits. A handle the harness no longer knows starts a fresh session, which
+gets `resume_fallback_prompt` instead of `prompt` when it is set: put the
+stored conversation there (as `Sessions` does) or the model starts blank.
 
 ```rust
 use saddler::{Provider, TurnRequest};

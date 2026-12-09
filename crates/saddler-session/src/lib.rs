@@ -4,7 +4,10 @@
 //! per turn, how the provider gets the conversation so far:
 //!
 //! - **Resume** when the session's `provider_ref` belongs to this provider
-//!   (it produced the handle and [`Provider::resume_handle_fits`]).
+//!   (it produced the handle and [`Provider::resume_handle_fits`]). The
+//!   turn also carries the injected prompt as
+//!   [`TurnRequest::resume_fallback_prompt`], for when the harness no
+//!   longer knows the session and starts a fresh one.
 //! - **Inject** when a [`HistoryMode::Native`] provider has no usable handle:
 //!   the first turn after a provider switch, a [`Sessions::fork`] or a
 //!   [`Sessions::rewind`]. The stored transcript goes in front of the prompt
@@ -153,7 +156,9 @@ impl Sessions {
     /// is dropped, and the turn is a retry of it. Sets `req.session_id`,
     /// `user_message_id`, `resume_session` and `fork_session`; when it
     /// injects, prepends the preamble to `prompt` and sets `prompt_on_stdin`
-    /// (`display_text` defaults to the bare prompt). Events go to `cx.sink`
+    /// (`display_text` defaults to the bare prompt). When it resumes, it sets
+    /// `resume_fallback_prompt` to that same preamble + prompt, so a harness
+    /// that lost the session still gets the conversation. Events go to `cx.sink`
     /// and the store. The new provider handle is stored as the session's
     /// `provider_ref`, owned by `provider`.
     ///
@@ -200,7 +205,7 @@ impl Sessions {
                 }
             }
             _ if !resume => self.inject(&mut req, prior),
-            _ => {}
+            _ => req.resume_fallback_prompt = self.with_preamble(&req.prompt, prior),
         }
 
         let rec = Arc::new(saddler_store::Recorder::new(
@@ -280,6 +285,23 @@ impl Sessions {
             req.prompt_on_stdin = true;
             return;
         }
+        let wrapped = self.with_preamble(&req.prompt, prior);
+        if wrapped.is_empty() {
+            return;
+        }
+        if req.display_text.is_empty() {
+            req.display_text = req.prompt.clone();
+        }
+        req.prompt = wrapped;
+        req.prompt_on_stdin = true;
+    }
+
+    /// `prompt` behind the preamble for `prior`; empty when there is no
+    /// preamble or `prompt` already carries one.
+    fn with_preamble(&self, prompt: &str, prior: &[Message]) -> String {
+        if prompt.starts_with(PREAMBLE_LEAD) {
+            return String::new();
+        }
         let root = self
             .image_root
             .as_deref()
@@ -287,13 +309,9 @@ impl Sessions {
             .unwrap_or_default();
         let preamble = history_preamble(prior, &root);
         if preamble.is_empty() {
-            return;
+            return String::new();
         }
-        if req.display_text.is_empty() {
-            req.display_text = req.prompt.clone();
-        }
-        req.prompt = format!("{preamble}{}", req.prompt);
-        req.prompt_on_stdin = true;
+        format!("{preamble}{prompt}")
     }
 
     /// Whether the fork's parent still ends at the fork point, so its

@@ -3,7 +3,7 @@
 //! | TurnRequest | ACP |
 //! |---|---|
 //! | `cwd` | process cwd + session `cwd` |
-//! | `resume_session` (`<agent id>:<sid>`) | `session/resume`, else `session/load`, else a new session |
+//! | `resume_session` (`<agent id>:<sid>`) | `session/resume`, else `session/load`, else a new session that gets `resume_fallback_prompt` |
 //! | `host_mcp`, `mcp_servers` | session `mcpServers` (nothing written to `cwd`) |
 //! | `model`, flag `effort` | config options `model` / `thought_level` (else `session/set_model`) |
 //! | `allowed_tools` | pre-approved permission requests; a read-only list rejects edit/delete/move |
@@ -522,9 +522,10 @@ pub fn mcp_servers(req: &TurnRequest) -> Vec<Value> {
 }
 
 /// The user text. ACP has no system prompt, so role and append notes ride
-/// in-band on a fresh (or remounted) session, fenced like Cursor's.
+/// in-band on a fresh (or remounted) session, fenced like Cursor's. A
+/// failed resume sends [`TurnRequest::resume_fallback_prompt`].
 pub fn prompt_text(req: &TurnRequest, resumed: bool) -> String {
-    let body = join(&req.prompt, &req.turn_append_prompt);
+    let body = join(req.prompt_for(resumed), &req.turn_append_prompt);
     if !standing_in_user_prompt(req, resumed) {
         return body;
     }

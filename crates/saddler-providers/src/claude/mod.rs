@@ -54,7 +54,9 @@ pub struct ClaudeConfig {
     pub turn_pid_dir: PathBuf,
     /// Claude Code's `projects` dir, holding each session's `<id>.jsonl`.
     /// Claude prunes old transcripts (`cleanupPeriodDays`), so a handle
-    /// whose file is gone cannot `--resume`; empty = unchecked.
+    /// whose file is gone cannot `--resume`: such a turn starts fresh with
+    /// [`TurnRequest::resume_fallback_prompt`]. Empty = unchecked, and
+    /// `--resume` of a pruned session fails the turn.
     pub projects_dir: PathBuf,
     /// Send [`TurnRequest::system_prompt`] as `--system-prompt`, replacing
     /// Claude Code's own coding-agent prompt, for apps that are not coding
@@ -203,12 +205,17 @@ impl Provider for ClaudeProvider {
         Flags::from([("effort".to_owned(), "low".to_owned())])
     }
 
+    /// A `resume_session` whose transcript is confirmed gone starts a fresh
+    /// session with [`TurnRequest::resume_fallback_prompt`] on stdin (the
+    /// CLI would refuse `--resume` with "No conversation found"). With
+    /// `projects_dir` unset, that refusal fails the turn instead.
     async fn run_turn(
         &self,
-        req: TurnRequest,
+        mut req: TurnRequest,
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
         CAPS.check(&req, self.label())?;
+        drop_missing_resume(&self.cfg.projects_dir, &mut req);
         if req.permission_mode == PermissionMode::Ask
             && req
                 .host_mcp
@@ -243,6 +250,22 @@ impl Provider for ClaudeProvider {
             input: input.to_owned(),
         }
     }
+}
+
+/// Turns a resume of a pruned transcript into a fresh session carrying the
+/// fallback prompt.
+fn drop_missing_resume(projects_dir: &std::path::Path, req: &mut TurnRequest) {
+    let id = req.resume_session.trim();
+    if id.is_empty() || transcript_kept(projects_dir, id) {
+        return;
+    }
+    tracing::warn!("claude session {id:?} is gone: starting a new session");
+    if !req.resume_fallback_prompt.is_empty() {
+        req.prompt = std::mem::take(&mut req.resume_fallback_prompt);
+        req.prompt_on_stdin = true;
+    }
+    req.resume_session.clear();
+    req.fork_session = false;
 }
 
 /// Whether any project under `projects_dir` still holds `<id>.jsonl`. True
@@ -349,6 +372,26 @@ mod tests {
             ..Default::default()
         });
         assert!(unread.resume_handle_fits("pruned"));
+
+        let mut req = TurnRequest {
+            prompt: "hi".into(),
+            resume_session: "pruned".into(),
+            fork_session: true,
+            resume_fallback_prompt: "history hi".into(),
+            ..Default::default()
+        };
+        let mut kept = TurnRequest {
+            resume_session: "kept".into(),
+            ..req.clone()
+        };
+        drop_missing_resume(tmp.path(), &mut kept);
+        assert_eq!(
+            (kept.resume_session.as_str(), kept.prompt.as_str()),
+            ("kept", "hi")
+        );
+        drop_missing_resume(tmp.path(), &mut req);
+        assert_eq!(req.prompt, "history hi");
+        assert!(req.prompt_on_stdin && req.resume_session.is_empty() && !req.fork_session);
     }
 
     #[test]
