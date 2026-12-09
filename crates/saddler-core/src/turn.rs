@@ -76,8 +76,16 @@ pub struct TurnRequest {
     /// The provider session handle to continue (a previous
     /// [`crate::TurnResult::session_id`]); empty starts fresh. Check
     /// [`crate::Provider::resume_handle_fits`] first. A handle the harness no
-    /// longer knows falls back to a new session.
+    /// longer knows falls back to a new session, which gets
+    /// `resume_fallback_prompt`.
     pub resume_session: String,
+    /// The prompt to send instead of `prompt` when `resume_session` is set
+    /// but the harness no longer knows it and a fresh session starts
+    /// (typically the stored transcript as a preamble, then `prompt`), so
+    /// the model keeps the conversation. Empty = send `prompt`. Providers
+    /// deliver it the way they deliver a `prompt_on_stdin` prompt. See
+    /// [`TurnRequest::prompt_for`].
+    pub resume_fallback_prompt: String,
     /// With `resume_session`, continue in a new provider session that
     /// branches from it. Only providers with
     /// [`crate::ProviderCaps::native_fork`] honor it.
@@ -106,6 +114,19 @@ pub struct TurnRequest {
     /// back as [`crate::TurnResult::structured_output`]. Check
     /// [`crate::ProviderCaps::structured_output`] first.
     pub output_schema: Option<OutputSchema>,
+}
+
+impl TurnRequest {
+    /// The prompt for the session the provider actually opened: `prompt`,
+    /// or `resume_fallback_prompt` when a resume was asked for (`resumed`
+    /// false with `resume_session` set) and the fallback is non-empty.
+    pub fn prompt_for(&self, resumed: bool) -> &str {
+        if !resumed && !self.resume_session.is_empty() && !self.resume_fallback_prompt.is_empty() {
+            &self.resume_fallback_prompt
+        } else {
+            &self.prompt
+        }
+    }
 }
 
 /// A JSON Schema the turn's final answer must match.
@@ -468,6 +489,21 @@ mod tests {
             ..resume
         };
         assert!(standing_in_user_prompt(&remount, true), "mode remount");
+    }
+
+    #[test]
+    fn prompt_for_cases() {
+        let mut req = TurnRequest {
+            prompt: "p".into(),
+            resume_fallback_prompt: "history p".into(),
+            ..Default::default()
+        };
+        assert_eq!(req.prompt_for(false), "p", "fresh turn: no resume asked");
+        req.resume_session = "s".into();
+        assert_eq!(req.prompt_for(true), "p", "resumed");
+        assert_eq!(req.prompt_for(false), "history p", "resume fell back");
+        req.resume_fallback_prompt.clear();
+        assert_eq!(req.prompt_for(false), "p", "no fallback set");
     }
 
     #[test]

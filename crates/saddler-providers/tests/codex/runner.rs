@@ -15,6 +15,7 @@ use saddler_core::{
 };
 use saddler_providers::codex::runner::{RunConfig, run};
 use saddler_providers::codex::status::{ProbeEnv, probe};
+use saddler_session::preamble::PREAMBLE_LEAD;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -204,7 +205,7 @@ while next; do :; done
 }
 
 #[tokio::test]
-async fn resume_falls_back_and_reattaches_standing() {
+async fn resume_falls_back_with_history_and_reattaches_standing() {
     let dir = tempfile::tempdir().unwrap();
     let body = r#"next; printf '{"id":%s,"error":{"code":-1,"message":"no rollout"}}\n' "$(id_of "$line")"
 next; reply "$(id_of "$line")" '{"thread":{"id":"thr-new"}}'
@@ -219,6 +220,7 @@ while next; do :; done
         prompt: "again".into(),
         append_system_prompt: "PLAN mode.".into(),
         resume_session: "thr-gone".into(),
+        resume_fallback_prompt: format!("{PREAMBLE_LEAD} <transcript>Ada</transcript>\n\nagain"),
         cwd: dir.path().into(),
         permission_mode: PermissionMode::Ask,
         allowed_tools: Some(vec!["Read".into()]),
@@ -238,9 +240,10 @@ while next; do :; done
         "{}",
         log[2]
     );
+    let text = format!("{PREAMBLE_LEAD} <transcript>Ada</transcript>\n\nagain\n\nPLAN mode.");
     assert!(
-        log[4].contains(r#""text":"again\n\nPLAN mode.""#),
-        "fresh thread re-attaches: {}",
+        log[4].contains(&format!(r#""text":{}"#, serde_json::json!(text))),
+        "fresh thread gets the history and re-attaches: {}",
         log[4]
     );
     assert!(log[4].contains(r#""sandboxPolicy":{"type":"readOnly","networkAccess":true}"#));

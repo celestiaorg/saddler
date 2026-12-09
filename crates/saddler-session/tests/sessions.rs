@@ -237,6 +237,28 @@ async fn resumes_on_the_same_provider() {
 }
 
 #[tokio::test]
+async fn a_resume_carries_the_injected_prompt_as_its_fallback() {
+    let fx = Fx::new();
+    let s = fx.session().await;
+    let (a, b) = (Fake::new("a"), Fake::new("b"));
+    let first = fx.turn(&s, &a, "my name is Ada").await;
+    assert_eq!(first.resume_fallback_prompt, "", "nothing to carry yet");
+
+    let resumed = fx.turn(&s, &a, "what's my name?").await;
+    assert_eq!(resumed.resume_session, "a-1");
+    assert_eq!(resumed.prompt, "what's my name?");
+    assert!(!resumed.prompt_on_stdin && resumed.display_text.is_empty());
+    let fb = &resumed.resume_fallback_prompt;
+    assert!(fb.starts_with(PREAMBLE_LEAD), "{fb}");
+    assert!(fb.contains("<text>a answered my name is Ada</text>"));
+    assert!(fb.ends_with("</transcript>\n\nwhat's my name?"), "{fb}");
+
+    let on_b = fx.turn(&s, &b, "and now?").await;
+    assert!(injected(&on_b));
+    assert_eq!(on_b.resume_fallback_prompt, "", "inject sends it already");
+}
+
+#[tokio::test]
 async fn a_switch_injects_the_transcript_and_back_again() {
     let fx = Fx::new();
     let s = fx.session().await;

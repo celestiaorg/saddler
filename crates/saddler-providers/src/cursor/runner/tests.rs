@@ -1768,13 +1768,11 @@ async fn create_agent_failure_is_wrapped_and_resume_falls_back() {
             } else if req.ends("/CloseAgent") {
                 resp.json("{}").await;
             } else if req.ends("/Send") {
-                // A fallback agent has no history: standing notes ride again.
-                assert!(
-                    req.json()["message"]["text"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("<role-instructions>")
-                );
+                // A fallback agent has no history: standing notes and the
+                // fallback history ride again.
+                let text = req.json()["message"]["text"].as_str().unwrap().to_owned();
+                assert!(text.starts_with("<role-instructions>"), "{text}");
+                assert!(text.ends_with("<transcript>Ada</transcript> go"), "{text}");
                 resp.frame(&result_frame("agent-new", "run-1", "FINISHED", "ok"))
                     .await;
                 resp.end("{}").await;
@@ -1784,6 +1782,7 @@ async fn create_agent_failure_is_wrapped_and_resume_falls_back() {
     .await;
     let mut req = turn_req("agent-old", "go");
     req.system_prompt = "role".into();
+    req.resume_fallback_prompt = "<transcript>Ada</transcript> go".into();
     let (res, evs) = run_with(runner_for(&srv, None), req, CancellationToken::new(), None).await;
     let r = ok_result(&res);
     assert_eq!(r.session_id, "agent-new");
