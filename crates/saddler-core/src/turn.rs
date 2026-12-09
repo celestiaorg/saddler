@@ -95,8 +95,9 @@ pub struct TurnRequest {
     pub fork_session: bool,
     /// A one-off turn the harness does not keep: it leaves nothing in the
     /// CLI's own history and its handle is not resumable (Claude
-    /// `--no-session-persistence`, a Codex ephemeral thread). Other
-    /// providers ignore it.
+    /// `--no-session-persistence`, a Codex ephemeral thread, ACP agents
+    /// delete the session the turn opened: see the ACP provider's
+    /// `AcpEphemeral`). Other providers ignore it.
     pub ephemeral: bool,
     /// Put the prompt on stdin so a large transcript cannot blow ARG_MAX.
     pub prompt_on_stdin: bool,

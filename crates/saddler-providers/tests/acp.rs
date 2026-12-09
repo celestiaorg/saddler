@@ -14,7 +14,7 @@ use saddler_core::{
     PermissionDecision, PermissionMode, PermissionRequest, Provider, TurnContext, TurnRequest,
     TurnResult, UserImage,
 };
-use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
+use saddler_providers::acp::{AcpConfig, AcpEphemeral, AcpProvider, builtin_agent};
 use saddler_providers::discover::find_binary;
 use saddler_session::preamble::PREAMBLE_LEAD;
 use tokio_util::sync::CancellationToken;
@@ -76,7 +76,7 @@ done
 upd '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"removed"}}]}'
 upd '{"sessionUpdate":"usage_update","used":1200,"size":200000}'
 upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}'
-reply "$p" '{"stopReason":"end_turn","usage":{"inputTokens":40,"outputTokens":7,"cachedReadTokens":1100}}'
+reply "$p" '{"stopReason":"end_turn","usage":{"inputTokens":40,"outputTokens":7,"cachedReadTokens":1100,"totalTokens":1147}}'
 while next; do :; done
 "#;
     std::fs::write(dir.path().join("opts"), OPTIONS).unwrap();
@@ -537,6 +537,158 @@ while next; do :; done
     );
 }
 
+/// Grok deletes over ACP, OpenCode through its CLI, Antigravity drops a
+/// scratch data dir; a resumed session is never deleted.
+#[tokio::test]
+async fn ephemeral_turns_delete_the_session_they_opened() {
+    let turn = r#"next; reply "$(id_of "$line")" '{"sessionId":"s1"}'
+next; reply "$(id_of "$line")" '{"stopReason":"end_turn"}'
+next; reply "$(id_of "$line")" '{"success":true}'
+while next; do :; done
+"#;
+    let req = |dir: &std::path::Path, resume: &str| TurnRequest {
+        prompt: "title this".into(),
+        ephemeral: true,
+        resume_session: resume.into(),
+        cwd: dir.into(),
+        ..Default::default()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = fake_as("grok", dir.path(), CAPS, turn);
+    let res = run(&p, req(dir.path(), ""), cx(&EventRecorder::default()))
+        .await
+        .unwrap();
+    assert!(!res.is_error);
+    let del = find(&logged(dir.path()), "_x.ai/session/delete");
+    assert!(
+        del.contains(r#""sessionId":"s1""#) && del.contains(&format!(r#""cwd":{:?}"#, dir.path())),
+        "{del}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let resumed = r#"next; reply "$(id_of "$line")" '{}'
+next; reply "$(id_of "$line")" '{"stopReason":"end_turn"}'
+while next; do :; done
+"#;
+    let p = fake_as("grok", dir.path(), CAPS, resumed);
+    run(
+        &p,
+        req(dir.path(), "grok:s1"),
+        cx(&EventRecorder::default()),
+    )
+    .await
+    .unwrap();
+    let log = logged(dir.path());
+    assert!(find(&log, "session/resume").contains(r#""sessionId":"s1""#));
+    assert!(find(&log, "_x.ai/session/delete").is_empty(), "{log:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let forgot = dir.path().join("forgot");
+    std::fs::write(
+        dir.path().join("forget.sh"),
+        format!("printf '%s ' \"$@\" > '{}'\n", forgot.display()),
+    )
+    .unwrap();
+    let mut cfg = fake_config("opencode", dir.path(), CAPS, turn);
+    cfg.agent.ephemeral = AcpEphemeral::Command(vec![
+        dir.path().join("forget.sh").to_string_lossy().into_owned(),
+        "delete".into(),
+    ]);
+    let p = AcpProvider::new(cfg);
+    run(&p, req(dir.path(), ""), cx(&EventRecorder::default()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&forgot).unwrap(), "delete s1 ");
+    std::fs::remove_file(&forgot).unwrap();
+    let kept = TurnRequest {
+        ephemeral: false,
+        ..req(dir.path(), "")
+    };
+    run(&p, kept, cx(&EventRecorder::default())).await.unwrap();
+    assert!(!forgot.exists(), "a normal turn keeps its session");
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        "printf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$2/$4/conversations\"\n{turn}",
+        dir.path().join("argv").display()
+    );
+    let p = fake_as("antigravity", dir.path(), CAPS, &body);
+    run(&p, req(dir.path(), ""), cx(&EventRecorder::default()))
+        .await
+        .unwrap();
+    let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert_eq!(argv[2], "--app-data-dir", "{argv:?}");
+    assert!(!std::path::Path::new(argv[1]).join(argv[3]).exists());
+    assert!(std::path::Path::new(argv[1]).join("config").is_dir());
+}
+
+#[tokio::test]
+async fn idle_timeout_fails_a_quiet_turn_but_not_a_pending_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"next; reply "$(id_of "$line")" '{"sessionId":"s1"}'
+next
+upd '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"thinking"}}'
+while next; do :; done
+"#;
+    let mut cfg = fake_config("opencode", dir.path(), CAPS, body);
+    cfg.idle_timeout = Some(Duration::from_millis(300));
+    let p = AcpProvider::new(cfg);
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        prompt: "x".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let err = run(&p, req.clone(), cx(&rec)).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Failed);
+    assert!(
+        err.message
+            .starts_with("OpenCode stopped responding: nothing from the agent for 0.3s"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.partial.session_id, "opencode:s1");
+    assert!(!find(&logged(dir.path()), "session/cancel").is_empty());
+    assert!(rec.take().iter().all(|e| e.kind() != "result"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}sleep 0.2
+reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+        ask(
+            900,
+            r#"{"toolCallId":"t1","title":"rm x","kind":"execute","rawInput":{}}"#
+        )
+    );
+    let mut cfg = fake_config("opencode", dir.path(), CAPS, &body);
+    cfg.idle_timeout = Some(Duration::from_millis(300));
+    let p = AcpProvider::new(cfg);
+    let mut cx = cx(&EventRecorder::default());
+    cx.permissions = Some(Arc::new(SlowApprover));
+    let res = run(&p, req.clone(), cx).await.unwrap();
+    assert!(!res.is_error, "{res:?}");
+}
+
+/// Answers after longer than the idle timeout, as a user would.
+struct SlowApprover;
+
+#[async_trait::async_trait]
+impl PermissionAsker for SlowApprover {
+    async fn ask(&self, _: PermissionRequest) -> Result<PermissionDecision, PermissionAbandoned> {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        Ok(PermissionDecision {
+            allow: true,
+            ..Default::default()
+        })
+    }
+}
+
 #[tokio::test]
 async fn auth_and_crash_errors() {
     let dir = tempfile::tempdir().unwrap();
@@ -848,4 +1000,45 @@ async fn antigravity_live_host_tool() {
 #[tokio::test]
 async fn grok_live_host_tool() {
     live_host_tool("grok", |_| String::new()).await;
+}
+
+/// An ephemeral turn leaves no session behind: resuming its handle starts a
+/// fresh one (also ephemeral, so the check leaves nothing either).
+async fn live_ephemeral(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
+    let Some(p) = live(id) else { return };
+    let st = p.status().await;
+    assert!(st.authenticated, "{st:?}");
+    let wt = tempfile::tempdir().unwrap();
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        model: model(&p),
+        prompt: "Reply with exactly the word: pong".into(),
+        ephemeral: true,
+        cwd: wt.path().into(),
+        ..Default::default()
+    };
+    let res = live_turn(&p, req.clone(), &rec).await;
+    assert!(!res.is_error, "{res:?}");
+    let again = TurnRequest {
+        resume_session: res.session_id.clone(),
+        ..req
+    };
+    let res2 = live_turn(&p, again, &rec).await;
+    assert!(!res2.is_error, "{res2:?}");
+    assert_ne!(res2.session_id, res.session_id, "the session was kept");
+}
+
+#[tokio::test]
+async fn opencode_live_ephemeral() {
+    live_ephemeral("opencode", |_| "opencode/big-pickle".into()).await;
+}
+
+#[tokio::test]
+async fn antigravity_live_ephemeral() {
+    live_ephemeral("antigravity", first_model).await;
+}
+
+#[tokio::test]
+async fn grok_live_ephemeral() {
+    live_ephemeral("grok", |_| String::new()).await;
 }

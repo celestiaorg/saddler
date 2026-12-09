@@ -18,4 +18,4 @@
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"usage_update","used":5300,"size":200000}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other_session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"not ours"}}}}
-{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":4100,"outputTokens":120,"cachedReadTokens":1100}}}
+{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":4100,"outputTokens":120,"cachedReadTokens":1100,"totalTokens":5320}}}
