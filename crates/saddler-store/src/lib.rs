@@ -7,17 +7,19 @@
 //! - [`Recorder`]: an [`saddler_core::EventSink`] that writes a turn's
 //!   [`saddler_core::AgentEvent`]s through a store.
 //! - [`StoreHistory`]: a [`saddler_core::HistorySource`] over a store.
-//! - Engines: `sqlite` (default feature) and `memory`.
+//! - Engines: `sqlite` (default feature), `memory` and `jsonl`.
 //! - `conformance` (feature): the behavior every engine must pass.
 
 // Engine helpers below are unused when only the trait and recorder are built.
 #![cfg_attr(
-    not(any(test, feature = "memory", feature = "sqlite")),
+    not(any(test, feature = "memory", feature = "sqlite", feature = "jsonl")),
     allow(dead_code)
 )]
 
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+#[cfg(feature = "jsonl")]
+pub mod jsonl;
 #[cfg(any(test, feature = "memory"))]
 pub mod memory;
 mod recorder;

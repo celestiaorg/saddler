@@ -1,6 +1,6 @@
 [package]
 name = "saddler-store"
-description = "Session transcript storage for saddler: the SessionStore trait, an AgentEvent recorder, SQLite and memory engines, and a conformance suite."
+description = "Session transcript storage for saddler: the SessionStore trait, an AgentEvent recorder, SQLite, JSONL and memory engines, and a conformance suite."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,8 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 # In-memory engine (`saddler_store::memory`): test double and reference impl.
 memory = []
+# Append-only JSONL engine (`saddler_store::jsonl`): one log file per session.
+jsonl = []
 # `saddler_store::conformance::run`, for testing third-party engines.
 conformance = []
 
@@ -30,6 +32,7 @@ uuid.workspace = true
 saddler-core = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 tokio-util.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
