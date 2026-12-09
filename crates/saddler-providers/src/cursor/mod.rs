@@ -10,6 +10,10 @@
 //! [`CursorConfig::attribute_commits`], [`CursorConfig::attribute_prs`] and
 //! [`CursorConfig::disable_skills`]; the others run as is.
 //!
+//! Credentials: [`CursorConfig::api_key`], or a browser sign-in
+//! ([`CursorProvider::start_login`]) whose session and minted API key live
+//! in [`CursorConfig::auth_file`].
+//!
 //! Cursor has no system prompt API (the system prompt rides in the first
 //! user message of an agent) and no per-run tool allowlist: an allowlist
 //! without Edit/Write/NotebookEdit runs the agent in Cursor's plan mode, and
@@ -24,6 +28,7 @@ mod context;
 mod events;
 mod install;
 mod locate;
+pub mod login;
 mod pool;
 mod projectdirs;
 mod provider;
@@ -69,10 +74,11 @@ pub use locate::{
     BRIDGE_DIR_NAME, ENV_BRIDGE_BIN, bridge_root, launcher_rel_path, locate, owned_bridge_root,
     resolve_launcher, sdk_version,
 };
+pub use login::{AuthEndpoints, CursorLogin, CursorSession};
 pub use projectdirs::{
     cursor_project_slug, ensure_cursor_project_dirs, remove_cursor_project_dirs,
 };
-pub use provider::{CursorConfig, CursorProvider};
+pub use provider::{CursorConfig, CursorProvider, LOGIN_HINT};
 pub use runner::{mcp_servers_for, read_only_allowlist, wrap_attached_images_for_cursor};
 pub use status::CursorStatus;
 pub use tools::{canonical_tool, cursor_tool_input, cursor_tool_result_text, display_tool};

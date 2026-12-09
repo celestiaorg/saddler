@@ -69,14 +69,19 @@ impl Pool {
     /// A runner backed by a live bridge for `cwd`, starting or restarting
     /// that cwd's bridge when needed. The runner is reserved before the lock
     /// drops; dropping the reservation releases it.
+    ///
+    /// A bridge started on another key is restarted: the key rides its
+    /// environment and its agents. That kills a turn still running on it,
+    /// which a revoked key would fail anyway.
     pub(crate) async fn ensure_runner(
         self: &Arc<Self>,
         cancel: &CancellationToken,
         cwd: &Path,
+        api_key: &str,
     ) -> Result<Reservation, PoolError> {
         let mut p = self.state.lock().await;
         let cfg = &self.cfg;
-        if cfg.api_key.trim().is_empty() {
+        if api_key.is_empty() {
             return Err(PoolError(NO_API_KEY.into()));
         }
         let dir = normalize_cursor_cwd(cwd)?;
@@ -85,11 +90,12 @@ impl Pool {
         if let Some(e) = p.entries.get_mut(&dir)
             && e.bridge.as_ref().is_some_and(|b| b.alive())
             && let Some(r) = e.runner.clone()
+            && r.api_key == api_key
         {
             e.last_used = Instant::now();
             return Ok(Reservation::new(self.clone(), r));
         }
-        // Dead or missing: close just that slot.
+        // Dead, missing or on an old key: close just that slot.
         close_entry_locked(&mut p, &dir).await;
         evict_locked(&mut p, MAX_CURSOR_BRIDGES.saturating_sub(1)).await;
 
@@ -129,7 +135,7 @@ impl Pool {
         };
         let bcfg = BridgeConfig {
             bin,
-            api_key: cfg.api_key.clone(),
+            api_key: api_key.to_owned(),
             cwd: dir.clone(),
             log_dir,
             attribution_config_path: attr_path.unwrap_or_default(),
@@ -181,7 +187,7 @@ impl Pool {
             }
         }
 
-        let mut r = CursorRunner::new(b.clone(), &cfg.api_key);
+        let mut r = CursorRunner::new(b.clone(), api_key);
         r.strict_config = cfg.strict_config;
         r.disallowed_tools = cfg.disallowed_tools.clone();
         r.skip_observe = !v.has("run.observe");
@@ -226,7 +232,8 @@ impl Pool {
     }
 }
 
-pub(crate) const NO_API_KEY: &str = "Cursor has no API key: set CursorConfig::api_key";
+pub(crate) const NO_API_KEY: &str =
+    "Cursor is not signed in: call CursorProvider::start_login or set CursorConfig::api_key";
 
 /// One `ensure_runner` handout. Dropping it releases the runner; the last
 /// release trims idle overflow above the cap.

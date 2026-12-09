@@ -41,7 +41,13 @@ fn bare_pool() -> Pool {
 }
 
 async fn ensure(f: &Fixture, wt: &Path) -> Result<Reservation, PoolError> {
-    f.pool.ensure_runner(&CancellationToken::new(), wt).await
+    ensure_key(f, wt, &f.pool.cfg.api_key.clone()).await
+}
+
+async fn ensure_key(f: &Fixture, wt: &Path, key: &str) -> Result<Reservation, PoolError> {
+    f.pool
+        .ensure_runner(&CancellationToken::new(), wt, key)
+        .await
 }
 
 fn runner(busy: bool) -> Arc<CursorRunner> {
@@ -374,4 +380,27 @@ fn cwd_log_key_is_stable() {
         cwd_log_key(Path::new("/tmp/wt")),
         cwd_log_key(Path::new("/tmp/wt2"))
     );
+}
+
+/// A new key (sign-in, rotation) restarts the cwd's bridge with the key in
+/// its environment and its runner; the same key keeps the warm one.
+#[tokio::test]
+async fn key_change_restarts_the_bridge() {
+    let f = fixture(true);
+    let wt = tempfile::tempdir().unwrap();
+    let r1 = ensure_key(&f, wt.path(), "crsr_one").await.unwrap();
+    let b1 = r1.runner.bridge.clone();
+    drop(r1);
+    let r = ensure_key(&f, wt.path(), "crsr_one").await.unwrap();
+    assert!(Arc::ptr_eq(&r.runner.bridge, &b1));
+    drop(r);
+    let r2 = ensure_key(&f, wt.path(), "crsr_two").await.unwrap();
+    assert!(!Arc::ptr_eq(&r2.runner.bridge, &b1));
+    assert!(!b1.alive(), "the old-key bridge was left running");
+    assert_eq!(r2.runner.api_key, "crsr_two");
+    let env_key = f.data.path().join("cursor-bridge/bin/api-key");
+    assert_eq!(std::fs::read_to_string(env_key).unwrap(), "crsr_two");
+    assert_eq!(f.pool.state.lock().await.entries.len(), 1);
+    drop(r2);
+    f.pool.close().await;
 }

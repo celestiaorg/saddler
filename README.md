@@ -90,6 +90,25 @@ pinned wheel's minified code, so bridges from steps 1 and 2 run unpatched,
 with Cursor's defaults: attribution trailers on and skills loaded from
 disk.
 
+There are two ways to authenticate:
+
+- **API key.** Set `CursorConfig::api_key` to a `crsr_…` key from the
+  Cursor dashboard. It wins over a browser sign-in.
+- **Browser sign-in.** Set `CursorConfig::auth_file` to a path the app owns.
+  `CursorProvider::start_login()` returns the URL to open; a second call
+  while one is pending returns the same one. `wait_login(id)` resolves once
+  the user signs in (within 3 minutes), and `cancel_login(id)` stops it.
+  The session goes into `auth_file`, and an API key named
+  `CursorConfig::key_name` (default `saddler`) is minted from it with a
+  90-day lifetime. The session is refreshed and the key rotated a week
+  before they expire, and the old key is revoked. `logout()` revokes the
+  key and deletes the file.
+
+Bridges get the key at start. When it changes (sign-in, rotation, sign-out),
+the next turn on each directory restarts its bridge on the new key.
+`status()` reports the account either way, and sets `login_hint` when
+neither is configured.
+
 Cursor has no system prompt API, so the system prompt goes into the first
 user message of each agent.
 
