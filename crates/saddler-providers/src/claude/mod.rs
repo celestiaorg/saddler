@@ -56,6 +56,11 @@ pub struct ClaudeConfig {
     /// Claude prunes old transcripts (`cleanupPeriodDays`), so a handle
     /// whose file is gone cannot `--resume`; empty = unchecked.
     pub projects_dir: PathBuf,
+    /// Send [`TurnRequest::system_prompt`] as `--system-prompt`, replacing
+    /// Claude Code's own coding-agent prompt, for apps that are not coding
+    /// tools. Off: it is appended to Claude Code's prompt.
+    /// `append_system_prompt` and `turn_append_prompt` are appended either way.
+    pub replace_system_prompt: bool,
 }
 
 impl ClaudeConfig {

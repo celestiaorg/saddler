@@ -131,7 +131,7 @@ async fn assert_server_refuses_secret(mcp: &HostMcp, tools: &Tools) {
 #[tokio::test]
 async fn claude_allows_only_ok() {
     let (_server, tools, mcp, _reg) = serve_tools().await;
-    let args = claude::args::build(&request(Some(mcp.clone())), false, &[]);
+    let args = claude::args::build(&request(Some(mcp.clone())), false, &[], false);
     let value = |flag: &str| {
         args.windows(2)
             .find(|w| w[0] == flag)

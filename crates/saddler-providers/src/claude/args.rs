@@ -171,7 +171,12 @@ pub fn stream_input(req: &TurnRequest, steerable: bool) -> bool {
 /// With stream input the prompt is not on argv; it is the first stdin user
 /// message. `--verbose` is mandatory with stream-json. `--bare` is never
 /// passed (D8) so the user's Claude Code login works.
-pub fn build(req: &TurnRequest, stream_input: bool, deny_builtins: &[String]) -> Vec<String> {
+pub fn build(
+    req: &TurnRequest,
+    stream_input: bool,
+    deny_builtins: &[String],
+    replace_system_prompt: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = if stream_input {
         [
             "-p",
@@ -227,8 +232,14 @@ pub fn build(req: &TurnRequest, stream_input: bool, deny_builtins: &[String]) ->
             "summarized".into(),
         ]);
     }
+    let base = if replace_system_prompt && !req.system_prompt.is_empty() {
+        args.extend(["--system-prompt".into(), req.system_prompt.clone()]);
+        ""
+    } else {
+        req.system_prompt.as_str()
+    };
     let append = join_append_prompt(
-        &join_append_prompt(&req.system_prompt, &req.append_system_prompt),
+        &join_append_prompt(base, &req.append_system_prompt),
         &req.turn_append_prompt,
     );
     if !append.is_empty() {
@@ -307,28 +318,33 @@ pub fn mcp_config_json(req: &TurnRequest) -> String {
     serde_json::to_string(&BTreeMap::from([("mcpServers", servers)])).unwrap_or_default()
 }
 
-/// An oversized `--append-system-prompt` moved into a private temp file; the
-/// file is removed when this drops (after the process exits).
-pub type SpilledPrompt = Option<tempfile::TempPath>;
+/// Oversized system prompts moved into private temp files; each file is
+/// removed when it drops (after the process exits).
+pub type SpilledPrompt = Vec<tempfile::TempPath>;
 
-/// Moves an `--append-system-prompt` value over [`MAX_INLINE_APPEND_PROMPT`]
-/// bytes into `--append-system-prompt-file`.
+/// Moves a `--system-prompt` or `--append-system-prompt` value over
+/// [`MAX_INLINE_APPEND_PROMPT`] bytes into its `-file` flag.
 pub fn spill_append_prompt(mut args: Vec<String>) -> std::io::Result<(Vec<String>, SpilledPrompt)> {
     use std::io::Write;
-    let Some(i) = (0..args.len().saturating_sub(1)).find(|&i| {
-        args[i] == "--append-system-prompt" && args[i + 1].len() > MAX_INLINE_APPEND_PROMPT
-    }) else {
-        return Ok((args, None));
-    };
-    let mut f = tempfile::Builder::new()
-        .prefix("saddler-system-prompt-")
-        .suffix(".md")
-        .tempfile()?;
-    f.write_all(args[i + 1].as_bytes())?;
-    let path = f.into_temp_path();
-    args[i] = "--append-system-prompt-file".into();
-    args[i + 1] = path.to_string_lossy().into_owned();
-    Ok((args, Some(path)))
+    let mut spilled = Vec::new();
+    for i in 0..args.len().saturating_sub(1) {
+        let flag = args[i].as_str();
+        if !matches!(flag, "--system-prompt" | "--append-system-prompt")
+            || args[i + 1].len() <= MAX_INLINE_APPEND_PROMPT
+        {
+            continue;
+        }
+        let mut f = tempfile::Builder::new()
+            .prefix("saddler-system-prompt-")
+            .suffix(".md")
+            .tempfile()?;
+        f.write_all(args[i + 1].as_bytes())?;
+        let path = f.into_temp_path();
+        args[i] = format!("{flag}-file");
+        args[i + 1] = path.to_string_lossy().into_owned();
+        spilled.push(path);
+    }
+    Ok((args, spilled))
 }
 
 #[cfg(test)]
@@ -338,7 +354,7 @@ mod tests {
     use super::*;
 
     fn build(r: &TurnRequest, stream_input: bool) -> Vec<String> {
-        super::build(r, stream_input, &[])
+        super::build(r, stream_input, &[], false)
     }
 
     fn host(url: &str) -> Option<HostMcp> {
@@ -538,7 +554,7 @@ mod tests {
         assert!(has_pair(&build(&coder, false), "--disallowedTools", DENIED));
         let todos: Vec<String> = TODO_BUILTINS.map(String::from).into();
         assert!(has_pair(
-            &super::build(&coder, false, &todos),
+            &super::build(&coder, false, &todos, false),
             "--disallowedTools",
             &format!("{DENIED},{}", TODO_BUILTINS.join(","))
         ));
@@ -610,6 +626,33 @@ mod tests {
         assert_eq!(mcp_config_json(&unnamed), "");
     }
 
+    #[test]
+    fn replace_system_prompt() {
+        let r = TurnRequest {
+            system_prompt: "You write SQL.".into(),
+            append_system_prompt: "Be brief.".into(),
+            turn_append_prompt: "Tab: orders.".into(),
+            ..req("go")
+        };
+        let args = super::build(&r, false, &[], true);
+        assert!(has_pair(&args, "--system-prompt", "You write SQL."));
+        assert!(has_pair(&args, "--append-system-prompt", "Be brief.\n\nTab: orders."));
+        let args = build(&r, false);
+        assert!(!has_flag(&args, "--system-prompt"));
+        let empty = TurnRequest {
+            append_system_prompt: "Be brief.".into(),
+            ..req("go")
+        };
+        assert!(!has_flag(&super::build(&empty, false, &[], true), "--system-prompt"));
+
+        let big = TurnRequest {
+            system_prompt: "x".repeat(256 << 10),
+            ..req("go")
+        };
+        let (args, spilled) = spill_append_prompt(super::build(&big, false, &[], true)).unwrap();
+        assert!(has_flag(&args, "--system-prompt-file") && spilled.len() == 1);
+    }
+
     /// A plan-sized append prompt never reaches argv over MAX_ARG_STRLEN.
     #[test]
     fn spill_large_append_prompt() {
@@ -634,7 +677,7 @@ mod tests {
             ..req("go")
         };
         let (args, spilled) = spill_append_prompt(build(&small, false)).unwrap();
-        assert!(spilled.is_none());
+        assert!(spilled.is_empty());
         assert!(has_pair(&args, "--append-system-prompt", "short"));
     }
 }

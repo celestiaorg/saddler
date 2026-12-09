@@ -155,7 +155,9 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   `reap_stale_turns()` at startup to kill what a crash left running) and
   `projects_dir` (Claude's `~/.claude/projects`; lets `resume_handle_fits`
   drop handles whose transcript Claude has pruned).
-- **Quirks.** The system prompt is appended to Claude's own
+  `replace_system_prompt` sends `system_prompt` as `--system-prompt`, replacing
+  Claude Code's coding-agent prompt (for apps that are not coding tools).
+- **Quirks.** By default the system prompt is appended to Claude's own
   (`--append-system-prompt`). Permission prompts go through the MCP server's
   prompt tool, so `PermissionMode::Ask` needs `host_mcp` registered with an
   asker; without `host_mcp`, `Ask` falls back to deny. `defers_prompt()` is
@@ -561,6 +563,11 @@ async fn run_until_ctrl_c(
 how the provider gets the conversation so far. Use it unless the app needs
 its own turn plumbing ([Resume and fork](#resume-and-fork) shows the
 pieces it uses).
+
+Put per-turn context (the open tab, the editor's contents) in
+`turn_append_prompt`, not in `prompt`. It is sent with that turn only and is
+not stored in the user row, so transcript replays after a switch or fork, and
+history rebuilds, never resend old context.
 
 ```rust
 use std::sync::Arc;

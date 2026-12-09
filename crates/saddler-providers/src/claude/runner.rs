@@ -55,9 +55,13 @@ pub(crate) async fn run(
         ..
     } = cx;
     let use_stream = args::stream_input(&req, steer.is_some());
-    let (argv, _spilled) =
-        args::spill_append_prompt(args::build(&req, use_stream, &cfg.deny_builtins))
-            .map_err(|e| ProviderError::failed(format!("claude system prompt file: {}", e)))?;
+    let (argv, _spilled) = args::spill_append_prompt(args::build(
+        &req,
+        use_stream,
+        &cfg.deny_builtins,
+        cfg.replace_system_prompt,
+    ))
+    .map_err(|e| ProviderError::failed(format!("claude system prompt file: {}", e)))?;
 
     let path = if bin.contains('/') {
         bin.into()

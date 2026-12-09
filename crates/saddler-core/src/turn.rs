@@ -31,12 +31,15 @@ pub struct TurnRequest {
     /// `fast`, ACP `mode`, compatible flag ids), keyed by
     /// [`crate::FlagDimension::id`]. Unknown keys are ignored.
     pub flags: Flags,
-    /// The app's system prompt. Claude appends it to its own prompt.
+    /// The app's system prompt. Claude appends it to its own prompt unless
+    /// its config replaces Claude Code's prompt with it.
     pub system_prompt: String,
     /// Extra overlay concatenated after `system_prompt`.
     pub append_system_prompt: String,
-    /// Per-turn context. Providers without a system prompt API put it on
-    /// every user message.
+    /// Per-turn context (the open tab, the editor's contents): sent with this
+    /// turn only. Claude gets it in the system prompt, other providers after
+    /// the user message. It is not part of the stored user row, so
+    /// transcript replays and history rebuilds never resend it.
     pub turn_append_prompt: String,
     /// Re-attach the system prompt and append notes in the user message even
     /// when resuming. See [`standing_in_user_prompt`].

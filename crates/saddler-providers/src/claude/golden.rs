@@ -158,14 +158,14 @@ fn engine() -> Engine {
 fn argv_matches_fixture() {
     for row in engine().args {
         let req = row.spec.request();
-        let got = args::build(&req, args::stream_input(&req, row.spec.inject), &[]);
+        let got = args::build(&req, args::stream_input(&req, row.spec.inject), &[], false);
         assert_eq!(got, row.args, "{:?}", row.spec);
         let (spilled, path) = args::spill_append_prompt(got).unwrap();
         assert_eq!(
             spilled.iter().any(|a| a == "--append-system-prompt-file"),
             row.spilled
         );
-        assert_eq!(path.is_some(), row.spilled);
+        assert_eq!(!path.is_empty(), row.spilled);
     }
 }
 
