@@ -14,7 +14,8 @@ use saddler_core::{
     PermissionDecision, PermissionMode, PermissionRequest, Provider, TurnContext, TurnRequest,
     TurnResult, UserImage,
 };
-use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent, find_binary};
+use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
+use saddler_providers::discover::find_binary;
 use tokio_util::sync::CancellationToken;
 
 #[path = "support/acp.rs"]

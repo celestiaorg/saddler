@@ -287,17 +287,13 @@ pub struct LocalOptions {
 }
 
 /// Load `.cursor` config from the repository.
+#[cfg(test)]
 pub const SETTING_SOURCE_PROJECT: &str = "SETTING_SOURCE_PROJECT";
 /// Load the user's `~/.cursor` config.
+#[cfg(test)]
 pub const SETTING_SOURCE_USER: &str = "SETTING_SOURCE_USER";
-/// Load team config.
-pub const SETTING_SOURCE_TEAM: &str = "SETTING_SOURCE_TEAM";
 /// Load managed (MDM) config only.
 pub const SETTING_SOURCE_MDM: &str = "SETTING_SOURCE_MDM";
-/// Load plugin config.
-pub const SETTING_SOURCE_PLUGINS: &str = "SETTING_SOURCE_PLUGINS";
-/// Load every layer.
-pub const SETTING_SOURCE_ALL: &str = "SETTING_SOURCE_ALL";
 
 /// The narrowest layers a client can ask for: MDM is empty on machines without
 /// managed config, so naming only it suppresses user and project config.
@@ -485,6 +481,7 @@ impl Client {
     }
 
     /// `Ping`: whether the bridge answers.
+    #[cfg(test)]
     pub async fn ping(&self, cancel: &CancellationToken) -> Result<(), Error> {
         self.unary(cancel, SVC_CONTROL, "Ping", &Empty {})
             .await

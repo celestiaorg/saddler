@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-pub use crate::display::canonical_tool;
+pub(crate) use crate::display::canonical_tool;
 
 /// Codex tool arguments in the common card shape (`command`, `file_path`,
 /// `content`); anything unrecognized passes through.

@@ -63,6 +63,7 @@ pub(crate) fn pypi_pinned_project() -> String {
 }
 
 /// Project-level PyPI metadata (includes the latest version).
+#[cfg(test)]
 pub(crate) const PYPI_PROJECT_JSON: &str = "https://pypi.org/pypi/cursor-sdk/json";
 
 /// The path inside the wheel that holds the bridge.
@@ -321,7 +322,8 @@ async fn install_inner(
 }
 
 /// PyPI's latest cursor-sdk version, for the pin-drift check (not Install).
-pub async fn latest_sdk_version() -> Result<String, String> {
+#[cfg(test)]
+async fn latest_sdk_version() -> Result<String, String> {
     let resp = crate::http::client(|b| b)
         .get(PYPI_PROJECT_JSON)
         .send()
@@ -347,7 +349,8 @@ pub async fn latest_sdk_version() -> Result<String, String> {
 
 /// `Ok(latest)` when PyPI's latest equals [`PINNED_SDK_VERSION`], else the
 /// drift message.
-pub async fn check_pin_drift() -> Result<String, String> {
+#[cfg(test)]
+async fn check_pin_drift() -> Result<String, String> {
     let latest = latest_sdk_version().await?;
     if latest == PINNED_SDK_VERSION {
         return Ok(latest);

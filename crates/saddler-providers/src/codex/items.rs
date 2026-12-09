@@ -2,7 +2,7 @@
 //! reasoning and token-usage helpers.
 //!
 //! Tool calls keep Codex's raw vocabulary (`shell`, `edit`, `write`,
-//! `delete`, `mcp__<server>__<tool>`); [`crate::codex::display`] maps them to the
+//! `delete`, `mcp__<server>__<tool>`); `codex::display` maps them to the
 //! common cards at render time.
 
 use std::collections::{BTreeMap, HashMap};

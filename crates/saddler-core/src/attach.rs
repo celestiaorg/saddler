@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use crate::message::ContentBlock;
 
 /// Opens an attachment marker; [`marker`] builds a whole one.
-pub const ATTACHMENT_MARKER_PREFIX: &str = "⟦attachment:";
+pub(crate) const ATTACHMENT_MARKER_PREFIX: &str = "⟦attachment:";
 /// Closes an attachment marker.
-pub const ATTACHMENT_MARKER_SUFFIX: &str = "⟧";
+pub(crate) const ATTACHMENT_MARKER_SUFFIX: &str = "⟧";
 
 /// display_text for a stored wire segment that must not appear in the chat
 /// bubble (image-first fork inject). Reconstruct/Retry read the text; the

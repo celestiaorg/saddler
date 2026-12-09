@@ -125,6 +125,7 @@ struct Proc {
 /// cwd are multiplexed over it by agent id.
 pub struct Bridge {
     cfg: BridgeConfig,
+    #[cfg_attr(not(test), allow(dead_code))]
     disc: Discovery,
     client: Option<Arc<Client>>,
     started_at: Option<DateTime<Utc>>,
@@ -274,6 +275,7 @@ impl Bridge {
 
     /// A bridge bound to an existing Connect endpoint without a process, for
     /// tests that drive the runner against a stand-in server.
+    #[cfg(test)]
     pub fn bound(base_url: &str, token: &str, started_at: Option<DateTime<Utc>>) -> Arc<Bridge> {
         Arc::new(Bridge {
             cfg: BridgeConfig::default(),
@@ -296,11 +298,13 @@ impl Bridge {
     }
 
     /// The bridge's ready-line payload.
+    #[cfg(test)]
     pub fn discovery(&self) -> &Discovery {
         &self.disc
     }
 
     /// The working directory this bridge serves.
+    #[cfg(test)]
     pub fn cwd(&self) -> &Path {
         &self.cfg.cwd
     }

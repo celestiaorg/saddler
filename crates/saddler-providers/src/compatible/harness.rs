@@ -417,6 +417,7 @@ pub fn responses_fresh_input(u: Usage) -> i64 {
 }
 
 /// A round only counts when the response reached a terminal success state.
+#[cfg(test)]
 pub fn terminal_response_error(status: &str, saw_completed: bool) -> Result<(), String> {
     terminal_error(CompatibleApi::Responses.label(), status, saw_completed)
 }

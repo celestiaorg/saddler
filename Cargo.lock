@@ -1315,6 +1315,7 @@ dependencies = [
  "rustix",
  "saddler-core",
  "saddler-mcp",
+ "saddler-providers",
  "saddler-store",
  "serde",
  "serde_json",

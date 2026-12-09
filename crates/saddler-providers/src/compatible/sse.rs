@@ -21,6 +21,7 @@ pub struct SseParser {
 
 impl SseParser {
     /// Feeds one chunk of a Responses body.
+    #[cfg(test)]
     pub fn push(&mut self, chunk: &[u8], emit: &mut dyn FnMut(Event)) {
         self.push_data(chunk, &mut |p| {
             decode_event(p).into_iter().for_each(&mut *emit)
@@ -29,6 +30,7 @@ impl SseParser {
 
     /// The Responses body ended: a trailing unterminated line and pending
     /// data are dispatched.
+    #[cfg(test)]
     pub fn finish(&mut self, emit: &mut dyn FnMut(Event)) {
         self.finish_data(&mut |p| decode_event(p).into_iter().for_each(&mut *emit));
     }
@@ -81,6 +83,7 @@ impl SseParser {
 }
 
 /// Parses a whole SSE body.
+#[cfg(test)]
 pub fn parse_sse(body: &[u8], emit: &mut dyn FnMut(Event)) {
     let mut p = SseParser::default();
     p.push(body, emit);

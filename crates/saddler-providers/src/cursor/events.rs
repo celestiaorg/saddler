@@ -56,19 +56,14 @@ pub const MSG_STATUS: &str = "status";
 pub const MSG_THINKING: &str = "thinking";
 /// [`SdkMessage::kind`] of assistant text.
 pub const MSG_ASSISTANT: &str = "assistant";
-/// [`SdkMessage::kind`] of a user message.
-pub const MSG_USER: &str = "user";
 /// [`SdkMessage::kind`] of a tool call update.
 pub const MSG_TOOL_CALL: &str = "tool_call";
 /// [`SdkMessage::kind`] of token usage.
 pub const MSG_USAGE: &str = "usage";
-/// [`SdkMessage::kind`] of a system message.
-pub const MSG_SYSTEM: &str = "system";
 /// SDKTaskMessage: task/subagent status, not compaction. Summaries arrive as
 /// interaction updates.
+#[cfg(test)]
 pub const MSG_TASK: &str = "task";
-/// [`SdkMessage::kind`] of a request for the user.
-pub const MSG_REQUEST: &str = "request";
 
 /// tool_call statuses. The bridge sends "running" (not the CLI's
 /// "started"), and "error" is documented but not reliably sent: a failed
@@ -77,13 +72,10 @@ pub const MSG_REQUEST: &str = "request";
 pub const TOOL_RUNNING: &str = "running";
 /// A tool call that finished.
 pub const TOOL_COMPLETED: &str = "completed";
-/// A tool call that failed (rarely sent).
-pub const TOOL_ERROR: &str = "error";
 
 /// A status message: the run is going.
+#[cfg(test)]
 pub const STATUS_RUNNING: &str = "RUNNING";
-/// A status message: the run finished.
-pub const STATUS_FINISHED: &str = "FINISHED";
 /// A status message: the run failed.
 pub const STATUS_ERROR: &str = "ERROR";
 
@@ -262,13 +254,6 @@ pub struct Truncation {
     pub result: bool,
 }
 
-impl Truncation {
-    /// Whether anything was clipped.
-    pub fn any(&self) -> bool {
-        self.args || self.result
-    }
-}
-
 /// The MCP routing fields of a tool_call's args; the tool's own parameters
 /// stay raw in `params`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -298,6 +283,7 @@ impl SdkMessage {
     /// A stable tool name: built-ins report their own ("read", "shell"); MCP
     /// tools all report "mcp", so this rewrites them to Claude Code's
     /// `mcp__<server>__<tool>`.
+    #[cfg(test)]
     pub fn tool_label(&self) -> String {
         if self.name != TOOL_NAME_MCP {
             return self.name.clone();
@@ -539,8 +525,10 @@ pub struct RunError {
 }
 
 /// The run is being created.
+#[cfg(test)]
 pub const RUN_CREATING: &str = "RUN_LIFECYCLE_STATUS_CREATING";
 /// The run is going.
+#[cfg(test)]
 pub const RUN_RUNNING: &str = "RUN_LIFECYCLE_STATUS_RUNNING";
 /// The run finished.
 pub const RUN_FINISHED: &str = "RUN_LIFECYCLE_STATUS_FINISHED";

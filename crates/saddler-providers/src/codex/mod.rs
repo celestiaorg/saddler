@@ -1,23 +1,22 @@
 //! OpenAI Codex provider (`codex app-server` JSON-RPC over stdio).
 //!
-//! The allowlist translation is documented on [`runner`]. App-server is spawned
-//! per turn (the MCP URL is per turn), so there is no warm pool; thread
-//! history persists in the provider's `CODEX_HOME`.
+//! The host server's `mcp__<name>__<tool>` allowlist entries become its
+//! `enabled_tools`, and an allowlist without Edit/Write/NotebookEdit runs in a
+//! read-only sandbox. App-server is spawned per turn (the MCP URL is per
+//! turn), so there is no warm pool; thread history persists in the
+//! provider's `CODEX_HOME`.
 
-pub mod approvals;
-pub mod catalog;
-pub mod client;
-pub mod display;
-pub mod items;
-pub mod locate;
-pub mod login;
-pub mod mcp;
+mod client;
+mod display;
+mod locate;
+mod login;
 mod proc;
-pub mod rpc;
-pub mod runner;
-pub mod server;
-pub mod status;
-pub mod types;
+internal_mods!(
+    approvals, catalog, items, mcp, rpc, runner, server, status, types
+);
+
+pub use login::CodexLogin;
+pub use mcp::{NO_SKILLS, NO_SUBAGENTS};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -36,7 +35,8 @@ pub const LOGIN_HINT: &str = "codex login";
 /// How the provider finds its binary, home and credentials.
 #[derive(Debug, Clone, Default)]
 pub struct CodexConfig {
-    /// The native `codex` binary; empty = found by [`locate::locate`].
+    /// The native `codex` binary; empty = `codex` on `PATH`, the usual
+    /// per-user dirs, then the Homebrew cask locations.
     pub bin: String,
     /// The `CODEX_HOME` this provider owns (auth, threads, project trust);
     /// empty = `<temp>/saddler-codex-home`. Use a durable dir so threads
@@ -54,8 +54,8 @@ pub struct CodexConfig {
     /// Environment variables spawned app-servers must not inherit (secrets),
     /// for probes and turns; turns add [`TurnRequest::env_scrub`].
     pub env_scrub: Vec<String>,
-    /// Extra `-c key=value` overrides for turns, e.g. [`mcp::NO_SKILLS`] and
-    /// [`mcp::NO_SUBAGENTS`] when the app serves skills or delegation itself.
+    /// Extra `-c key=value` overrides for turns, e.g. [`NO_SKILLS`] and
+    /// [`NO_SUBAGENTS`] when the app serves skills or delegation itself.
     pub config_overrides: Vec<String>,
 }
 
@@ -120,7 +120,7 @@ impl CodexProvider {
 
     /// Starts a ChatGPT browser sign-in. Credentials land in the provider's
     /// `CODEX_HOME`, never `~/.codex`.
-    pub async fn start_login(&self) -> Result<login::CodexLogin, String> {
+    pub async fn start_login(&self) -> Result<CodexLogin, String> {
         let bin = locate::locate(&self.cfg.bin)?;
         let env = self.cfg.probe_env();
         self.logins
@@ -147,12 +147,6 @@ impl CodexProvider {
     /// Stops a pending sign-in started by [`CodexProvider::start_login`].
     pub async fn cancel_login(&self, login_id: &str) {
         self.logins.cancel(login_id).await;
-    }
-
-    /// Seeds the cache a successful live list fills.
-    #[cfg(feature = "testing")]
-    pub fn remember_models(&self, models: Vec<types::Model>) {
-        self.remember(Some(models));
     }
 
     fn remember(&self, models: Option<Vec<types::Model>>) {

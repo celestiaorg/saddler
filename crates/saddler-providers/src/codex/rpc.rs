@@ -51,6 +51,7 @@ pub enum RpcError {
 
 impl RpcError {
     /// Whether the call was cancelled.
+    #[cfg(test)]
     pub fn is_canceled(&self) -> bool {
         matches!(self, Self::Canceled)
     }

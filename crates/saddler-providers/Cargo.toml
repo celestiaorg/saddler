@@ -27,8 +27,8 @@ cursor = [
     "dep:zip",
 ]
 compatible = ["dep:parking_lot", "dep:reqwest", "dep:base64", "dep:chrono"]
-# Test doubles: `claude::testing::NdjsonScript`, `CodexProvider::remember_models`,
-# `CursorProvider::remember_models`.
+# Test doubles (`claude::testing::NdjsonScript`) and the hidden internals
+# this crate's integration tests drive.
 testing = ["saddler-core/testing"]
 
 [dependencies]
@@ -54,6 +54,7 @@ zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 saddler-core = { workspace = true, features = ["testing"] }
+saddler-providers = { path = ".", default-features = false, features = ["testing"] }
 saddler-mcp.workspace = true
 saddler-store = { workspace = true, features = ["memory", "conformance"] }
 rusqlite.workspace = true

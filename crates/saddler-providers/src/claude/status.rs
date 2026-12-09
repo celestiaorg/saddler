@@ -171,11 +171,6 @@ pub fn classify(
     }
 }
 
-/// Whether a spawn error means `claude` is not installed.
-pub fn binary_missing(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::NotFound
-}
-
 /// The version token of `2.1.224 (Claude Code)`.
 pub fn parse_version(raw: &str) -> String {
     let s = raw.trim();
@@ -293,14 +288,6 @@ mod tests {
         let raw = br#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#;
         assert!(parse_auth_status(raw).is_none());
         assert!(parse_auth_status(b"not-json").is_none());
-    }
-
-    #[test]
-    fn missing_binary() {
-        assert!(binary_missing(&std::io::Error::from(
-            std::io::ErrorKind::NotFound
-        )));
-        assert!(!binary_missing(&std::io::Error::other("exit status 1")));
     }
 
     #[test]
