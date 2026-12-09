@@ -45,10 +45,13 @@ enum Op {
 /// What is stored: complete text, thinking, tool_use and tool_result
 /// blocks, finished compactions, delivered steers and model fallbacks, the
 /// provider's resume handle (as `provider_ref`), and the turn's usage on the
-/// message that ends it. Deltas, `Usage`, `Notice` and `PlanProposal` are
-/// live only. A cancelled or failed turn keeps every block completed before
-/// it stopped; text that was still streaming (deltas without a final
-/// `Text`) is not stored.
+/// message that ends it. `Usage`, `Notice` and `PlanProposal` are live
+/// only. A complete `Text` replaces the parent-turn `TextDelta`s before it,
+/// and a message boundary or tool call drops them; when the turn stops first,
+/// `finish` / `finish_failed` store the streamed text as a `text` block on
+/// the last assistant message. A cancelled or failed turn therefore keeps
+/// every completed block plus that partial text. `ThinkingDelta`s and
+/// nested (`parent`) deltas are live only.
 pub struct Recorder {
     state: Mutex<State>,
     worker: Mutex<Option<JoinHandle<Result<()>>>>,
@@ -79,6 +82,8 @@ struct State {
     uuid_msgs: HashMap<String, Vec<String>>,
     /// The latest top-level assistant text.
     last_text: String,
+    /// Parent-turn text deltas not yet covered by a complete `Text`.
+    pending_text: String,
 }
 
 impl Recorder {
@@ -120,6 +125,11 @@ impl Recorder {
             let mut s = self.state();
             if s.tx.is_none() {
                 return Ok(());
+            }
+            if !s.pending_text.is_empty() {
+                s.ensure(Role::Assistant);
+                let text = std::mem::take(&mut s.pending_text);
+                s.append(ContentBlock::text(&text));
             }
             s.close(Completion {
                 status,
@@ -201,6 +211,7 @@ impl State {
                 self.note_uuid(&uuid);
                 self.append(ContentBlock::text(&text).with_parent(&parent));
                 if parent.is_empty() {
+                    self.pending_text.clear();
                     self.last_text = text;
                 }
             }
@@ -237,6 +248,9 @@ impl State {
                 if !st.id.is_empty() && self.tool_ids.contains_key(&st.id) {
                     return;
                 }
+                // Text streamed before a tool call is final by now; a provider
+                // that sent no `Text` for it does not record it.
+                self.pending_text.clear();
                 self.ensure(Role::Assistant);
                 self.note_uuid(&st.uuid);
                 let internal = uuid::Uuid::now_v7().to_string();
@@ -322,6 +336,7 @@ impl State {
                 retracted_uuids,
                 uuid,
             } => {
+                self.pending_text.clear();
                 self.retract(&retracted_uuids);
                 let (from, to) = (from_model.trim(), to_model.trim());
                 if to.is_empty() || to == self.last_fallback_to {
@@ -360,8 +375,12 @@ impl State {
                     duration_ms: r.duration_ms,
                 });
             }
-            AgentEvent::TextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
+            AgentEvent::TextDelta { text, parent } => {
+                if parent.is_empty() {
+                    self.pending_text.push_str(&text);
+                }
+            }
+            AgentEvent::ThinkingDelta { .. }
             | AgentEvent::Usage(_)
             | AgentEvent::Notice { .. }
             | AgentEvent::PlanProposal { .. } => {}
@@ -383,7 +402,15 @@ impl State {
         if self.cur_role == Some(role) {
             return;
         }
+        // Deltas streamed after a tool result belong to the assistant
+        // message about to open.
+        let pending = if role == Role::Assistant {
+            std::mem::take(&mut self.pending_text)
+        } else {
+            String::new()
+        };
         self.close(Completion::complete());
+        self.pending_text = pending;
         let id = uuid::Uuid::now_v7().to_string();
         self.send(Op::Open(NewMessage {
             id: id.clone(),
@@ -406,6 +433,7 @@ impl State {
     }
 
     fn close(&mut self, c: Completion) {
+        self.pending_text.clear();
         if self.cur_role.take().is_some() {
             let id = std::mem::take(&mut self.cur_msg);
             self.send(Op::Complete(id, c));
@@ -574,6 +602,141 @@ mod tests {
         assert_eq!(t.last().unwrap().stream_status, StreamStatus::Error);
         let sess = store.get_session(&s.id).await.unwrap().unwrap();
         assert_eq!(sess.status, SessionStatus::Idle);
+    }
+
+    fn delta(t: &str, parent: &str) -> AgentEvent {
+        AgentEvent::TextDelta {
+            text: t.into(),
+            parent: parent.into(),
+        }
+    }
+
+    fn texts(t: &[Message]) -> Vec<String> {
+        t.iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| b.as_text())
+            .map(|p| p.text)
+            .collect()
+    }
+
+    async fn emit_then(
+        events: Vec<AgentEvent>,
+        failed: bool,
+    ) -> (Arc<MemoryStore>, String, Vec<Message>) {
+        let (store, s) = setup().await;
+        let rec = Recorder::new(store.clone(), &s.id, "scripted", "m1");
+        for ev in events {
+            rec.emit(ev);
+        }
+        if failed {
+            rec.finish_failed().await.unwrap();
+        } else {
+            rec.finish().await.unwrap();
+        }
+        let t = store.transcript(&s.id).await.unwrap();
+        (store, s.id, t)
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_keeps_partial_text() {
+        let (_, _, t) = emit_then(vec![delta("Hel", ""), delta("lo", "")], false).await;
+        assert_eq!(
+            shape(&t),
+            [(Role::User, vec!["text"]), (Role::Assistant, vec!["text"])]
+        );
+        assert_eq!(texts(&t), ["go", "Hello"]);
+        assert_eq!(t[1].stream_status, StreamStatus::Complete);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_keeps_partial_text_as_error() {
+        let (store, id, t) = emit_then(vec![text("Done.", "u1"), delta("More", "")], true).await;
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (Role::Assistant, vec!["text", "text"])
+            ]
+        );
+        assert_eq!(texts(&t), ["go", "Done.", "More"]);
+        assert_eq!(t[1].stream_status, StreamStatus::Error);
+        let sess = store.get_session(&id).await.unwrap().unwrap();
+        assert_eq!(sess.status, SessionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn complete_text_replaces_its_deltas() {
+        for end in [true, false] {
+            let mut evs = vec![delta("Hi", ""), delta(" there", ""), text("Hi there", "u1")];
+            if end {
+                evs.push(AgentEvent::TurnEnd(TurnResult::default()));
+            }
+            let (_, _, t) = emit_then(evs, false).await;
+            assert_eq!(texts(&t), ["go", "Hi there"]);
+        }
+        let (_, _, t) = emit_then(
+            vec![
+                delta("unsent", ""),
+                AgentEvent::TurnEnd(TurnResult::default()),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(
+            texts(&t),
+            ["go"],
+            "a finished turn stores only complete text"
+        );
+    }
+
+    #[tokio::test]
+    async fn deltas_across_a_tool_step() {
+        let (_, _, t) = emit_then(
+            vec![
+                delta("Look", ""),
+                text("Looking", "u1"),
+                delta("no final text", ""),
+                step("t1"),
+                result("t1"),
+                delta("Fou", ""),
+                delta("nd", ""),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (Role::Assistant, vec!["text", "tool_use"]),
+                (Role::User, vec!["tool_result"]),
+                (Role::Assistant, vec!["text"]),
+            ]
+        );
+        assert_eq!(texts(&t), ["go", "Looking", "Found"]);
+    }
+
+    #[tokio::test]
+    async fn nested_deltas_are_not_stored() {
+        let (_, _, t) = emit_then(
+            vec![
+                step("task"),
+                delta("sub", "task"),
+                delta("Wait", ""),
+                delta("ing", ""),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (Role::Assistant, vec!["tool_use", "text"])
+            ]
+        );
+        assert_eq!(texts(&t), ["go", "Waiting"]);
+        assert!(t[1].content[1].parent_tool_use_id().is_empty());
     }
 
     #[tokio::test]
@@ -796,13 +959,6 @@ mod tests {
                 structured_output: Some(answer.clone()),
                 ..Default::default()
             })
-        };
-        let texts = |t: &[Message]| -> Vec<String> {
-            t.iter()
-                .flat_map(|m| &m.content)
-                .filter_map(|b| b.as_text())
-                .map(|p| p.text)
-                .collect()
         };
 
         let (store, s) = setup().await;

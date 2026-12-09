@@ -562,7 +562,7 @@ What each `AgentEvent` means for a UI, and what the `Recorder` keeps:
 | Event | Meaning | Recorded |
 |---|---|---|
 | `Init` | The harness started; carries the resume handle so far, the model and MCP server states (a `failed` host server means the app's tools are missing). | handle → `provider_ref` |
-| `TextDelta`, `ThinkingDelta` | Streaming fragments (`include_partials` and `caps().partials`). | no |
+| `TextDelta`, `ThinkingDelta` | Streaming fragments (`include_partials` and `caps().partials`). | parent-turn text only if the turn stops before its `Text` (see below) |
 | `Text` | A complete assistant text block. It repeats the deltas: replace them. | `text` block |
 | `Thinking` | A complete reasoning block; empty text plus a signature when redacted. | `thinking` block |
 | `ThinkingTokens` | A running token estimate for redacted thinking ("thinking ~N tokens"). | on the next `thinking` block |
@@ -610,7 +610,11 @@ async fn record(
 Both close the open message, set the session idle and wait for every queued
 write; `finish_failed` marks the open message `Error` (a failed turn emits no
 `TurnEnd`). A cancelled or failed turn keeps every block completed before it
-stopped; text still streaming (deltas without a final `Text`) is not stored.
+stopped, plus the text that was still streaming: parent-turn `TextDelta`s not
+yet covered by a complete `Text` are stored as a `text` block on the last
+assistant message. A complete `Text` always replaces its deltas, so a turn that
+finishes normally stores each text once. Thinking deltas (no signature yet)
+and nested subagent deltas are not stored.
 To show events as well, wrap it: `move |ev| { ui(&ev); recorder.emit(ev) }`.
 
 ### Structured output
