@@ -246,7 +246,7 @@ async fn compatible_refuses_secret(api: CompatibleApi, body: String) {
     };
     p.run_turn(req, cx).await.unwrap();
     let sent = &seen.lock()[0];
-    assert_eq!(sent.path, api.path());
+    assert_eq!(sent.path, format!("/v1{}", api.path()));
     assert!(
         sent.body.contains(r#""name":"ok""#) && !sent.body.contains("secret"),
         "{}",

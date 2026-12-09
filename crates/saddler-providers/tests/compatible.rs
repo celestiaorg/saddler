@@ -1,5 +1,5 @@
 //! Opt-in live smoke against a real OpenAI-compatible endpoint. Skipped
-//! unless `SADDLER_LIVE=1` and `SADDLER_COMPATIBLE_BASE_URL` (without `/v1`)
+//! unless `SADDLER_LIVE=1` and `SADDLER_COMPATIBLE_BASE_URL` (a `base_url`)
 //! and `SADDLER_COMPATIBLE_MODEL` are set. `SADDLER_COMPATIBLE_API_KEY` is
 //! optional for local servers; `SADDLER_COMPATIBLE_API=chat` picks Chat
 //! Completions instead of Responses.

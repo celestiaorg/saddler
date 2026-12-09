@@ -856,12 +856,83 @@ async fn client_ping_cases() {
 }
 
 #[test]
-fn endpoint_trims_slash() {
-    let c = Client::new(&Config {
-        base_url: "https://api.openai.com/".into(),
-        ..Default::default()
-    });
-    assert_eq!(c.endpoint(), "https://api.openai.com/v1/responses");
+fn endpoint_shapes() {
+    let cases = [
+        ("https://api.openai.com", "https://api.openai.com/v1"),
+        ("https://api.openai.com/", "https://api.openai.com/v1"),
+        ("http://localhost:1234", "http://localhost:1234/v1"),
+        (" http://localhost:1234// ", "http://localhost:1234/v1"),
+        ("https://api.openai.com/v1", "https://api.openai.com/v1"),
+        ("https://api.openai.com/v1/", "https://api.openai.com/v1"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ),
+        (
+            "https://res.openai.azure.com/openai/v1",
+            "https://res.openai.azure.com/openai/v1",
+        ),
+    ];
+    for (base, root) in cases {
+        for api in [CompatibleApi::Responses, CompatibleApi::ChatCompletions] {
+            let c = Client::new(&Config {
+                base_url: base.into(),
+                api,
+                ..Default::default()
+            });
+            assert_eq!(c.api_root(), root, "{base}");
+            assert_eq!(c.endpoint(), format!("{root}{}", api.path()), "{base}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn base_url_with_path_is_the_api_root() {
+    let (base, seen) = serve(|_, req| {
+        if req.path.ends_with("/models") {
+            return (200, JSON, json!({"data": [{"id": "m"}]}).to_string());
+        }
+        if req.path.ends_with("/chat/completions") {
+            let b = json!({"choices": [{"message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"}]});
+            return (200, JSON, b.to_string());
+        }
+        (200, JSON, text_body("r1", "hi"))
+    })
+    .await;
+    for (suffix, prefix) in [("", "/v1"), ("/v1beta/openai/", "/v1beta/openai")] {
+        for api in [CompatibleApi::Responses, CompatibleApi::ChatCompletions] {
+            seen.lock().clear();
+            let cfg = Config {
+                api,
+                ..test_config(&format!("{base}{suffix}"))
+            };
+            let client = Client::new(&cfg);
+            assert_eq!(client.list_models().await.unwrap()[0].id, "m");
+            let (cx, _, _) = context(None);
+            let res = harness(cfg)
+                .run_turn(
+                    TurnRequest {
+                        model: "gpt-5".into(),
+                        prompt: "x".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.text, "hi");
+            let paths: Vec<String> = seen.lock().iter().map(|s| s.path.clone()).collect();
+            assert_eq!(
+                paths,
+                [
+                    format!("{prefix}/models"),
+                    format!("{prefix}{}", api.path())
+                ],
+                "{suffix} {api:?}"
+            );
+        }
+    }
 }
 
 // ---- status

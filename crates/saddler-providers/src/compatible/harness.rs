@@ -160,26 +160,9 @@ impl Harness<'_> {
                     &emitter,
                 )
                 .await;
-            let round = match round {
-                Ok(r) => r,
-                Err(RoundError::Canceled) => {
-                    return Err(self.canceled(&req, start, &text, usage, total, &last_id));
-                }
-                Err(RoundError::Failed(msg)) => {
-                    return Err(ProviderError::failed(msg)
-                        .with_partial(self.result(&req, start, &text, usage, total, &last_id)));
-                }
-            };
-            if !round.resp_id.is_empty() {
-                last_id = round.resp_id;
-            }
-            if round.usage.input_tokens > 0 || round.usage.output_tokens > 0 {
-                usage = round.usage;
-                total.input_tokens += usage.input_tokens;
-                total.output_tokens += usage.output_tokens;
-                total.cache_read_tokens += usage.cache_read_tokens;
-                total.total_tokens += usage.total_tokens;
-            }
+            let round = round
+                .map_err(|e| self.round_error(e, &req, start, &text, usage, total, &last_id))?;
+            absorb(&round, &mut usage, &mut total, &mut last_id);
             text.push_str(&round.text);
             if !round.text.is_empty() {
                 input.push(assistant_text(&round.text));
@@ -231,22 +214,63 @@ impl Harness<'_> {
             }
         }
 
-        let mut res = self.result(&req, start, &text, usage, total, &last_id);
+        let mut structured = None;
         if req.output_schema.is_some()
             && let Some(answer) = final_text
         {
-            match serde_json::from_str(answer.trim()) {
-                Ok(v) => res.structured_output = Some(v),
+            let mut parsed = parse_json(&answer);
+            // Tool rounds go without the schema (some servers reject the
+            // pair), so a non-JSON answer gets one tool-less round with it.
+            if parsed.is_err() && !tools.is_empty() {
+                input.push(user_text(SCHEMA_RETRY_PROMPT));
+                let round = self
+                    .round(
+                        &req,
+                        &cx.cancel,
+                        &model,
+                        &instructions,
+                        &input,
+                        &[],
+                        &emitter,
+                    )
+                    .await
+                    .map_err(|e| self.round_error(e, &req, start, &text, usage, total, &last_id))?;
+                absorb(&round, &mut usage, &mut total, &mut last_id);
+                text.push_str(&round.text);
+                parsed = parse_json(&round.text);
+            }
+            match parsed {
+                Ok(v) => structured = Some(v),
                 Err(e) => {
                     return Err(ProviderError::failed(format!(
                         "structured output: the reply is not valid JSON ({e})"
                     ))
-                    .with_partial(res));
+                    .with_partial(self.result(&req, start, &text, usage, total, &last_id)));
                 }
             }
         }
+        let mut res = self.result(&req, start, &text, usage, total, &last_id);
+        res.structured_output = structured;
         emitter.emit(AgentEvent::TurnEnd(res.clone()));
         Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn round_error(
+        &self,
+        e: RoundError,
+        req: &TurnRequest,
+        start: Instant,
+        text: &str,
+        usage: Usage,
+        total: Usage,
+        resp_id: &str,
+    ) -> ProviderError {
+        match e {
+            RoundError::Canceled => self.canceled(req, start, text, usage, total, resp_id),
+            RoundError::Failed(msg) => ProviderError::failed(msg)
+                .with_partial(self.result(req, start, text, usage, total, resp_id)),
+        }
     }
 
     async fn build_input(
@@ -298,7 +322,9 @@ impl Harness<'_> {
             .map_err(|e| RoundError::Failed(e.to_string()))?,
             CompatibleApi::ChatCompletions => chat_body(model, instructions, input, tools),
         };
-        if let Some(schema) = &req.output_schema {
+        if let Some(schema) = &req.output_schema
+            && tools.is_empty()
+        {
             set_output_schema(&mut body, api, schema);
         }
         if let (Some(m), Value::Object(map)) = (self.provider.model_by_id(model), &mut body) {
@@ -409,6 +435,33 @@ impl Harness<'_> {
     }
 }
 
+const SCHEMA_RETRY_PROMPT: &str =
+    "Give your final answer now as JSON matching the required schema, with no other text.";
+
+/// The reply as JSON, unwrapped from a ```` ```json ```` fence if it has one.
+fn parse_json(text: &str) -> Result<Value, serde_json::Error> {
+    let t = text.trim();
+    let fenced = t
+        .strip_prefix("```")
+        .and_then(|r| r.strip_suffix("```"))
+        .map(|r| r.strip_prefix("json").unwrap_or(r));
+    serde_json::from_str(fenced.unwrap_or(t))
+}
+
+/// Folds a round's usage and response id into the turn's.
+fn absorb(round: &Round, usage: &mut Usage, total: &mut Usage, last_id: &mut String) {
+    if !round.resp_id.is_empty() {
+        last_id.clone_from(&round.resp_id);
+    }
+    if round.usage.input_tokens > 0 || round.usage.output_tokens > 0 {
+        *usage = round.usage;
+        total.input_tokens += usage.input_tokens;
+        total.output_tokens += usage.output_tokens;
+        total.cache_read_tokens += usage.cache_read_tokens;
+        total.total_tokens += usage.total_tokens;
+    }
+}
+
 /// Fresh prompt tokens: input minus cache reads (input as is when the
 /// provider reports more cached than total).
 pub fn responses_fresh_input(u: Usage) -> i64 {
@@ -436,7 +489,8 @@ fn terminal_error(label: &str, status: &str, saw_completed: bool) -> Result<(), 
 }
 
 /// Constrains the reply to `schema`: Responses `text.format`, Chat
-/// Completions `response_format`. OpenAI requires a name.
+/// Completions `response_format`. OpenAI requires a name. Only set on rounds
+/// without tools.
 fn set_output_schema(body: &mut Value, api: CompatibleApi, schema: &OutputSchema) {
     let name = match schema.name.trim() {
         "" => "output",
