@@ -34,7 +34,9 @@ pub(crate) const UNARY_TIMEOUT: Duration = Duration::from_secs(60);
 /// bridge never writes itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectError {
+    /// The Connect code (`unauthenticated`, `unavailable`, `internal`, ...).
     pub code: String,
+    /// The bridge's message.
     pub message: String,
     /// The raw `details` JSON; empty when absent.
     pub details: String,
@@ -141,6 +143,7 @@ impl From<ConnectError> for Error {
 }
 
 impl Error {
+    /// A plain failure with `message` and no Connect code.
     pub fn msg(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -175,6 +178,7 @@ impl Error {
         self.connect.as_deref()
     }
 
+    /// Whether the call was cancelled.
     pub fn is_canceled(&self) -> bool {
         self.kind == Kind::Canceled
     }

@@ -12,6 +12,7 @@ use crate::cursor::wire::{decode_struct, flex_int, null_default, raw};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct RunStreamEvent {
+    /// The stream offset, for resuming with `ObserveRun`.
     #[serde(deserialize_with = "null_default")]
     pub offset: String,
     /// The normalized conversation event the turn is folded from.
@@ -36,26 +37,37 @@ pub struct RunStreamEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RunStreamResult {
+    /// The agent (conversation) id.
     #[serde(deserialize_with = "null_default")]
     pub agent_id: String,
+    /// The run id.
     #[serde(deserialize_with = "null_default")]
     pub run_id: String,
     /// RUN_LIFECYCLE_STATUS_*.
     #[serde(deserialize_with = "null_default")]
     pub status: String,
+    /// The run's result; `None` when the stream ended without one.
     pub result: Option<RunResult>,
 }
 
+/// [`SdkMessage::kind`] of a run status change.
 pub const MSG_STATUS: &str = "status";
+/// [`SdkMessage::kind`] of a thinking fragment.
 pub const MSG_THINKING: &str = "thinking";
+/// [`SdkMessage::kind`] of assistant text.
 pub const MSG_ASSISTANT: &str = "assistant";
+/// [`SdkMessage::kind`] of a user message.
 pub const MSG_USER: &str = "user";
+/// [`SdkMessage::kind`] of a tool call update.
 pub const MSG_TOOL_CALL: &str = "tool_call";
+/// [`SdkMessage::kind`] of token usage.
 pub const MSG_USAGE: &str = "usage";
+/// [`SdkMessage::kind`] of a system message.
 pub const MSG_SYSTEM: &str = "system";
 /// SDKTaskMessage: task/subagent status, not compaction. Summaries arrive as
 /// interaction updates.
 pub const MSG_TASK: &str = "task";
+/// [`SdkMessage::kind`] of a request for the user.
 pub const MSG_REQUEST: &str = "request";
 
 /// tool_call statuses. The bridge sends "running" (not the CLI's
@@ -63,11 +75,16 @@ pub const MSG_REQUEST: &str = "request";
 /// read emits "running" and then nothing. The runner treats any non-running
 /// status as terminal.
 pub const TOOL_RUNNING: &str = "running";
+/// A tool call that finished.
 pub const TOOL_COMPLETED: &str = "completed";
+/// A tool call that failed (rarely sent).
 pub const TOOL_ERROR: &str = "error";
 
+/// A status message: the run is going.
 pub const STATUS_RUNNING: &str = "RUNNING";
+/// A status message: the run finished.
 pub const STATUS_FINISHED: &str = "FINISHED";
+/// A status message: the run failed.
 pub const STATUS_ERROR: &str = "ERROR";
 
 /// The tool_call `name` of every MCP tool; server and tool live in the args.
@@ -78,28 +95,37 @@ pub const TOOL_NAME_MCP: &str = "mcp";
 /// snake_case or camelCase keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SdkMessage {
+    /// One of the `MSG_*` kinds.
     pub kind: String,
+    /// The agent (conversation) id.
     pub agent_id: String,
+    /// The run id.
     pub run_id: String,
     /// status: RUNNING | FINISHED | ERROR. tool_call: running | completed.
     pub status: String,
     /// status: on ERROR, the provider's own reason. The proto RunResult has
     /// no error field, so this is the only place the reason crosses the wire.
     pub message: String,
+    /// The system message subtype.
     pub subtype: String,
     /// thinking text; the final thinking frame is empty and carries the
     /// duration.
     pub text: String,
+    /// How long the thinking block took, on its final frame.
     pub thinking_duration_ms: i64,
     /// assistant / user body.
     pub content: Option<MessageContent>,
+    /// The tool call id (tool_call).
     pub call_id: String,
+    /// The tool name (tool_call); `mcp` for every MCP tool ([`TOOL_NAME_MCP`]).
     pub name: String,
     /// Verbatim args JSON; empty when absent.
     pub args: String,
     /// Verbatim result JSON; empty when absent.
     pub result: String,
+    /// Which of `args` and `result` the SDK clipped.
     pub truncated: Truncation,
+    /// Token usage (usage).
     pub usage: Option<TokenUsage>,
 }
 
@@ -228,13 +254,16 @@ fn json_string(raw: &str) -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Truncation {
+    /// The args were clipped.
     #[serde(deserialize_with = "null_default")]
     pub args: bool,
+    /// The result was clipped.
     #[serde(deserialize_with = "null_default")]
     pub result: bool,
 }
 
 impl Truncation {
+    /// Whether anything was clipped.
     pub fn any(&self) -> bool {
         self.args || self.result
     }
@@ -245,8 +274,10 @@ impl Truncation {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolCallArgs {
+    /// The MCP server name.
     #[serde(deserialize_with = "null_default")]
     pub provider_identifier: String,
+    /// The tool name on that server.
     #[serde(deserialize_with = "null_default")]
     pub tool_name: String,
     /// Verbatim; empty when absent.
@@ -315,8 +346,10 @@ impl SdkMessage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MessageContent {
+    /// `assistant` or `user`.
     #[serde(deserialize_with = "null_default")]
     pub role: String,
+    /// The blocks; only `text` ones are read.
     #[serde(deserialize_with = "null_default")]
     pub content: Vec<ContentBlock>,
 }
@@ -325,8 +358,10 @@ pub struct MessageContent {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ContentBlock {
+    /// The block type (`text`, ...).
     #[serde(rename = "type", deserialize_with = "null_default")]
     pub kind: String,
+    /// The text of a `text` block.
     #[serde(deserialize_with = "null_default")]
     pub text: String,
 }
@@ -348,16 +383,22 @@ impl MessageContent {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// Uncached prompt tokens.
     #[serde(deserialize_with = "flex_int")]
     pub input_tokens: i64,
+    /// Generated tokens.
     #[serde(deserialize_with = "flex_int")]
     pub output_tokens: i64,
+    /// Prompt tokens served from cache.
     #[serde(deserialize_with = "flex_int")]
     pub cache_read_tokens: i64,
+    /// Prompt tokens written to cache.
     #[serde(deserialize_with = "flex_int")]
     pub cache_write_tokens: i64,
+    /// All tokens.
     #[serde(deserialize_with = "flex_int")]
     pub total_tokens: i64,
+    /// Reasoning tokens, when reported.
     #[serde(deserialize_with = "flex_int", skip_serializing_if = "is_zero")]
     pub reasoning_tokens: i64,
 }
@@ -387,9 +428,13 @@ pub fn sub_usage(total: &TokenUsage, sub: &TokenUsage) -> TokenUsage {
     }
 }
 
+/// An interaction update: compaction summary started.
 pub const DELTA_SUMMARY_STARTED: &str = "summary-started";
+/// An interaction update: compaction summary finished.
 pub const DELTA_SUMMARY_COMPLETED: &str = "summary-completed";
+/// An interaction update: a summary fragment.
 pub const DELTA_SUMMARY: &str = "summary";
+/// An interaction update: the model turn ended (carries usage).
 pub const DELTA_TURN_ENDED: &str = "turn-ended";
 
 /// The InteractionUpdate type and its body, from either the SDK's
@@ -452,21 +497,29 @@ pub fn parse_interaction_type(input: &str) -> (String, String) {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RunResult {
+    /// The run id.
     #[serde(deserialize_with = "null_default")]
     pub run_id: String,
+    /// The agent (conversation) id.
     #[serde(deserialize_with = "null_default")]
     pub agent_id: String,
+    /// The bridge request id.
     #[serde(deserialize_with = "null_default")]
     pub request_id: String,
     /// RUN_LIFECYCLE_STATUS_*.
     #[serde(deserialize_with = "null_default")]
     pub status: String,
+    /// The final assistant text.
     #[serde(deserialize_with = "null_default")]
     pub result: String,
+    /// The failure, when the run failed.
     pub error: Option<RunError>,
+    /// The model the run used.
     pub model: Option<ModelSelection>,
+    /// The run's wall time.
     #[serde(deserialize_with = "flex_int")]
     pub duration_ms: i64,
+    /// Token usage across the run.
     pub usage: Option<TokenUsage>,
     /// Set when the run had `SendOptions.output_schema` and the reply
     /// matched it.
@@ -477,17 +530,25 @@ pub struct RunResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct RunError {
+    /// The failure message.
     #[serde(deserialize_with = "null_default")]
     pub message: String,
+    /// The failure code.
     #[serde(deserialize_with = "null_default")]
     pub code: String,
 }
 
+/// The run is being created.
 pub const RUN_CREATING: &str = "RUN_LIFECYCLE_STATUS_CREATING";
+/// The run is going.
 pub const RUN_RUNNING: &str = "RUN_LIFECYCLE_STATUS_RUNNING";
+/// The run finished.
 pub const RUN_FINISHED: &str = "RUN_LIFECYCLE_STATUS_FINISHED";
+/// The run failed.
 pub const RUN_ERROR: &str = "RUN_LIFECYCLE_STATUS_ERROR";
+/// The run was cancelled.
 pub const RUN_CANCELLED: &str = "RUN_LIFECYCLE_STATUS_CANCELLED";
+/// The run expired.
 pub const RUN_EXPIRED: &str = "RUN_LIFECYCLE_STATUS_EXPIRED";
 
 /// Whether a lifecycle status is terminal. Non-terminal ones
@@ -509,6 +570,7 @@ pub fn run_result_is_error(r: Option<&RunResult>) -> bool {
 }
 
 impl RunResult {
+    /// Whether the run ended badly ([`run_result_is_error`]).
     pub fn is_error(&self) -> bool {
         run_result_is_error(Some(self))
     }

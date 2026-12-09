@@ -11,6 +11,7 @@ use crate::claude::stream::parse_line;
 pub struct NdjsonScript;
 
 impl NdjsonScript {
+    /// A [`ScriptedProvider`] replaying `lines`.
     #[allow(clippy::new_ret_no_self)]
     pub fn new<I>(lines: I) -> ScriptedProvider
     where

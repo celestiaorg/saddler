@@ -21,8 +21,11 @@ const PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// A failed request. `Canceled` means the turn's token fired.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
+    /// The turn's cancellation token fired.
     #[error("context canceled")]
     Canceled,
+    /// The request failed; the message says why (HTTP status and body,
+    /// transport error).
     #[error("{0}")]
     Failed(String),
 }
@@ -43,14 +46,19 @@ pub fn default_http() -> reqwest::Client {
 /// the chat would look frozen while the model is still generating.
 #[derive(Clone)]
 pub struct Client {
+    /// The server root without `/v1`.
     pub base_url: String,
+    /// Sent as `Authorization: Bearer`; empty sends none.
     pub api_key: String,
+    /// Extra headers on every request.
     pub extra_headers: BTreeMap<String, String>,
+    /// The wire API turns use.
     pub api: CompatibleApi,
     http: reqwest::Client,
 }
 
 impl Client {
+    /// A client for `p` with its own HTTP client.
     pub fn new(p: &CompatibleProvider) -> Self {
         Self {
             base_url: p.base_url.clone(),
@@ -271,7 +279,8 @@ impl Client {
         Ok(())
     }
 
-    /// `GET {base}/v1/models`, sorted by id. Errors read like [`Client::ping`]'s.
+    /// `GET {base}/v1/models`, sorted by id. Errors read like
+    /// [`Client::ping`]'s.
     pub async fn list_models(&self) -> Result<Vec<CompatibleModel>, String> {
         let url = self.url("/v1/models");
         let mut resp = self

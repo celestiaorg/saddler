@@ -215,6 +215,8 @@ pub fn parse_auth_status(out: &[u8]) -> Option<ProviderStatus> {
     })
 }
 
+/// The human label of Claude Code's `apiProvider` (`firstParty` → "Anthropic
+/// API", `bedrock` → "Amazon Bedrock", ...).
 pub fn format_provider(api_provider: &str) -> String {
     match api_provider.trim().to_lowercase().as_str() {
         "" | "firstparty" => "Anthropic API",
@@ -226,6 +228,8 @@ pub fn format_provider(api_provider: &str) -> String {
     .to_owned()
 }
 
+/// The human label of how Claude Code is signed in, preferring the subscription
+/// plan (`Claude Max account`) over the auth method.
 pub fn format_login_method(auth_method: &str, subscription_type: &str) -> String {
     let by_plan = match subscription_type.trim().to_lowercase().as_str() {
         "team" => "Claude Team account",

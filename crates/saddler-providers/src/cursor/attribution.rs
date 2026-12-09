@@ -33,17 +33,20 @@ pub(crate) const ATTRIBUTION_PRELOAD_REL: &str = "dist/saddler-attribution-provi
 /// The bridge's ESM entry the preload must be imported from.
 pub(crate) const ATTRIBUTION_ENTRYPOINT_REL: &str = "dist/bin/cursor-sdk-bridge.js";
 
+/// Why the installed bridge could not be patched.
 #[derive(Debug, thiserror::Error)]
 pub enum PatchError {
     /// No SDK bundle matched the known anchors (wrong SDK version, or not a
     /// full Install tree).
     #[error("{0}")]
     Unsupported(String),
+    /// Reading or writing the bridge files failed.
     #[error("{0}")]
     Io(String),
 }
 
 impl PatchError {
+    /// Whether the bridge is not one saddler knows how to patch.
     pub fn unsupported(&self) -> bool {
         matches!(self, Self::Unsupported(_))
     }

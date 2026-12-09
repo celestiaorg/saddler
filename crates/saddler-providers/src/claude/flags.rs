@@ -185,8 +185,11 @@ fn row(id: &str, label: &str, with_context: bool, context_window: i64) -> ModelC
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProbedModel {
+    /// The id the CLI accepts (`opus`, `sonnet[1m]`, a full model id).
     pub value: String,
+    /// The concrete model the value resolves to.
     pub resolved_model: String,
+    /// The CLI's label for it.
     pub display_name: String,
 }
 

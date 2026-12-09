@@ -82,14 +82,20 @@ const MEMBER_LIMIT: u64 = 512 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstallPhase {
+    /// Looking up the pinned release.
     Resolving,
+    /// Downloading the wheel.
     Downloading,
+    /// Checking the wheel's sha256.
     Verifying,
+    /// Unpacking and patching the bridge.
     Extracting,
+    /// The bridge is installed.
     Done,
 }
 
 impl InstallPhase {
+    /// The lowercase name.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Resolving => "resolving",
@@ -104,9 +110,13 @@ impl InstallPhase {
 /// One progress tick; `total` is 0 when unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallProgress {
+    /// The current step.
     pub phase: InstallPhase,
+    /// A human line for the step.
     pub message: String,
+    /// Bytes done so far.
     pub current: i64,
+    /// Bytes in total; 0 when unknown.
     pub total: i64,
 }
 

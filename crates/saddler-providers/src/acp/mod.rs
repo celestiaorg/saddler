@@ -34,6 +34,7 @@ const MODELS_TTL: Duration = Duration::from_secs(5 * 60);
 pub struct AcpAgent {
     /// The persisted provider slug (model refs are `<id>/<model>`).
     pub id: String,
+    /// The human label ([`saddler_core::Provider::label`]).
     pub label: String,
     /// The binary looked up by [`find_binary`].
     pub bin: String,
@@ -46,6 +47,7 @@ pub struct AcpAgent {
     /// The agent's own tools to switch off, each with the tool to use
     /// instead (empty: none), through [`AcpAgent::tool_block`].
     pub blocked_tools: Vec<(String, String)>,
+    /// How `blocked_tools` are switched off.
     pub tool_block: AcpToolBlock,
 }
 
@@ -65,8 +67,11 @@ pub enum AcpToolBlock {
     GeminiDirHook,
 }
 
+/// The Antigravity agent's id (`agy acp`).
 pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
+/// The OpenCode agent's id (`opencode acp`).
 pub const PROVIDER_OPENCODE: &str = "opencode";
+/// The Grok agent's id (`grok agent stdio`).
 pub const PROVIDER_GROK: &str = "grok";
 
 /// The agents saddler ships. Blocked by default: tools that wait on a human
@@ -116,6 +121,7 @@ pub fn builtin_agent(id: &str) -> Option<AcpAgent> {
 /// One ACP provider's setup.
 #[derive(Debug, Clone, Default)]
 pub struct AcpConfig {
+    /// The agent to run: a [`builtin_agent`] or the app's own.
     pub agent: AcpAgent,
     /// The binary to run; `None` resolves `agent.bin` with [`find_binary`].
     pub bin: Option<PathBuf>,
@@ -154,6 +160,7 @@ const CAPS: ProviderCaps = ProviderCaps {
 pub use crate::discover::find_binary;
 
 impl AcpProvider {
+    /// A provider for `cfg`. Spawns nothing until a turn or probe runs.
     pub fn new(cfg: AcpConfig) -> Self {
         Self {
             cfg,
@@ -161,6 +168,7 @@ impl AcpProvider {
         }
     }
 
+    /// The agent this provider runs.
     pub fn agent(&self) -> &AcpAgent {
         &self.cfg.agent
     }

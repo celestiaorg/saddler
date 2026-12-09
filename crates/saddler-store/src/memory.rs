@@ -12,6 +12,7 @@ use crate::{
     merge_patch, new_message, new_session, now_ms, stamp,
 };
 
+/// A [`SessionStore`] held in memory; everything is lost on drop.
 #[derive(Default)]
 pub struct MemoryStore(Mutex<Inner>);
 
@@ -59,6 +60,7 @@ impl Inner {
 }
 
 impl MemoryStore {
+    /// An empty store.
     pub fn new() -> Self {
         Self::default()
     }

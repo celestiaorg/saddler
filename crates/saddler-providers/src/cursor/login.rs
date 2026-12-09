@@ -34,11 +34,17 @@ const REFRESH_LEEWAY_MS: i64 = 7 * 24 * 3600 * 1000;
 /// Cursor's sign-in and key endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthEndpoints {
+    /// The browser sign-in page.
     pub login: String,
+    /// Polled until the sign-in completes.
     pub poll: String,
+    /// Exchanges the refresh token for a new session.
     pub refresh: String,
+    /// Mints an API key from the session.
     pub mint_key: String,
+    /// Lists the account's API keys.
     pub list_keys: String,
+    /// Revokes a minted key.
     pub revoke_key: String,
 }
 
@@ -60,15 +66,21 @@ impl Default for AuthEndpoints {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CursorSession {
+    /// The session access token.
     #[serde(rename = "accessToken")]
     pub access: String,
+    /// The session refresh token.
     #[serde(rename = "refreshToken")]
     pub refresh: String,
+    /// The signed-in email.
     pub email: String,
+    /// The API key minted from the session; bridges run on it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    /// When the minted key expires (unix ms); it is rotated a week before.
     #[serde(skip_serializing_if = "is_zero")]
     pub api_key_expires_at_ms: i64,
+    /// The minted key's id, for revoking it.
     #[serde(skip_serializing_if = "is_zero")]
     pub api_key_id: i64,
 }
@@ -81,7 +93,9 @@ fn is_zero(n: &i64) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CursorLogin {
+    /// Pass to `wait_login` / `cancel_login`.
     pub login_id: String,
+    /// The URL to open in the browser.
     pub auth_url: String,
 }
 

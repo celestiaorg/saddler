@@ -37,9 +37,18 @@ enum Op {
 /// An [`EventSink`] that records one turn into a session.
 ///
 /// `emit` decides message boundaries synchronously and queues the writes; one
-/// task applies them in order. Call [`Recorder::finish`] after the turn to
-/// close the open message, return the session to idle and wait for every
-/// write. Must be created inside a Tokio runtime.
+/// task applies them in order. After the turn, call [`Recorder::finish`]
+/// (`run_turn` returned `Ok`) or [`Recorder::finish_failed`] (`Err`) to close
+/// the open message, return the session to idle and wait for every write.
+/// Must be created inside a Tokio runtime. Create one per turn.
+///
+/// What is stored: complete text, thinking, tool_use and tool_result
+/// blocks, finished compactions, delivered steers and model fallbacks, the
+/// provider's resume handle (as `provider_ref`), and the turn's usage on the
+/// message that ends it. Deltas, `Usage`, `Notice` and `PlanProposal` are
+/// live only. A cancelled or failed turn keeps every block completed before
+/// it stopped; text that was still streaming (deltas without a final
+/// `Text`) is not stored.
 pub struct Recorder {
     state: Mutex<State>,
     worker: Mutex<Option<JoinHandle<Result<()>>>>,
@@ -444,7 +453,10 @@ impl State {
 
 /// A [`HistorySource`] over a [`SessionStore`]. History is rebuilt after the
 /// last message holding a finished compaction with a summary.
-pub struct StoreHistory(pub Arc<dyn SessionStore>);
+pub struct StoreHistory(
+    /// The store holding the session's transcript.
+    pub Arc<dyn SessionStore>,
+);
 
 #[async_trait]
 impl HistorySource for StoreHistory {

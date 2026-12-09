@@ -1,7 +1,6 @@
 //! Permission prompts: the request/decision types, the mode, and the
 //! human-facing prompt text shared by every provider that asks (Claude's
-//! prompt tool, Codex approvals, ACP permission requests, the compatible
-//! Bash gate).
+//! prompt tool, Codex approvals, ACP permission requests).
 
 use std::collections::BTreeSet;
 
@@ -63,6 +62,7 @@ impl PermissionMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PermissionRequest {
+    /// The harness's id for the request or tool call; may be empty.
     pub id: String,
     /// The tool being requested, e.g. "Bash" or "Write".
     pub tool: String,
@@ -78,9 +78,12 @@ pub struct PermissionRequest {
 pub struct PermissionDecision {
     /// A denial carries `reason` back to the model so it can adapt.
     pub allow: bool,
+    /// Why the human refused (shown to the model); ignored on an allow.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
-    /// On an allow, approve the tool for the rest of the turn.
+    /// On an allow, ask the harness not to ask again: Codex accepts for the
+    /// session (`acceptForSession`), ACP picks the agent's `allow_always`
+    /// option. Claude's prompt tool ignores it.
     #[serde(skip_serializing_if = "crate::json::is_false")]
     pub remember: bool,
 }

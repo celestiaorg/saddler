@@ -6,10 +6,95 @@
 //!   change existing data. Each call is atomic.
 //! - [`Recorder`]: an [`saddler_core::EventSink`] that writes a turn's
 //!   [`saddler_core::AgentEvent`]s through a store.
-//! - [`StoreHistory`]: a [`saddler_core::HistorySource`] over a store.
-//! - Engines: `sqlite` (default feature), `memory` and `jsonl`.
+//! - [`StoreHistory`]: a [`saddler_core::HistorySource`] over a store, for
+//!   providers that rebuild input from the transcript (compatible).
+//! - Engines: [`sqlite::SqliteStore`] (default feature `sqlite`),
+//!   `memory::MemoryStore` (feature `memory`) and `jsonl::JsonlStore`
+//!   (feature `jsonl`).
 //! - `conformance` (feature): the behavior every engine must pass.
+//!
+//! # Recording a turn
+//!
+//! The app writes the user message itself, then hands a [`Recorder`] to the
+//! turn as its sink (or calls [`Recorder::emit`](saddler_core::EventSink::emit)
+//! from its own sink). After `run_turn` returns, call [`Recorder::finish`] on
+//! `Ok` and [`Recorder::finish_failed`] on `Err`:
+//!
+//! ```
+//! use std::sync::{Arc, Mutex};
+//!
+//! use saddler_core::{
+//!     AgentEvent, ContentBlock, EventSink, Provider, Role, StreamStatus, TurnContext,
+//!     TurnRequest, TurnResult,
+//! };
+//! use saddler_store::sqlite::SqliteStore;
+//! use saddler_store::{NewMessage, NewSession, Recorder, SessionStore};
+//! use tokio_util::sync::CancellationToken;
+//!
+//! async fn turn(
+//!     provider: &dyn Provider,
+//!     store: Arc<dyn SessionStore>,
+//!     session: &str,
+//!     prompt: &str,
+//! ) -> Result<TurnResult, Box<dyn std::error::Error>> {
+//!     let user = store
+//!         .append_message(session, NewMessage {
+//!             role: Role::User,
+//!             provider: provider.id().into(),
+//!             stream_status: StreamStatus::Complete,
+//!             content: vec![ContentBlock::text(prompt)],
+//!             ..Default::default()
+//!         })
+//!         .await?;
+//!     let recorder = Arc::new(Recorder::new(store.clone(), session, provider.id(), ""));
+//!     let cx = TurnContext::new(CancellationToken::new(), recorder.clone());
+//!     let req = TurnRequest {
+//!         prompt: prompt.into(),
+//!         session_id: session.into(),
+//!         user_message_id: user.id,
+//!         ..Default::default()
+//!     };
+//!     match provider.run_turn(req, cx).await {
+//!         Ok(r) => {
+//!             recorder.finish().await?;
+//!             Ok(r)
+//!         }
+//!         Err(e) => {
+//!             recorder.finish_failed().await?;
+//!             Err(e.into())
+//!         }
+//!     }
+//! }
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // The app owns the connection; saddler's tables get a prefix.
+//! let conn = rusqlite::Connection::open_in_memory()?;
+//! let store: Arc<dyn SessionStore> =
+//!     Arc::new(SqliteStore::open(Arc::new(Mutex::new(conn)), "saddler_").await?);
+//! let session = store.create_session(NewSession::default()).await?;
+//!
+//! // What a provider would emit:
+//! let rec = Recorder::new(store.clone(), &session.id, "demo", "demo-model");
+//! rec.emit(AgentEvent::Text {
+//!     text: "Hello.".into(),
+//!     uuid: String::new(),
+//!     parent: String::new(),
+//! });
+//! rec.finish().await?;
+//!
+//! let t = store.transcript(&session.id).await?;
+//! assert_eq!(t[0].role, Role::Assistant);
+//! assert_eq!(t[0].stream_status, StreamStatus::Complete);
+//! assert_eq!(t[0].content[0].as_text().unwrap().text, "Hello.");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! `memory::MemoryStore::new()` and `jsonl::JsonlStore::open(dir)` drop in
+//! for `SqliteStore`.
 
+#![warn(missing_docs)]
 // Engine helpers below are unused when only the trait and recorder are built.
 #![cfg_attr(
     not(any(test, feature = "memory", feature = "sqlite", feature = "jsonl")),
@@ -33,33 +118,47 @@ use serde_json::Value;
 
 pub use recorder::{Recorder, StoreHistory};
 
+/// A store call's result.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
+/// Why a store call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    /// The named thing (`"session"`, `"message"`) with this id does not
+    /// exist.
     #[error("{0} not found: {1}")]
     NotFound(&'static str, String),
+    /// The arguments break a rule (a non-object config, a bad id or
+    /// prefix).
     #[error("invalid: {0}")]
     Invalid(String),
+    /// The engine itself failed (SQLite, I/O).
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl StoreError {
+    /// Wraps an engine error.
     pub fn backend(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Backend(e.into())
     }
 }
 
+/// Whether a turn is writing into the session. The [`Recorder`] sets
+/// `Streaming` on the first write and `Idle` on finish; a session left
+/// `Streaming` after a restart had its turn interrupted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionStatus {
+    /// No turn is recording.
     #[default]
     Idle,
+    /// A turn is recording.
     Streaming,
 }
 
 impl SessionStatus {
+    /// The lowercase name, as stored.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -67,6 +166,7 @@ impl SessionStatus {
         }
     }
 
+    /// The inverse of [`SessionStatus::as_str`]; `None` for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "idle" => Some(Self::Idle),
@@ -76,31 +176,40 @@ impl SessionStatus {
     }
 }
 
+/// One conversation: an ordered list of [`Message`]s plus metadata.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Session {
+    /// A UUIDv7 unless the creator chose one.
     pub id: String,
     /// The app's grouping key (a project, a connection, a workspace).
     pub scope: String,
+    /// The [`saddler_core::Provider::id`] the session was created for.
     pub provider: String,
     /// The provider's resume handle (Claude session, Codex thread, ...).
     pub provider_ref: Option<String>,
     /// Set on forks: the session forked from and the last shared message.
     pub parent_session_id: Option<String>,
+    /// On forks: the last message shared with the parent.
     pub fork_message_id: Option<String>,
+    /// Whether a turn is recording into it.
     pub status: SessionStatus,
     /// App-specific session fields. Always a JSON object.
     pub config: Value,
     /// Unix ms.
     pub created_at: i64,
+    /// Unix ms of the last write to the session row.
     pub updated_at: i64,
 }
 
+/// The fields of a session to create.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewSession {
     /// Empty mints a UUIDv7.
     pub id: String,
+    /// [`Session::scope`].
     pub scope: String,
+    /// [`Session::provider`].
     pub provider: String,
     /// A JSON object; `null` means `{}`.
     pub config: Value,
@@ -109,6 +218,7 @@ pub struct NewSession {
 /// How a message ended. See [`SessionStore::complete_message`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Completion {
+    /// The final status (`Complete` or `Error`).
     pub status: StreamStatus,
     /// The context meter's last-request footprint.
     pub usage: TokenUsage,
@@ -129,13 +239,19 @@ impl Completion {
     }
 }
 
+/// The fields of a message to append.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewMessage {
     /// Empty mints a UUIDv7.
     pub id: String,
+    /// [`Message::role`].
     pub role: Role,
+    /// [`Message::model`]; empty on user messages.
     pub model: String,
+    /// [`Message::provider`].
     pub provider: String,
+    /// Usually `Complete` for a user prompt the app writes, `Streaming`
+    /// for a message a turn will keep writing.
     pub stream_status: StreamStatus,
     /// Unix ms; 0 is the write time.
     pub created_at: i64,
@@ -147,12 +263,16 @@ pub struct NewMessage {
 /// forked sessions share their prefix messages with the parent.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
+    /// Creates an empty session. `Invalid` when `config` is not an object
+    /// or null.
     async fn create_session(&self, s: NewSession) -> Result<Session>;
     /// `None` when absent.
     async fn get_session(&self, id: &str) -> Result<Option<Session>>;
     /// Sessions of `scope`, oldest first.
     async fn list_sessions(&self, scope: &str) -> Result<Vec<Session>>;
+    /// Sets (or clears) [`Session::provider_ref`].
     async fn set_provider_ref(&self, id: &str, r: Option<&str>) -> Result<()>;
+    /// Sets [`Session::status`].
     async fn set_status(&self, id: &str, status: SessionStatus) -> Result<()>;
     /// Applies an RFC 7396 JSON merge patch to the session config
     /// ([`merge_patch`]).

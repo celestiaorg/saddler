@@ -88,6 +88,8 @@ END;
 const SESSION_COLS: &str = "id, scope, provider, provider_session_ref, parent_session_id, \
      fork_message_id, status, config_json, created_at, updated_at";
 
+/// A [`SessionStore`] in a SQLite database the app opens. Clones share the
+/// connection.
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,

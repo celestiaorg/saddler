@@ -60,6 +60,7 @@ pub const HARNESS_CAPS: ProviderCaps = ProviderCaps {
 /// One compatible provider's setup.
 #[derive(Debug, Clone, Default)]
 pub struct CompatibleConfig {
+    /// The endpoint.
     pub provider: CompatibleProvider,
     /// The root stored image paths (`ImagePayload::path`) resolve under when
     /// history is replayed; `None` drops stored images.
@@ -77,6 +78,8 @@ pub struct CompatibleHarness {
 }
 
 impl CompatibleHarness {
+    /// A provider for `cfg`. Makes no request until a turn, probe or model
+    /// list.
     pub fn new(cfg: CompatibleConfig) -> Self {
         let p = &cfg.provider;
         Self {
@@ -97,6 +100,7 @@ impl CompatibleHarness {
         self
     }
 
+    /// The endpoint config.
     pub fn config(&self) -> &CompatibleProvider {
         &self.cfg.provider
     }

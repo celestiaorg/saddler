@@ -12,24 +12,38 @@ use crate::json::{is_false, is_zero, null_default};
 
 // Content-block types. The set is OPEN: a stored type a reader doesn't
 // recognize must round-trip, never error.
+/// The `type` of a [`TextPayload`].
 pub const BLOCK_TEXT: &str = "text";
+/// The `type` of a [`ThinkingPayload`].
 pub const BLOCK_THINKING: &str = "thinking";
+/// The `type` of a [`ToolUsePayload`].
 pub const BLOCK_TOOL_USE: &str = "tool_use";
+/// The `type` of a [`ToolResultPayload`].
 pub const BLOCK_TOOL_RESULT: &str = "tool_result";
+/// The `type` of an [`ImagePayload`].
 pub const BLOCK_IMAGE: &str = "image";
+/// The `type` of a [`CompactPayload`].
 pub const BLOCK_COMPACT: &str = "compact";
+/// The `type` of a [`FallbackPayload`].
 pub const BLOCK_FALLBACK: &str = "fallback";
 
+/// Who a [`Message`] is from. Tool results are `User` messages, following
+/// Anthropic's conversation shape.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// The human's prompt, a delivered steer, or tool results.
     #[default]
     User,
+    /// Model output: text, thinking and tool calls.
     Assistant,
+    /// App-written context. The recorder never writes it; the compatible
+    /// history rebuild replays it like user text.
     System,
 }
 
 impl Role {
+    /// The lowercase name (`user`, `assistant`, `system`), as stored.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -38,6 +52,7 @@ impl Role {
         }
     }
 
+    /// The inverse of [`Role::as_str`]; `None` for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "user" => Some(Self::User),
@@ -53,14 +68,19 @@ impl Role {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamStatus {
+    /// Written but nothing streamed yet.
     #[default]
     Pending,
+    /// The turn is still writing blocks into it.
     Streaming,
+    /// Finished normally.
     Complete,
+    /// The turn failed, was cancelled, or its result reported an error.
     Error,
 }
 
 impl StreamStatus {
+    /// The lowercase name, as stored.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -70,6 +90,7 @@ impl StreamStatus {
         }
     }
 
+    /// The inverse of [`StreamStatus::as_str`]; `None` for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "pending" => Some(Self::Pending),
@@ -86,15 +107,20 @@ impl StreamStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
+    /// A UUIDv7 minted by the store unless the writer chose one.
     pub id: String,
     /// The session that first wrote this message (differs from the reader's
     /// session for messages shared through a fork).
     pub origin_session_id: String,
+    /// Who the message is from.
     pub role: Role,
+    /// The model that wrote an assistant message; empty on user messages.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// The [`crate::Provider::id`] that ran the turn.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    /// Whether the message is still being written, and how it ended.
     pub stream_status: StreamStatus,
     /// The context meter's last-request footprint.
     pub usage: TokenUsage,
@@ -106,6 +132,7 @@ pub struct Message {
     pub duration_ms: i64,
     /// Unix ms.
     pub created_at: i64,
+    /// Unix ms when the store completed it; 0 while streaming.
     #[serde(skip_serializing_if = "is_zero")]
     pub completed_at: i64,
     /// In block order.
@@ -117,7 +144,10 @@ pub struct Message {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ContentBlock {
+    /// Minted by the store when empty.
     pub id: String,
+    /// One of the `BLOCK_*` constants, or any other type an app stores
+    /// (it round-trips untouched). Decode with the `as_*` methods.
     pub r#type: String,
     /// Raw JSON payload text. Empty serializes as `null`.
     #[serde(rename = "content", with = "crate::json::raw")]
@@ -148,13 +178,16 @@ pub struct TextPayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThinkingPayload {
+    /// The reasoning text; empty when redacted.
     #[serde(deserialize_with = "null_default")]
     pub thinking: String,
+    /// The provider's signature, replayed to Anthropic as is.
     #[serde(
         skip_serializing_if = "String::is_empty",
         deserialize_with = "null_default"
     )]
     pub signature: String,
+    /// The token estimate of redacted thinking; 0 when the text is present.
     #[serde(skip_serializing_if = "is_zero", deserialize_with = "null_default")]
     pub estimated_tokens: i64,
 }
@@ -165,8 +198,11 @@ pub struct ThinkingPayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolUsePayload {
+    /// The internal id the recorder minted; the matching
+    /// [`ToolResultPayload::tool_use_id`] holds it.
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    /// The harness's own call id, which may repeat across provider runs.
     #[serde(
         skip_serializing_if = "String::is_empty",
         deserialize_with = "null_default"
@@ -179,6 +215,7 @@ pub struct ToolUsePayload {
         deserialize_with = "null_default"
     )]
     pub parent_tool_use_id: String,
+    /// The raw tool name ([`crate::ToolStep::name`]).
     #[serde(deserialize_with = "null_default")]
     pub name: String,
     /// Raw JSON input. Empty is omitted.
@@ -191,10 +228,13 @@ pub struct ToolUsePayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolResultPayload {
+    /// The [`ToolUsePayload::id`] this answers.
     #[serde(deserialize_with = "null_default")]
     pub tool_use_id: String,
+    /// The tool output text.
     #[serde(deserialize_with = "null_default")]
     pub result: String,
+    /// The tool failed or was refused.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "null_default")]
     pub is_error: bool,
     /// The PROVIDER clipped this result for size.
@@ -206,26 +246,31 @@ pub struct ToolResultPayload {
     pub input: String,
 }
 
-/// An `image` block for a user-pasted chat attachment. Path is relative to
-/// the managed data root; bytes live on disk.
+/// An `image` block for a user-pasted chat attachment. The bytes live on
+/// disk under the app's data root; the block holds only the path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImagePayload {
+    /// The attachment id its `⟦attachment:<id>⟧` marker names.
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    /// The original file name, for display.
     #[serde(
         skip_serializing_if = "String::is_empty",
         deserialize_with = "null_default"
     )]
     pub name: String,
+    /// The MIME type (one of [`crate::attach::CHAT_IMAGE_MIME`]).
     #[serde(deserialize_with = "null_default")]
     pub mime: String,
+    /// The file, relative to the app's data root (the compatible provider's
+    /// `data_dir` when it replays history).
     #[serde(deserialize_with = "null_default")]
     pub path: String,
 }
 
-/// The inline "compacted here" chip. The compaction pointer itself is
-/// SessionContext; this block is UI.
+/// A `compact` block: the inline "compacted here" marker. It is UI only;
+/// history rebuilds skip it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactPayload {
@@ -417,26 +462,37 @@ impl ContentBlock {
         self.decode(BLOCK_TEXT)
     }
 
+    /// The thinking payload; `None` for other types or an undecodable
+    /// payload.
     pub fn as_thinking(&self) -> Option<ThinkingPayload> {
         self.decode(BLOCK_THINKING)
     }
 
+    /// The tool_use payload; `None` for other types or an undecodable
+    /// payload.
     pub fn as_tool_use(&self) -> Option<ToolUsePayload> {
         self.decode(BLOCK_TOOL_USE)
     }
 
+    /// The tool_result payload; `None` for other types or an undecodable
+    /// payload.
     pub fn as_tool_result(&self) -> Option<ToolResultPayload> {
         self.decode(BLOCK_TOOL_RESULT)
     }
 
+    /// The image payload; `None` for other types or an undecodable payload.
     pub fn as_image(&self) -> Option<ImagePayload> {
         self.decode(BLOCK_IMAGE)
     }
 
+    /// The compact payload; `None` for other types or an undecodable
+    /// payload.
     pub fn as_compact(&self) -> Option<CompactPayload> {
         self.decode(BLOCK_COMPACT)
     }
 
+    /// The fallback payload; `None` for other types or an undecodable
+    /// payload.
     pub fn as_fallback(&self) -> Option<FallbackPayload> {
         self.decode(BLOCK_FALLBACK)
     }

@@ -108,6 +108,8 @@ const CAPS: ProviderCaps = ProviderCaps {
 };
 
 impl CodexProvider {
+    /// A provider for `cfg`. Spawns nothing until a turn, probe or sign-in
+    /// runs.
     pub fn new(cfg: CodexConfig) -> Self {
         Self {
             cfg,
@@ -142,6 +144,7 @@ impl CodexProvider {
         Ok(out.status)
     }
 
+    /// Stops a pending sign-in started by [`CodexProvider::start_login`].
     pub async fn cancel_login(&self, login_id: &str) {
         self.logins.cancel(login_id).await;
     }

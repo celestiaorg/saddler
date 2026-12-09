@@ -6,7 +6,8 @@
 //! | `resume_session` (`<agent id>:<sid>`) | `session/resume`, else `session/load`, else a new session |
 //! | `host_mcp`, `mcp_servers` | session `mcpServers` (nothing written to `cwd`) |
 //! | `model`, flag `effort` | config options `model` / `thought_level` (else `session/set_model`) |
-//! | `allowed_tools` | pre-approved permission requests; a read-only list also picks `plan` mode and rejects edit/delete/move |
+//! | `allowed_tools` | pre-approved permission requests; a read-only list rejects edit/delete/move |
+//! | flags `mode` | the agent mode (`plan`, ...) when it offers one; never picked from the allowlist |
 //! | `allowed_tools` on the host server | host tools it grants are approved without asking, the rest rejected in every mode (the host server refuses them too) |
 //! | `permission_mode` | the rest: `Deny` rejects, `Bypass` approves, `Ask` goes to `cx.permissions` |
 //! | `system_prompt`, `append_system_prompt` | `<role-instructions>` prefix on a fresh session or a remount |

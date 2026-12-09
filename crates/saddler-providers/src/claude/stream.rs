@@ -41,6 +41,7 @@ use serde_json::value::RawValue;
 pub struct ParseError {
     /// `stream-json`, `stream-json assistant`, ...
     pub what: &'static str,
+    /// The JSON error.
     #[source]
     pub source: serde_json::Error,
 }
@@ -108,6 +109,8 @@ pub fn parse_line(line: &[u8]) -> Result<Vec<AgentEvent>, ParseError> {
 pub struct ApiErrorLatch(Option<String>);
 
 impl ApiErrorLatch {
+    /// Remembers a synthetic API-error frame on `line`, and marks the next
+    /// `TurnEnd` in `evs` failed with its message.
     pub fn observe(&mut self, line: &[u8], evs: &mut [AgentEvent]) {
         if let Some(msg) = synthetic_api_error(line) {
             self.0 = Some(msg);

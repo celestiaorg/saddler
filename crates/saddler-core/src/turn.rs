@@ -23,8 +23,12 @@ pub struct TurnRequest {
     pub scope: String,
     /// App data passed through untouched.
     pub meta: Value,
-    /// The BARE provider model id; empty = provider default.
+    /// The BARE provider model id (no `provider/` prefix, see
+    /// [`crate::parse_model_ref`]); empty = provider default.
     pub model: String,
+    /// The model dimensions picked for this turn (`effort`, `context`,
+    /// `fast`, ACP `mode`, compatible flag ids), keyed by
+    /// [`crate::FlagDimension::id`]. Unknown keys are ignored.
     pub flags: Flags,
     /// The app's system prompt. Claude appends it to its own prompt.
     pub system_prompt: String,
@@ -41,22 +45,28 @@ pub struct TurnRequest {
     /// on it.
     pub allowed_tools: Option<Vec<String>>,
     /// Claude `--tools`: the complete built-in toolbox. `Some("")` disables
-    /// all tools.
+    /// all tools where [`crate::ProviderCaps::can_disable_tools`].
     pub tools: Option<String>,
+    /// What happens to a tool call outside `allowed_tools`. The default,
+    /// `Deny`, refuses it; `Ask` routes it to a [`PermissionAsker`].
     pub permission_mode: PermissionMode,
     /// The full wire text, persisted as the user row; may contain
     /// `⟦attachment:<id>⟧` markers.
     pub prompt: String,
     /// An optional UI label for the user row.
     pub display_text: String,
-    /// The app skipped recording the user row (retry); history rebuilders
-    /// must not append the prompt twice.
+    /// The app skipped recording the user row (retry). Informational: no
+    /// bundled provider reads it.
     pub skip_record_user: bool,
-    /// The durable id of this turn's user row.
+    /// The durable id of this turn's user row, when the app stored one
+    /// before the turn. [`crate::HistoryMode::App`] providers skip that row
+    /// when they rebuild input (they append `prompt` themselves), so set it
+    /// or the prompt is sent twice.
     pub user_message_id: String,
     /// Pasted images, in marker order ([`crate::attach`]).
     pub images: Vec<UserImage>,
-    /// The process working directory.
+    /// The agent's working directory: the project it reads and edits. Use
+    /// an absolute path.
     pub cwd: PathBuf,
     /// The app's tool server for this turn; `None` when tools are not served
     /// over MCP.
@@ -65,15 +75,21 @@ pub struct TurnRequest {
     pub mcp_servers: Vec<McpAttach>,
     /// Environment variables removed from spawned CLIs (secrets).
     pub env_scrub: Vec<String>,
-    /// The provider session handle to continue; empty starts fresh.
+    /// The provider session handle to continue (a previous
+    /// [`crate::TurnResult::session_id`]); empty starts fresh. Check
+    /// [`crate::Provider::resume_handle_fits`] first. A handle the harness no
+    /// longer knows falls back to a new session.
     pub resume_session: String,
-    /// With `resume_session`, ask for a provider-side fork.
+    /// With `resume_session`, continue in a new provider session that
+    /// branches from it. Only providers with
+    /// [`crate::ProviderCaps::native_fork`] honor it.
     pub fork_session: bool,
     /// Put the prompt on stdin so a large transcript cannot blow ARG_MAX.
     pub prompt_on_stdin: bool,
-    /// Stream text/thinking deltas.
+    /// Emit [`AgentEvent::TextDelta`] / [`AgentEvent::ThinkingDelta`] while
+    /// blocks stream (providers with [`crate::ProviderCaps::partials`]).
     pub include_partials: bool,
-    /// Skip reasoning (cheap one-shots).
+    /// Turn reasoning off for cheap one-shots (Claude).
     pub skip_thinking: bool,
     /// Cap tool-loop rounds; 0 = provider default (unlimited).
     pub max_turns: u32,
@@ -102,6 +118,7 @@ pub struct OutputSchema {
 /// `mcp__<name>__<tool>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostMcp {
+    /// The MCP server name (`[A-Za-z0-9_-]`), the `<name>` in tool names.
     pub name: String,
     /// `http://127.0.0.1:<port>/<token>/mcp`.
     pub url: String,
@@ -111,11 +128,17 @@ pub struct HostMcp {
 /// for HTTP or `command` for stdio.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpAttach {
+    /// The MCP config key; tools appear as `mcp__<name>__<tool>`.
     pub name: String,
+    /// The streamable-HTTP endpoint; empty for a stdio server.
     pub url: String,
+    /// HTTP headers sent with every request (auth tokens).
     pub headers: std::collections::BTreeMap<String, String>,
+    /// The stdio server's executable; empty for an HTTP server.
     pub command: String,
+    /// Arguments for `command`.
     pub args: Vec<String>,
+    /// Environment for `command`.
     pub env: std::collections::BTreeMap<String, String>,
 }
 
@@ -129,13 +152,20 @@ pub fn standing_in_user_prompt(req: &TurnRequest, resumed: bool) -> bool {
     req.refresh_standing || !resumed
 }
 
-/// The channels a provider reports through during [`crate::Provider::run_turn`].
+/// The channels a provider reports through during
+/// [`crate::Provider::run_turn`].
 pub struct TurnContext {
+    /// Cancels the turn. The provider stops the harness and `run_turn`
+    /// returns [`crate::ErrorKind::Canceled`].
     pub cancel: CancellationToken,
+    /// Receives every [`AgentEvent`] of the turn.
     pub sink: Arc<dyn EventSink>,
-    /// Present iff the provider steers live and the app armed steering.
+    /// Mid-turn steers. Set it only when [`crate::ProviderCaps::steer`] is
+    /// not `None`; others ignore it.
     pub steer: Option<SteerInbox>,
-    /// Absent when nobody can answer (approvals auto-resolve).
+    /// Answers permission prompts for [`crate::PermissionRoute::Callback`]
+    /// providers under [`PermissionMode::Ask`]. Absent: requests are
+    /// refused.
     pub permissions: Option<Arc<dyn PermissionAsker>>,
     /// The stored transcript, for [`crate::HistoryMode::App`] providers.
     pub history: Option<Arc<dyn HistorySource>>,
@@ -151,6 +181,8 @@ pub struct TurnContext {
 pub type Ready = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl TurnContext {
+    /// A context with only the required channels; set the optional ones
+    /// after.
     pub fn new(cancel: CancellationToken, sink: Arc<dyn EventSink>) -> Self {
         Self {
             cancel,
@@ -165,7 +197,10 @@ impl TurnContext {
 }
 
 /// Receives a turn's events synchronously and in order; never drops.
+/// Any `Fn(AgentEvent) + Send + Sync` closure is a sink.
 pub trait EventSink: Send + Sync {
+    /// Handles one event. Called on the provider's task, so keep it quick
+    /// (queue slow work).
     fn emit(&self, ev: AgentEvent);
 }
 
@@ -175,8 +210,12 @@ impl<F: Fn(AgentEvent) + Send + Sync> EventSink for F {
     }
 }
 
-/// Mid-turn steers for a running turn.
-pub struct SteerInbox(pub mpsc::Receiver<Steer>);
+/// Mid-turn steers for a running turn: the receiving end of a channel the
+/// app sends [`Steer`]s into.
+pub struct SteerInbox(
+    /// The app keeps the matching `mpsc::Sender<Steer>`.
+    pub mpsc::Receiver<Steer>,
+);
 
 impl SteerInbox {
     /// The next steer, waiting for one.
@@ -211,7 +250,9 @@ impl SteerInbox {
 /// [`format_steer_user_message`] prefix and is acked on receipt.
 #[derive(Debug)]
 pub struct Steer {
+    /// The text the model receives.
     pub prompt: String,
+    /// `Some` for a plain steer: the user-row label (empty = the prompt).
     pub display: Option<String>,
     /// `true` = delivered into the running turn. Dropping the steer unacked
     /// answers `false` and the app falls back to a new turn.
@@ -235,6 +276,8 @@ impl Steer {
         )
     }
 
+    /// Whether `display` is set (a chat follow-up rather than an
+    /// orchestrator steer).
     pub fn is_plain(&self) -> bool {
         self.display.is_some()
     }
@@ -357,25 +400,36 @@ pub trait ToolHost: Send + Sync {
 /// One advertised tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
+    /// The bare tool name (`[A-Za-z0-9_-]`); MCP harnesses see it as
+    /// `mcp__<server>__<name>`.
     pub name: String,
+    /// What the tool does, for the model.
     pub description: String,
     /// The JSON schema of the arguments.
     pub schema: Value,
 }
 
+/// Context for one [`ToolHost::call`].
 #[derive(Debug, Clone)]
 pub struct ToolCallMeta {
-    /// The provider's call id.
+    /// The harness's tool-use id when it sends one (over MCP, Claude's
+    /// `_meta` tool-use id); may be empty.
     pub call_id: String,
+    /// Fires when the turn is cancelled or the caller went away; long tools
+    /// should stop.
     pub cancel: CancellationToken,
 }
 
+/// The result of one [`ToolHost::call`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolOutcome {
+    /// The output the model sees.
     pub text: String,
+    /// Report the call as failed (the model sees an error result).
     pub is_error: bool,
     /// The tool ends the turn after this call (e.g. a question for the
-    /// human).
+    /// human). Only in-process providers (compatible) honor it; over MCP it
+    /// is ignored.
     pub halt: bool,
 }
 

@@ -15,14 +15,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::json::is_zero;
 
-/// [`AgentEvent::Compact`] status values.
+/// [`AgentEvent::Compact`] `status` when compaction begins (live only; the
+/// recorder does not store it).
 pub const COMPACT_STARTED: &str = "started";
+/// [`AgentEvent::Compact`] `status` when compaction finished; the recorder
+/// stores it as a `compact` block.
 pub const COMPACT_DONE: &str = "done";
 
 /// One `system/init` `mcp_servers[]` entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServerStatus {
+    /// The MCP config key the harness reports (the host server's
+    /// [`crate::HostMcp::name`] or an [`crate::McpAttach::name`]).
     pub name: String,
     /// connected | failed | pending.
     pub status: String,
@@ -32,12 +37,16 @@ pub struct McpServerStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// Uncached prompt tokens.
     #[serde(skip_serializing_if = "is_zero")]
     pub input_tokens: i64,
+    /// Generated tokens (including reasoning where the provider counts it).
     #[serde(skip_serializing_if = "is_zero")]
     pub output_tokens: i64,
+    /// Prompt tokens written to the provider's prompt cache.
     #[serde(skip_serializing_if = "is_zero")]
     pub cache_creation_tokens: i64,
+    /// Prompt tokens served from the provider's prompt cache.
     #[serde(skip_serializing_if = "is_zero")]
     pub cache_read_tokens: i64,
     /// The model limit in tokens when known; 0 = unknown.
@@ -74,9 +83,15 @@ pub struct TurnResult {
     /// The resume handle to store (Claude session, Codex thread, Cursor
     /// agent id, last Responses id).
     pub session_id: String,
-    /// success | error_max_turns | error_during_execution | ...
+    /// success | error_max_turns | error_during_execution |
+    /// error_structured_output | ... (the harness's own result subtype).
     pub subtype: String,
+    /// The harness finished but reported failure (max turns, an execution
+    /// error, an answer that did not match `output_schema`). Unlike an `Err`
+    /// from [`crate::Provider::run_turn`], the turn did run; `text` or
+    /// `subtype` says why.
     pub is_error: bool,
+    /// Model rounds (inference + tool calls) the turn took, when reported.
     pub num_turns: i64,
     /// The provider-measured turn wall time; 0 = no real turn end.
     pub duration_ms: i64,
@@ -105,12 +120,18 @@ pub struct TurnResult {
 pub struct ToolStep {
     /// The provider's tool-use id; the recorder mints its own.
     pub id: String,
+    /// The tool name as the harness reports it: a builtin (`Bash`,
+    /// `shell`, `edit`) or `mcp__<server>__<tool>`. Render it through
+    /// [`crate::Provider::display_tool`].
     pub name: String,
     /// One-line human summary of the input for the feed (provider-computed).
     pub summary: String,
     /// The verbatim input JSON; empty = none.
     pub input: String,
+    /// The provider tool-use id of the Task subagent that made this call;
+    /// empty for the parent turn.
     pub parent: String,
+    /// The provider frame id, used for fallback retraction.
     pub uuid: String,
 }
 
@@ -124,92 +145,153 @@ pub struct ToolResultEvent {
     /// Full arguments when the provider only attaches them on completion
     /// (Codex MCP); empty otherwise.
     pub input: String,
+    /// The tool output as text, verbatim from the harness.
     pub text: String,
+    /// The tool failed or was refused.
     pub is_error: bool,
     /// The provider clipped this result for size.
     pub truncated: bool,
+    /// The provider tool-use id of the Task subagent this result belongs
+    /// to; empty for the parent turn.
     pub parent: String,
+    /// The provider frame id, used for fallback retraction.
     pub uuid: String,
 }
 
-/// One normalized event of a running turn.
+/// One normalized event of a running turn, delivered to
+/// [`crate::TurnContext::sink`] in order.
+///
+/// `parent` fields name the Task subagent an event belongs to (empty for the
+/// parent turn; see [`AgentEvent::nested`]). `uuid` fields are provider frame
+/// ids that a later [`AgentEvent::Fallback`] may retract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEvent {
+    /// The harness started (or resumed) its session. Usually first.
     Init {
+        /// The provider's resume handle so far (Claude session, Codex
+        /// thread, ...); the recorder stores it as the session's
+        /// `provider_ref`. Empty when not known yet.
         session_id: String,
+        /// The model the harness runs, when reported.
         model: String,
+        /// Connection state of each MCP server the harness loaded, when it
+        /// reports them (Claude, Codex). A `failed` host server means the
+        /// app's tools are missing this turn.
         mcp_servers: Vec<McpServerStatus>,
     },
-    /// A complete assistant text block.
+    /// A complete assistant text block. Repeats any `TextDelta`s that
+    /// streamed it; a UI that printed the deltas replaces them with this.
     Text {
+        /// The block's full text.
         text: String,
+        /// The provider frame id.
         uuid: String,
+        /// The Task subagent this belongs to; empty for the parent turn.
         parent: String,
     },
-    /// Partial text (`include_partials`).
+    /// Streamed assistant text, only with
+    /// [`crate::TurnRequest::include_partials`] on a provider with
+    /// [`crate::ProviderCaps::partials`]. Live only: not recorded.
     TextDelta {
+        /// The next fragment.
         text: String,
+        /// The Task subagent this belongs to; empty for the parent turn.
         parent: String,
     },
     /// A complete thinking block. Redacted thinking has empty text and a
     /// signature.
     Thinking {
+        /// The reasoning text; empty when redacted.
         text: String,
+        /// The provider's signature, kept for replay (Anthropic).
         signature: String,
+        /// The provider frame id.
         uuid: String,
+        /// The Task subagent this belongs to; empty for the parent turn.
         parent: String,
     },
-    /// Partial thinking text (live only).
+    /// Streamed thinking text (live only, like `TextDelta`).
     ThinkingDelta {
+        /// The next fragment.
         text: String,
+        /// The Task subagent this belongs to; empty for the parent turn.
         parent: String,
     },
     /// Cumulative thinking-token estimate (headless Claude redacts the text).
+    /// Show "thinking ~N tokens"; the recorder stamps the estimate on the
+    /// following `Thinking` block.
     ThinkingTokens {
+        /// The running estimate for the current thinking block.
         tokens: i64,
+        /// The provider frame id.
         uuid: String,
+        /// The Task subagent this belongs to; empty for the parent turn.
         parent: String,
     },
+    /// The model called a tool. Its [`ToolResult`](AgentEvent::ToolResult)
+    /// follows with the same `id`.
     Step(ToolStep),
+    /// A tool finished.
     ToolResult(ToolResultEvent),
-    /// Latest context footprint (live meter; not mirrored).
+    /// Latest context footprint (live meter; not recorded).
     Usage(TokenUsage),
-    /// Status text for the UI (drain, retry); not transcript.
+    /// Status text for the UI (API retry, steer drain); not transcript.
     Notice {
+        /// The line to show.
         text: String,
     },
-    /// Provider context compaction.
+    /// Provider context compaction. A `started` event can show a spinner; the
+    /// `done` one is recorded as a `compact` block.
     Compact {
-        /// started | done.
+        /// [`COMPACT_STARTED`] | [`COMPACT_DONE`].
         status: String,
         /// auto | manual, when reported.
         trigger: String,
+        /// The provider's summary of the compacted context, when it streams
+        /// one.
         summary: String,
+        /// The context size before compaction, when reported.
         pre_tokens: i64,
+        /// The provider frame id.
         uuid: String,
+        /// The Task subagent this belongs to; empty for the parent turn.
         parent: String,
     },
-    /// A user row produced inside the turn (delivered steer, follow-up send).
-    /// `live_steer = false` means a new provider run started, so tool ids may
-    /// repeat.
+    /// A user row produced inside the turn: a delivered plain
+    /// [`crate::Steer`]. The recorder closes the current message and writes
+    /// a user message.
     User {
+        /// The text the model received.
         text: String,
         /// UI label when it differs from `text`.
         display: String,
+        /// `true`: delivered into the running provider run. `false`: a new
+        /// provider run started (cancel and follow up), so tool ids may
+        /// repeat.
         live_steer: bool,
     },
-    /// Model handoff, and/or provider frames to retract.
+    /// Model handoff, and/or provider frames to retract (Claude). Drop the
+    /// rows whose `uuid` is listed and show the switch.
     Fallback {
+        /// The model that declined.
         from_model: String,
+        /// The model that continues; empty when this only retracts.
         to_model: String,
+        /// Frame uuids whose output is void.
         retracted_uuids: Vec<String>,
+        /// The provider frame id.
         uuid: String,
     },
-    /// A plan proposed through a provider-native tool (Cursor createPlan).
+    /// A plan proposed through a provider-native tool (Cursor `createPlan`).
+    /// Not recorded; show it for approval if the app has a plan flow.
     PlanProposal {
+        /// The plan as markdown.
         body: String,
     },
-    /// A provider result frame. `duration_ms > 0` marks a real turn end.
+    /// A provider result frame. Usually last, but a restart steer
+    /// ([`crate::SteerSupport::LiveOrRestart`]) can end one provider run and
+    /// start another inside the same `run_turn`; `duration_ms > 0` marks the
+    /// real turn end. The recorder completes the open message with its usage.
     TurnEnd(TurnResult),
 }
 
@@ -280,6 +362,8 @@ pub struct ContextUsageTracker {
 }
 
 impl ContextUsageTracker {
+    /// Remembers a `Usage` footprint, or stamps the last one onto a
+    /// `TurnEnd`'s `usage`. Other events pass through untouched.
     pub fn observe(&mut self, ev: &mut AgentEvent) {
         match ev {
             AgentEvent::Usage(u) if u.context_used() > 0 => self.last = u.clone(),

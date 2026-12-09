@@ -123,6 +123,7 @@ impl Drop for Registration {
 }
 
 impl Server {
+    /// A server on `127.0.0.1` with a free port; call [`Server::start`].
     pub fn new() -> Server {
         Server {
             inner: Arc::default(),

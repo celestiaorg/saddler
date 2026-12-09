@@ -1,30 +1,43 @@
-//! Extra MCP servers an app lets its users configure.
+//! Extra MCP servers an app lets its users configure. Saddler only stores
+//! and validates them; map the enabled ones onto
+//! [`saddler_core::McpAttach`] for [`saddler_core::TurnRequest::mcp_servers`].
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// [`McpServer::transport`] for a streamable-HTTP server.
 pub const MCP_TRANSPORT_HTTP: &str = "http";
+/// [`McpServer::transport`] for a stdio server.
 pub const MCP_TRANSPORT_STDIO: &str = "stdio";
 
 /// One extra MCP server the user added.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServer {
+    /// The MCP config key ([`valid_mcp_id`]); tools reach the model as
+    /// `mcp__<id>__<tool>`.
     pub id: String,
+    /// The display name.
     pub name: String,
+    /// Attach it to turns.
     pub enabled: bool,
-    /// http | stdio.
+    /// [`MCP_TRANSPORT_HTTP`] | [`MCP_TRANSPORT_STDIO`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub transport: String,
+    /// The HTTP endpoint (http transport).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// Headers sent with every HTTP request (auth tokens; never log them).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// The executable (stdio transport).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// Arguments for `command`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Environment for `command` (never log it).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }

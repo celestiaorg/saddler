@@ -12,8 +12,12 @@ use crate::Flags;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlagOption {
+    /// The value stored in [`crate::Flags`] (`high`, `1m`, `true`).
     pub value: String,
+    /// The picker text.
     pub label: String,
+    /// Picked when the app has no saved value
+    /// ([`FlagDimension::default_value`]).
     #[serde(skip_serializing_if = "is_false")]
     pub default: bool,
 }
@@ -22,8 +26,11 @@ pub struct FlagOption {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlagDimension {
+    /// The [`crate::Flags`] key (`effort`, `context`, `fast`, `mode`).
     pub id: String,
+    /// The picker heading.
     pub label: String,
+    /// The values, in display order.
     pub options: Vec<FlagOption>,
 }
 
@@ -34,6 +41,7 @@ pub struct ModelChoice {
     /// The fully qualified value to store, e.g. `codex/gpt-5.5`.
     #[serde(rename = "ref")]
     pub model_ref: String,
+    /// The picker text.
     pub label: String,
     /// The per-model dimensions the second picker shows; empty hides it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -49,6 +57,7 @@ pub struct ModelChoice {
 pub struct ModelGroup {
     /// The provider slug, e.g. `codex`.
     pub provider: String,
+    /// The section heading ([`crate::Provider::label`]).
     pub label: String,
     /// In display order.
     pub models: Vec<ModelChoice>,
@@ -56,8 +65,11 @@ pub struct ModelGroup {
 
 use crate::json::{is_false, is_zero};
 
+/// The Claude Code provider's [`crate::Provider::id`].
 pub const PROVIDER_CLAUDE_CODE: &str = "claude-code";
+/// The Codex provider's [`crate::Provider::id`].
 pub const PROVIDER_CODEX: &str = "codex";
+/// The Cursor provider's [`crate::Provider::id`].
 pub const PROVIDER_CURSOR: &str = "cursor";
 
 /// A model selection: which provider runs the turn and which of its models.
@@ -67,7 +79,10 @@ pub const PROVIDER_CURSOR: &str = "cursor";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelRef {
+    /// The [`crate::Provider::id`]; empty = the app's default provider.
     pub provider: String,
+    /// The bare model id for [`crate::TurnRequest::model`]; empty = the
+    /// provider's default.
     pub id: String,
 }
 
@@ -84,6 +99,7 @@ pub fn parse_model_ref(s: &str) -> ModelRef {
 }
 
 impl ModelRef {
+    /// No model selected (empty id).
     pub fn is_zero(&self) -> bool {
         self.id.is_empty()
     }

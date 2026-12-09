@@ -78,13 +78,25 @@ impl CompatibleApi {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CompatibleProvider {
+    /// The provider slug: lowercase kebab-case, not a built-in provider's id
+    /// (`claude-code`, `codex`, `opencode`, ...). It is
+    /// [`saddler_core::Provider::id`] and the `<provider>/` prefix of model
+    /// refs.
     pub id: String,
+    /// The display name ([`saddler_core::Provider::label`]); empty uses `id`.
     pub name: String,
+    /// The server root without `/v1` (`https://api.openai.com`,
+    /// `http://localhost:1234`).
     pub base_url: String,
+    /// Sent as `Authorization: Bearer <key>`; empty for local servers that need
+    /// none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    /// Extra headers on every request (OpenRouter's `HTTP-Referer`, an org
+    /// header). Never log them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_headers: BTreeMap<String, String>,
+    /// Which wire API turns use. Default: Responses.
     #[serde(skip_serializing_if = "is_default")]
     pub api: CompatibleApi,
     /// Empty means the server's `/v1/models` list.
@@ -96,10 +108,16 @@ pub struct CompatibleProvider {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CompatibleModel {
+    /// The model id the server expects.
     pub id: String,
+    /// The picker label; empty uses `id`.
     pub label: String,
+    /// The model's context window in tokens, for the context meter; 0 =
+    /// unknown.
     #[serde(skip_serializing_if = "is_zero")]
     pub context_window: i64,
+    /// Picker axes, each written into the request body at its `wire` path. Only
+    /// declared models carry flags; models listed by `/v1/models` have none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<CompatibleFlagDim>,
 }
@@ -110,10 +128,16 @@ pub struct CompatibleModel {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompatibleFlagDim {
+    /// The [`saddler_core::Flags`] key (`effort`).
     pub id: String,
+    /// The picker heading.
     pub label: String,
+    /// The request-body JSON path the selected value is written to. Must be on
+    /// the selected API's allowlist ([`CompatibleApi::accepts_wire`]); empty
+    /// sets nothing.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub wire: String,
+    /// The values, in display order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<CompatibleFlagOption>,
 }
@@ -122,8 +146,15 @@ pub struct CompatibleFlagDim {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompatibleFlagOption {
+    /// The value written to the wire (numbers for `temperature` and the token
+    /// caps).
     pub value: String,
+    /// The picker text.
     pub label: String,
+    /// Preselected in the picker. The harness does not apply defaults itself:
+    /// send them in [`saddler_core::TurnRequest::flags`]
+    /// ([`saddler_core::catalog::default_flags_from_dims`] over
+    /// [`saddler_core::Provider::models`]).
     #[serde(skip_serializing_if = "is_false")]
     pub default: bool,
 }
@@ -131,26 +162,48 @@ pub struct CompatibleFlagOption {
 /// Why a compatible provider was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompatibleError {
+    /// `id` is not lowercase kebab-case.
     #[error("compatible provider id {0:?} must be kebab-case (a-z, digits, hyphen)")]
     InvalidId(String),
+    /// `id` is a built-in provider's.
     #[error("compatible provider id {0:?} is reserved")]
     ReservedId(String),
+    /// Two providers in one list share an id.
     #[error("duplicate compatible provider {0:?}")]
     DuplicateProvider(String),
+    /// `base_url` is blank.
     #[error("base URL is required")]
     MissingBaseUrl,
+    /// `base_url` does not parse as a URL with a host.
     #[error("invalid base URL {0:?}")]
     InvalidBaseUrl(String),
+    /// `base_url` is not http or https.
     #[error("base URL must be http or https")]
     BaseUrlScheme,
+    /// Two models of one provider share an id.
     #[error("compatible provider {provider:?}: duplicate model id {model:?}")]
-    DuplicateModel { provider: String, model: String },
+    DuplicateModel {
+        /// The provider id.
+        provider: String,
+        /// The repeated model id.
+        model: String,
+    },
+    /// Two flag dimensions of one model share an id.
     #[error("compatible provider {provider:?}: duplicate flag id {flag:?}")]
-    DuplicateFlag { provider: String, flag: String },
+    DuplicateFlag {
+        /// The provider id.
+        provider: String,
+        /// The repeated flag id.
+        flag: String,
+    },
+    /// Two options of one flag dimension share a value.
     #[error("compatible provider {provider:?}: flag {flag:?}: duplicate flag option {option:?}")]
     DuplicateFlagOption {
+        /// The provider id.
         provider: String,
+        /// The flag id.
         flag: String,
+        /// The repeated option value.
         option: String,
     },
 }
