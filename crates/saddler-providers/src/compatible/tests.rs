@@ -39,10 +39,7 @@ pub(crate) fn test_config(base: &str) -> Config {
 }
 
 pub(crate) fn harness(cfg: Config) -> CompatibleHarness {
-    CompatibleHarness::new(CompatibleConfig {
-        provider: cfg,
-        data_dir: None,
-    })
+    CompatibleHarness::new(CompatibleConfig { provider: cfg })
 }
 
 type CallFuture = Pin<Box<dyn Future<Output = ToolOutcome> + Send>>;

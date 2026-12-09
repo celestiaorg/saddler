@@ -105,7 +105,7 @@ async fn turn(
     if output_schema.is_none() {
         cx.tools = Some(Arc::new(Squarer));
     }
-    cx.history = Some(Arc::new(StoreHistory(store.clone())));
+    cx.history = Some(Arc::new(StoreHistory::new(store.clone())));
     let req = TurnRequest {
         prompt: prompt.into(),
         model: model.into(),
@@ -158,10 +158,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("the server lists no chat model; set SADDLER_MODEL")?;
     }
     println!("model: {model} over {}", api.path());
-    let provider = CompatibleHarness::new(CompatibleConfig {
-        provider: endpoint,
-        ..Default::default()
-    });
+    let provider = CompatibleHarness::new(CompatibleConfig { provider: endpoint });
 
     let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
     let session = store

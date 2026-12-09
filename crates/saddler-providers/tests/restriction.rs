@@ -235,7 +235,6 @@ async fn compatible_refuses_secret(api: CompatibleApi, body: String) {
             }],
             ..Default::default()
         },
-        data_dir: None,
     });
     let tools = Arc::new(Tools::default());
     let rec = EventRecorder::default();

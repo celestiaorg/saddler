@@ -380,6 +380,12 @@ pub trait HistorySource: Send + Sync {
     async fn transcript(&self, session_id: &str) -> Vec<Message>;
     /// The message id history is rebuilt after; empty when none.
     async fn history_after(&self, session_id: &str) -> String;
+    /// The directory relative paths in stored `image` blocks resolve under
+    /// (where the app keeps attachment bytes); `None` drops stored images
+    /// from rebuilt history.
+    fn image_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// The app's tools for in-process providers and the MCP server. Bound to one

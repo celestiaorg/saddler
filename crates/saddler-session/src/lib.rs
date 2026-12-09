@@ -131,9 +131,10 @@ impl Sessions {
         }
     }
 
-    /// The directory relative image paths in the transcript resolve under
-    /// (the compatible provider's `data_dir`), so an injected transcript
-    /// points at files the agent can open. Image bytes are never re-sent.
+    /// The directory where the app keeps attachment bytes: relative paths in
+    /// stored `image` blocks resolve under it, both in an injected
+    /// transcript (so the agent can open the files; bytes are never re-sent)
+    /// and in history rebuilt for app-history providers.
     pub fn with_image_root(mut self, root: impl Into<String>) -> Self {
         self.image_root = root.into();
         self
@@ -187,7 +188,11 @@ impl Sessions {
         match provider.caps().history {
             HistoryMode::App => {
                 if cx.history.is_none() {
-                    cx.history = Some(Arc::new(StoreHistory(store.clone())));
+                    let mut h = StoreHistory::new(store.clone());
+                    if !self.image_root.is_empty() {
+                        h = h.with_image_root(&self.image_root);
+                    }
+                    cx.history = Some(Arc::new(h));
                 }
             }
             HistoryMode::Native if !resume => self.inject(&mut req, prior),

@@ -47,6 +47,7 @@ struct Fake {
     fail: AtomicBool,
     dead: AtomicBool,
     seen: Mutex<Vec<(TurnRequest, bool)>>,
+    roots: Mutex<Vec<Option<std::path::PathBuf>>>,
 }
 
 impl Fake {
@@ -62,6 +63,7 @@ impl Fake {
             fail: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             seen: Mutex::default(),
+            roots: Mutex::default(),
         }
     }
 
@@ -107,6 +109,10 @@ impl Provider for Fake {
             .lock()
             .unwrap()
             .push((req.clone(), cx.history.is_some()));
+        self.roots
+            .lock()
+            .unwrap()
+            .push(cx.history.as_ref().and_then(|h| h.image_root()));
         if self.fail.load(Ordering::SeqCst) {
             return Err(ProviderError::failed("boom"));
         }
@@ -308,6 +314,11 @@ async fn app_history_providers_get_no_preamble() {
     assert!(!req.prompt_on_stdin);
     assert_eq!(req.resume_session, "");
     assert!(c.last_had_history());
+    assert_eq!(
+        c.roots.lock().unwrap().last().cloned().flatten(),
+        Some("/data".into()),
+        "the image root reaches app-history providers"
+    );
     assert!(!a.last_had_history());
     assert_eq!(req.user_message_id, fx.ids(&s).await[2]);
 }

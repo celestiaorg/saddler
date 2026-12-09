@@ -14,7 +14,6 @@ mod sse;
 mod types;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -64,9 +63,6 @@ const HARNESS_CAPS: ProviderCaps = ProviderCaps {
 pub struct CompatibleConfig {
     /// The endpoint.
     pub provider: CompatibleProvider,
-    /// The root stored image paths (`ImagePayload::path`) resolve under when
-    /// history is replayed; `None` drops stored images.
-    pub data_dir: Option<PathBuf>,
 }
 
 /// One endpoint, registered under its own slug. Rebuild it to change the
@@ -222,7 +218,7 @@ impl Provider for CompatibleHarness {
         harness::Harness {
             provider: &self.effective(),
             client: &self.client(),
-            data_root: self.cfg.data_dir.clone(),
+            data_root: cx.history.as_ref().and_then(|h| h.image_root()),
         }
         .run(req, cx)
         .await

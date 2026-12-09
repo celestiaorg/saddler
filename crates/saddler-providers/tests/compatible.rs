@@ -70,7 +70,6 @@ async fn compatible_live_smoke() {
             }],
             ..Default::default()
         },
-        data_dir: None,
     });
     let st = p.status().await;
     assert!(st.authenticated, "{st:?}");

@@ -775,7 +775,6 @@ async fn compatible(rounds: &[&str], req: TurnRequest) -> Stored {
             }],
             ..Default::default()
         },
-        data_dir: None,
     });
     let (store, id) = open().await;
     let rec = Arc::new(Recorder::new(store.clone(), &id, "lmstudio", "qwen"));

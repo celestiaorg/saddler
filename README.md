@@ -279,7 +279,7 @@ user message of each agent. It has no permission prompts either:
 
 The `compatible` provider runs the agent loop itself against any server
 that speaks an OpenAI API. Build it with
-`CompatibleHarness::new(CompatibleConfig { provider, data_dir })`. On
+`CompatibleHarness::new(CompatibleConfig { provider })`. On
 `CompatibleProvider`, set `id` (a lowercase kebab slug that is not a built-in
 provider's), `base_url` (the server root **without** `/v1`:
 `https://api.openai.com`, `http://localhost:1234`), `api_key` (optional) and
@@ -315,8 +315,8 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
   (see [Ending a turn from a tool](#ending-a-turn-from-a-tool) for MCP
   harnesses).
 - **History.** Set `cx.history` and `TurnRequest.user_message_id` (see
-  [Resume and fork](#resume-and-fork)); `data_dir` resolves stored image
-  paths when history is replayed.
+  [Resume and fork](#resume-and-fork)); the history source's
+  `image_root()` resolves stored image paths when history is replayed.
 
 ## Guides
 
@@ -610,7 +610,8 @@ clipped to 8 KiB) and drops thinking. After a finished compaction with a
 summary it starts at that summary. Images appear as
 `<image name mime path/>` references; set
 `Sessions::new(store).with_image_root(dir)` to the directory the app keeps
-them in (the compatible provider's `data_dir`) so relative paths resolve.
+them in so relative paths resolve; app-history providers get the same root
+through `StoreHistory`.
 Image bytes are not sent again. The stored user row holds only the prompt.
 From then on the new provider resumes its own handle. Switching back
 resumes the first provider's handle only if no other provider has stored a
@@ -678,7 +679,7 @@ fn resume(provider: &dyn Provider, session: &Session, req: &mut TurnRequest) {
 ```
 
 **App** (compatible): the provider rebuilds input from the transcript every
-turn. Give it `cx.history = Some(Arc::new(StoreHistory(store)))`, set
+turn. Give it `cx.history = Some(Arc::new(StoreHistory::new(store)))`, set
 `session_id`, and set `user_message_id` to the user row the app just wrote
 (the rebuild skips it and appends `prompt` itself). `history_after_id` drops
 everything up to a message.
@@ -701,8 +702,17 @@ under) and mark where it goes in the prompt with
 images at their markers; the others send the text plus the images in marker
 order. To record the user row, `attach::user_content_blocks(prompt, display,
 images)` splits it into text and `image` blocks (paths only; the bytes stay
-on disk). The compatible provider reloads those paths under
-`CompatibleConfig::data_dir` when it rebuilds history.
+on disk). Where those bytes live is the app's choice; tell saddler the
+directory once (`Sessions::with_image_root`, or
+`StoreHistory::new(store).with_image_root(dir)` without the session layer)
+and relative paths resolve under it: the compatible provider reloads them
+when it rebuilds history, and an injected transcript references them by
+path.
+
+Other files (PDFs, logs, source files) have no attachment type: save the
+file where the agent can read it (its `cwd` or a temp dir) and put the path
+in the prompt. Claude Code, Codex, Cursor and ACP agents open files with
+their own tools.
 
 ### Errors and retry
 

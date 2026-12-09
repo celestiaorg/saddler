@@ -481,15 +481,36 @@ impl State {
 
 /// A [`HistorySource`] over a [`SessionStore`]. History is rebuilt after the
 /// last message holding a finished compaction with a summary.
-pub struct StoreHistory(
-    /// The store holding the session's transcript.
-    pub Arc<dyn SessionStore>,
-);
+pub struct StoreHistory {
+    store: Arc<dyn SessionStore>,
+    image_root: Option<std::path::PathBuf>,
+}
+
+impl StoreHistory {
+    /// History read from `store`.
+    pub fn new(store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            store,
+            image_root: None,
+        }
+    }
+
+    /// The directory relative image paths in the transcript resolve under
+    /// ([`HistorySource::image_root`]).
+    pub fn with_image_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.image_root = Some(root.into());
+        self
+    }
+}
 
 #[async_trait]
 impl HistorySource for StoreHistory {
     async fn transcript(&self, session_id: &str) -> Vec<Message> {
-        self.0.transcript(session_id).await.unwrap_or_default()
+        self.store.transcript(session_id).await.unwrap_or_default()
+    }
+
+    fn image_root(&self) -> Option<std::path::PathBuf> {
+        self.image_root.clone()
     }
 
     async fn history_after(&self, session_id: &str) -> String {
@@ -1015,7 +1036,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let h = StoreHistory(store.clone());
+        let h = StoreHistory::new(store.clone());
         let t = h.transcript(&s.id).await;
         assert_eq!(t.len(), 4);
         assert_eq!(h.history_after(&s.id).await, t[1].id);

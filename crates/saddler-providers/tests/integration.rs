@@ -178,7 +178,7 @@ impl App {
                 let s = self.store.get_session(session).await.unwrap().unwrap();
                 req.resume_session = s.provider_ref.unwrap_or_default();
             }
-            HistoryMode::App => cx.history = Some(Arc::new(StoreHistory(self.store.clone()))),
+            HistoryMode::App => cx.history = Some(Arc::new(StoreHistory::new(self.store.clone()))),
         }
 
         let res = match tokio::time::timeout(Duration::from_secs(10), p.run_turn(req, cx))
@@ -445,7 +445,6 @@ async fn compatible_rebuilds_history_from_the_store_and_forks() {
             }],
             ..Default::default()
         },
-        data_dir: None,
     });
     let requests = || {
         seen.lock()
