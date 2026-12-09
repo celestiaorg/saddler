@@ -40,12 +40,19 @@ pub struct CodexConfig {
     pub bin: String,
     /// The `CODEX_HOME` this provider owns (auth, threads, project trust);
     /// empty = `<temp>/saddler-codex-home`. Use a durable dir so threads
-    /// resume across restarts. `~/.codex` is only ever read (auth seed).
+    /// resume across restarts. Of `~/.codex`, only `auth.json` is touched
+    /// (the `seed_auth_from` sync).
     pub home: PathBuf,
     /// `CODEX_API_KEY`; empty = the ChatGPT login, seeded from
     /// `seed_auth_from` or a browser sign-in ([`CodexProvider::start_login`]).
     pub api_key: String,
-    /// The machine login copied into `home`; `None` = `~/.codex/auth.json`.
+    /// The machine login kept in sync with `home`'s `auth.json`, newest
+    /// wins: copied in before each app-server start, and a token Codex
+    /// refreshed during the run written back after it exits (refresh tokens
+    /// are single-use). `None` = `~/.codex/auth.json`. Two app-servers that
+    /// both refresh during overlapping runs (or the `codex` CLI refreshing
+    /// `~/.codex` mid-turn) still race: the later refresh fails for that
+    /// run, and the next start picks up the winning copy.
     pub seed_auth_from: Option<PathBuf>,
     /// `sandbox_workspace_write.network_access` on writable turns.
     pub network_access: bool,
@@ -132,6 +139,11 @@ impl CodexProvider {
                 // Persist in this CODEX_HOME, independent of any global keyring config.
                 config_overrides: vec![r#"cli_auth_credentials_store="file""#.into()],
                 env_scrub: env.env_scrub,
+                // Without a machine login the sign-in starts from nothing
+                // instead of failing the seed.
+                seed_auth_from: env
+                    .seed_auth_from
+                    .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0)),
                 ..Default::default()
             })
             .await

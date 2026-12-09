@@ -160,13 +160,25 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   the allowlisted ones.
 - **Home.** Codex runs with a provider-owned `CODEX_HOME`
   (`CodexConfig::home`, default `<tmp>/saddler-codex-home`). Use a durable
-  dir so threads resume across restarts. `~/.codex` is only read.
+  dir so threads resume across restarts. Of `~/.codex`, only `auth.json`
+  is touched (the login sync below).
 - **Login.** `CodexConfig::api_key` sets `CODEX_API_KEY`. Without one, the
-  ChatGPT login is copied from `seed_auth_from` (default
-  `~/.codex/auth.json`, written by `codex login`) or made in the app:
-  `start_login()` returns `CodexLogin { login_id, auth_url }`, open the URL,
-  then `wait_login(login_id)` (or `cancel_login`). The credentials land in
-  the provider's home. `codex::LOGIN_HINT` is `codex login`.
+  ChatGPT login comes from `seed_auth_from` (default `~/.codex/auth.json`,
+  written by `codex login`) or is made in the app: `start_login()` returns
+  `CodexLogin { login_id, auth_url }`, open the URL, then
+  `wait_login(login_id)` (or `cancel_login`). The credentials land in the
+  provider's home and are never synced. `codex::LOGIN_HINT` is `codex login`.
+- **Login sync.** Codex refreshes the OAuth token in the `auth.json` it runs
+  with, and refresh tokens are single-use, so a one-way copy would break the
+  other copy ("refresh token was already used"). The machine login and the
+  home's copy are synced around every app-server (turn, probe, sign-in),
+  newest wins (`last_refresh`, else mtime): copied in before start, written
+  back atomically (mode 0600) after exit when Codex refreshed it. An empty
+  or unparsable file never replaces a valid one, and a missing machine login
+  is never recreated. Remaining window: two app-servers (overlapping turns,
+  or the `codex` CLI on `~/.codex` mid-turn) that start from the same token
+  and both refresh before either exits. The later refresh fails for that
+  run; the next start picks up the winning copy.
 - **Config.** `network_access` (network for `workspace-write` turns),
   `env` / `env_scrub`, and `config_overrides` (extra `-c key=value`, e.g.
   `codex::NO_SKILLS`, `codex::NO_SUBAGENTS`).

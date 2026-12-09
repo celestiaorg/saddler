@@ -40,7 +40,8 @@ pub struct ServerConfig {
     pub api_key: String,
     /// `-c key=value` entries (MCP, approval, sandbox).
     pub config_overrides: Vec<String>,
-    /// An `auth.json` copied into `home` before start (ChatGPT login reuse).
+    /// An `auth.json` synced with `home`'s, newest wins: copied in before
+    /// start, a refreshed copy written back after exit ([`seed_auth`]).
     /// Never the cwd.
     pub seed_auth_from: Option<PathBuf>,
     /// Environment variables the process must not inherit (tracker secrets).
@@ -72,9 +73,11 @@ impl Server {
                 cfg.home.display()
             ));
         }
-        if let Some(from) = &cfg.seed_auth_from {
-            seed_auth(from, &cfg.home.join("auth.json"))?;
-        }
+        let auth = cfg.home.join("auth.json");
+        let seeded = match &cfg.seed_auth_from {
+            Some(from) => seed_auth(from, &auth)?.map(|s| (from.clone(), s)),
+            None => None,
+        };
         // An isolated CODEX_HOME has no project trust table; without this,
         // sandbox writes in the cwd fail with "workspace tool failed to
         // start".
@@ -130,7 +133,10 @@ impl Server {
                 drain.add(String::from_utf8_lossy(&partial).into_owned());
             }
         });
-        let reaped = proc::reap(child);
+        let reaped = match seeded {
+            Some((from, seeded)) => sync_after_exit(proc::reap(child), from, auth, seeded),
+            None => proc::reap(child),
+        };
         let conn = Conn::new(stdout, stdin);
         conn.on_server_request(Some(Arc::new(|method: String, params: String| {
             Box::pin(async move { auto_approve(&method, &params) }) as BoxFuture<_>
@@ -219,23 +225,34 @@ pub fn ensure_trusted_project(home: &Path, cwd: &Path) -> Result<(), String> {
         .map_err(err)
 }
 
-/// Copies the machine login into the provider's home, preserving tokens
-/// Codex refreshed there: re-seed only when the home has no auth yet or the
-/// source is strictly newer.
-pub fn seed_auth(from: &Path, to: &Path) -> Result<(), String> {
-    if to
-        .parent()
-        .is_some_and(|home| home.join(BROWSER_LOGIN_MARKER).exists())
-    {
-        return Ok(());
-    }
-    let raw = match std::fs::read(from) {
-        Ok(raw) => raw,
+/// Newest-wins sync of the machine login (`from`) into the provider's copy
+/// (`to`), run before every app-server start. The source is copied in when
+/// the private copy is missing or invalid, or when the source is newer: by
+/// the top-level `last_refresh` when both files carry one, else by mtime. An
+/// empty or unparsable file never replaces a valid one. Returns the private
+/// copy as seeded, for [`sync_back`] after the process exits; `None` for a
+/// browser sign-in, which is never synced.
+///
+/// Codex refreshes the OAuth token in the copy it runs with, and a refresh
+/// token is single-use, so the refreshed copy is written back to `from` when
+/// the process exits. Syncs for one `to` are serialized by a lock file next
+/// to it. A window remains: two processes that start from the same tokens
+/// (overlapping turns, or the `codex` CLI on `~/.codex` during a turn) and
+/// both refresh before either exits; the second refresh fails with "refresh
+/// token was already used" for that process. The next start heals, since the
+/// copy holding the successful refresh is the newest.
+pub fn seed_auth(from: &Path, to: &Path) -> Result<Option<Vec<u8>>, String> {
+    let Some(_lock) = sync_lock(to)? else {
+        return Ok(None);
+    };
+    let private = AuthFile::read(to);
+    let source = match std::fs::read(from) {
+        Ok(raw) => AuthFile::parse(from, raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Browser sign-in can create home-owned credentials without a
             // machine-wide CLI login. Importing that login is optional then.
-            if std::fs::metadata(to).is_ok_and(|m| m.len() > 0) {
-                return Ok(());
+            if let Some(private) = private {
+                return Ok(Some(private.raw));
             }
             return Err(format!(
                 "codex ChatGPT auth: run `codex login` or set an API key ({} not found)",
@@ -244,19 +261,132 @@ pub fn seed_auth(from: &Path, to: &Path) -> Result<(), String> {
         }
         Err(e) => return Err(format!("{}: {e}", from.display())),
     };
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match (source, private) {
+        (Err(e), Some(private)) => {
+            tracing::warn!("codex auth sync: keeping {}: {e}", to.display());
+            Ok(Some(private.raw))
+        }
+        (Err(e), None) => Err(format!("codex ChatGPT auth: {e}")),
+        (Ok(source), Some(private)) if !source.newer_than(&private) => Ok(Some(private.raw)),
+        (Ok(source), _) => {
+            replace_auth(&source, to).map_err(|e| format!("{}: {e}", to.display()))?;
+            Ok(Some(source.raw))
+        }
     }
-    if raw.is_empty() {
-        return Err(format!("codex ChatGPT auth: {} is empty", from.display()));
-    }
-    if let (Ok(dst), Ok(src)) = (std::fs::metadata(to), std::fs::metadata(from))
-        && let (Ok(dst), Ok(src)) = (dst.modified(), src.modified())
-        && src <= dst
-    {
+}
+
+/// The other half of [`seed_auth`], run after the process exits: when the
+/// private copy changed from `seeded` and is newer than a valid `from`, it
+/// replaces `from` atomically (temp file + rename, mode 0600). Never writes
+/// a missing or invalid source (a logged-out machine stays logged out) and
+/// never after a browser sign-in.
+pub fn sync_back(from: &Path, to: &Path, seeded: &[u8]) -> Result<(), String> {
+    let Some(_lock) = sync_lock(to)? else {
         return Ok(());
+    };
+    let Some(private) = AuthFile::read(to).filter(|p| p.raw != seeded) else {
+        return Ok(());
+    };
+    match AuthFile::read(from) {
+        Some(source) if private.newer_than(&source) => {
+            replace_auth(&private, from).map_err(|e| format!("{}: {e}", from.display()))
+        }
+        _ => Ok(()),
     }
-    write_private(to, &raw).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Holds `to`'s sync lock; `None` when `to`'s home is a browser sign-in.
+fn sync_lock(to: &Path) -> Result<Option<std::fs::File>, String> {
+    let home = to.parent().unwrap_or(Path::new("."));
+    if home.join(BROWSER_LOGIN_MARKER).exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let path = to.with_extension("lock");
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let f = std::fs::File::create(&path).map_err(err)?;
+    f.lock().map_err(err)?;
+    // Re-checked under the lock: a sign-in may have finished meanwhile.
+    Ok((!home.join(BROWSER_LOGIN_MARKER).exists()).then_some(f))
+}
+
+/// A valid (non-empty JSON object) `auth.json`.
+struct AuthFile {
+    raw: Vec<u8>,
+    last_refresh: Option<chrono::DateTime<chrono::FixedOffset>>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl AuthFile {
+    fn read(path: &Path) -> Option<Self> {
+        AuthFile::parse(path, std::fs::read(path).ok()?).ok()
+    }
+
+    fn parse(path: &Path, raw: Vec<u8>) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err(format!("{} is empty", path.display()));
+        }
+        let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&raw) else {
+            return Err(format!("{} is not a JSON object", path.display()));
+        };
+        Ok(Self {
+            last_refresh: doc
+                .get("last_refresh")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+            modified: std::fs::metadata(path).and_then(|m| m.modified()).ok(),
+            raw,
+        })
+    }
+
+    fn newer_than(&self, other: &Self) -> bool {
+        match (self.last_refresh, other.last_refresh) {
+            (Some(a), Some(b)) => a > b,
+            _ => self.modified > other.modified,
+        }
+    }
+}
+
+/// Atomically replaces `path` with `auth` (mode 0600), carrying its mtime
+/// over so the two copies compare equal afterwards.
+fn replace_auth(auth: &AuthFile, path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&auth.raw)?;
+        if let Some(t) = auth.modified {
+            f.set_modified(t)?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Runs [`sync_back`] once the process is reaped; the returned receiver
+/// flips after the sync, so [`Server::close`] and [`Server::reaped`] see a
+/// synced login on every exit path.
+fn sync_after_exit(mut raw: Reaped, from: PathBuf, to: PathBuf, seeded: Vec<u8>) -> Reaped {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_reaped(&mut raw).await;
+        let res = tokio::task::spawn_blocking(move || sync_back(&from, &to, &seeded)).await;
+        if let Ok(Err(e)) = res {
+            tracing::warn!("codex auth sync back: {e}");
+        }
+        let _ = tx.send(true);
+    });
+    rx
 }
 
 /// In `CODEX_HOME`, marks `auth.json` as a browser sign-in through
@@ -435,7 +565,213 @@ mod tests {
             )
         );
         std::fs::write(&from, b"").unwrap();
-        assert!(seed_auth(&from, &to).unwrap_err().ends_with(" is empty"));
+        assert_eq!(
+            seed_auth(&from, &to).unwrap().unwrap(),
+            br#"{"ok":true}"#,
+            "an empty machine login replaced a valid copy"
+        );
+        let fresh = dir.path().join("fresh2/auth.json");
+        assert!(seed_auth(&from, &fresh).unwrap_err().ends_with(" is empty"));
+    }
+
+    fn auth(token: &str, last_refresh: &str) -> String {
+        json!({"tokens": {"refresh_token": token}, "last_refresh": last_refresh}).to_string()
+    }
+
+    fn set_age(path: &Path, secs_ago: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs_ago))
+            .unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn seed_auth_newest_last_refresh_wins_over_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("machine/auth.json");
+        let to = dir.path().join("home/auth.json");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let newer = auth("new", "2026-12-08T10:00:00.5Z");
+        let older = auth("old", "2026-12-08T10:00:00.25Z");
+
+        std::fs::write(&from, &newer).unwrap();
+        std::fs::write(&to, &older).unwrap();
+        set_age(&from, 3600);
+        assert_eq!(seed_auth(&from, &to).unwrap().unwrap(), newer.as_bytes());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), newer);
+        assert_eq!(mode(&to), 0o600);
+
+        std::fs::write(&from, &older).unwrap();
+        std::fs::write(&to, &newer).unwrap();
+        set_age(&to, 3600);
+        seed_auth(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), newer);
+    }
+
+    #[test]
+    fn sync_back_writes_only_a_changed_newer_valid_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("machine/auth.json");
+        let to = dir.path().join("home/auth.json");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        let first = auth("r1", "2026-12-01T00:00:00Z");
+        std::fs::write(&from, &first).unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let seeded = seed_auth(&from, &to).unwrap().unwrap();
+
+        sync_back(&from, &to, &seeded).unwrap();
+        assert_eq!(mode(&from), 0o644, "an unchanged copy was written back");
+
+        for bad in ["", "{not json", "[]"] {
+            std::fs::write(&to, bad).unwrap();
+            sync_back(&from, &to, &seeded).unwrap();
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), first, "{bad:?}");
+        }
+
+        let stale = auth("r0", "2026-11-01T00:00:00Z");
+        std::fs::write(&to, &stale).unwrap();
+        sync_back(&from, &to, &seeded).unwrap();
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), first);
+
+        let refreshed = auth("r2", "2026-12-08T00:00:00Z");
+        std::fs::write(&to, &refreshed).unwrap();
+        sync_back(&from, &to, &seeded).unwrap();
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), refreshed);
+        assert_eq!(mode(&from), 0o600);
+        assert_eq!(
+            std::fs::read_dir(from.parent().unwrap()).unwrap().count(),
+            1,
+            "temp file left behind"
+        );
+
+        std::fs::write(&from, b"").unwrap();
+        std::fs::write(&to, auth("r3", "2026-12-09T00:00:00Z")).unwrap();
+        sync_back(&from, &to, &seeded).unwrap();
+        assert_eq!(std::fs::read(&from).unwrap(), b"", "wrote over an invalid source");
+        std::fs::remove_file(&from).unwrap();
+        sync_back(&from, &to, &seeded).unwrap();
+        assert!(!from.exists(), "recreated a logged-out machine login");
+
+        std::fs::write(&from, &first).unwrap();
+        mark_browser_login(to.parent().unwrap()).unwrap();
+        sync_back(&from, &to, &seeded).unwrap();
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), first);
+    }
+
+    #[test]
+    fn syncs_wait_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("machine-auth.json");
+        let to = dir.path().join("home/auth.json");
+        std::fs::write(&from, auth("r1", "2026-12-01T00:00:00Z")).unwrap();
+        let held = sync_lock(&to).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(seed_auth(&from, &to)).unwrap());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "sync ran while the lock was held"
+        );
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+    }
+
+    /// A fake app-server that "refreshes" the login: it writes
+    /// `$SADDLER_AUTH` into `$CODEX_HOME/auth.json`, then runs `$SADDLER_THEN`.
+    fn refreshing_server(dir: &Path) -> String {
+        let bin = dir.join("codex");
+        crate::codex::proc::write_test_script(
+            &bin,
+            r#"#!/bin/sh
+read -r init
+printf '%s' "$SADDLER_AUTH" > "$CODEX_HOME/auth.json"
+echo '{"id":1,"result":{}}'
+read -r initialized
+eval "$SADDLER_THEN"
+"#,
+        );
+        bin.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn refreshed_login_is_written_back_on_every_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("machine/auth.json");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, auth("r0", "2026-12-01T00:00:00Z")).unwrap();
+        let bin = refreshing_server(dir.path());
+        for (i, then) in ["exit 0", "sleep 30"].into_iter().enumerate() {
+            let refreshed = auth(&format!("r{}", i + 1), &format!("2026-12-0{}T00:00:00Z", i + 2));
+            let cfg = ServerConfig {
+                bin: bin.clone(),
+                home: dir.path().join("home"),
+                env: [
+                    ("SADDLER_AUTH".to_owned(), refreshed.clone()),
+                    ("SADDLER_THEN".to_owned(), then.to_owned()),
+                ]
+                .into(),
+                seed_auth_from: Some(from.clone()),
+                ..Default::default()
+            };
+            let srv = Server::start(&cfg, &Ctx::default()).await.unwrap();
+            if then == "exit 0" {
+                tokio::time::timeout(Duration::from_secs(5), srv.reaped())
+                    .await
+                    .unwrap();
+            } else {
+                srv.close().await;
+            }
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), refreshed, "{then}");
+            assert_eq!(mode(&from), 0o600);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_turns_keep_both_copies_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("machine/auth.json");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, auth("r0", "2026-12-01T00:00:00Z")).unwrap();
+        let bin = refreshing_server(dir.path());
+        let turns = (1..=12).map(|i| {
+            let cfg = ServerConfig {
+                bin: bin.clone(),
+                home: dir.path().join("home"),
+                env: [
+                    // Equal lengths, so the fakes' own unlocked writes to
+                    // the shared home cannot leave a torn file.
+                    (
+                        "SADDLER_AUTH".to_owned(),
+                        auth(&format!("r{i:02}"), &format!("2026-12-08T00:00:{i:02}Z")),
+                    ),
+                    ("SADDLER_THEN".to_owned(), "exit 0".to_owned()),
+                ]
+                .into(),
+                seed_auth_from: Some(from.clone()),
+                ..Default::default()
+            };
+            tokio::spawn(async move {
+                let srv = Server::start(&cfg, &Ctx::default()).await.unwrap();
+                srv.close().await;
+            })
+        });
+        for t in turns.collect::<Vec<_>>() {
+            t.await.unwrap();
+        }
+        let read = |p: &Path| AuthFile::read(p).expect("torn or invalid auth.json");
+        let (source, private) = (read(&from), read(&dir.path().join("home/auth.json")));
+        assert_ne!(source.raw, auth("r0", "2026-12-01T00:00:00Z").as_bytes());
+        assert!(!private.newer_than(&source), "the newest login was not written back");
+        assert_eq!(std::fs::read_dir(from.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
