@@ -14,7 +14,7 @@ prompts, tools and domain storage.
 | `saddler-core` | Types and traits, no I/O: `Provider`, `TurnRequest`, `TurnContext`, `AgentEvent`, `EventSink`, `ToolHost`, `PermissionAsker`, `HistorySource`, `Message`/`ContentBlock`. |
 | `saddler-providers` | The harnesses: `claude`, `codex`, `cursor`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
 | `saddler-mcp` | An MCP server on 127.0.0.1 that serves an app's `ToolHost` to harnesses, with an allowlist for each turn and permission routing. |
-| `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite` and `memory` engines, and a conformance suite. |
+| `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite`, `jsonl` and `memory` engines, and a conformance suite. |
 | `examples/minimal` | One turn with a real harness, one custom tool and a memory store. |
 
 ## Architecture
@@ -202,7 +202,8 @@ to its rules:
 - Each call is atomic.
 - Message order is an explicit index.
 - Forks share their prefix messages with the parent session.
-- Only `truncate_after` and `patch_config` change existing data.
+- Only `truncate_after` and `patch_config` change existing data. A log-based
+  engine writes them as tombstone and patch records (see `jsonl.rs`).
 
 Then run the conformance suite from your tests on a fresh, empty store:
 
@@ -222,7 +223,9 @@ async fn conformance() {
 `run` panics on the first violation. `memory.rs` is the reference
 implementation. `SqliteStore::open(conn, prefix)` accepts an existing
 `Arc<Mutex<rusqlite::Connection>>`, so an app can keep the SDK's tables in its
-own database.
+own database. `JsonlStore::open(dir)` keeps one append-only log per session in
+`dir` (one process per directory); its module docs cover the record format,
+durability and recovery.
 
 ## Writing a tool host
 
@@ -277,6 +280,7 @@ Code calls it through `--permission-prompt-tool`. For Codex and ACP, also set
 | `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript`, `CodexProvider::remember_models`, `CursorProvider::remember_models` |
 | `saddler-store` | `sqlite` | yes | `sqlite::SqliteStore` (bundled SQLite) |
 | `saddler-store` | `memory` | no | `memory::MemoryStore` |
+| `saddler-store` | `jsonl` | no | `jsonl::JsonlStore` (one JSONL log per session) |
 | `saddler-store` | `conformance` | no | `conformance::run` |
 | `saddler-core` | `testing` | no | `testing` test doubles (scripted provider, event recorder) |
 

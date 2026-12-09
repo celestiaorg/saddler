@@ -42,7 +42,7 @@ saddler-core       types + traits, no I/O
 saddler-providers  claude, codex, cursor, acp, openai-compatible (one feature each)
 saddler-mcp        in-process HTTP MCP server, tool registry, allowlist/permission routing
 saddler-store      SessionStore trait, recorder, conformance tests
-  features: sqlite (default), memory
+  features: sqlite (default), memory, jsonl
 examples/minimal   one provider, one tool, memory store
 ```
 
@@ -93,7 +93,7 @@ pub trait SessionStore: Send + Sync {
 
 Rules:
 - Append-only writes that follow the event stream: open message → append blocks → complete. Only `truncate_after` and `patch_config` change existing data; log backends write tombstone/patch records.
-- Fork is an operation, not a schema. SQL backends use a `session_message` join (no copied messages); JSONL copies or writes a fork header.
+- Fork is an operation, not a schema. SQL backends use a `session_message` join (no copied messages); JSONL writes a fork header and copies the prefix messages (same ids).
 - Each call is atomic. No transactions in the trait.
 - IDs are strings (UUIDv7). Order is an explicit `idx`, never autoincrement or timestamps.
 - `scope` is the app's grouping key. App-specific session fields go in `config` JSON.
@@ -108,7 +108,7 @@ Rules:
 |---|---|---|
 | sqlite | yes | Accepts an existing `rusqlite::Connection` so apps can share their DB and add FKs into SDK tables. Own migration table, optional table prefix. Sync rusqlite behind `spawn_blocking`. Schema based on recur's `0002_sessions.sql`. |
 | memory | yes | test double + reference impl |
-| jsonl | not in v1 | later; the trait must still be writable for it (see rules) |
+| jsonl | yes | One append-only log per session (`<dir>/<id>.jsonl`). Truncate and config are tombstone/patch records; forks write a header plus snapshots of the prefix messages. Replays logs once on open to index sessions; transcripts replay from disk. One process per directory. |
 | postgres | no | add when a real consumer needs it |
 
 #### Conformance suite
@@ -149,6 +149,7 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 ### Phase 2: store
 - [x] `SessionStore` trait, memory engine, conformance suite.
 - [x] SQLite engine + migrations; passes conformance.
+- [x] JSONL engine; passes conformance.
 - [x] Recorder; tests driving it with scripted `AgentEvent` sequences.
 
 ### Phase 3: providers
@@ -175,7 +176,7 @@ recur's agent/provider/mcp crates import `recur_domain`. When copying them into 
 
 - Move recur onto the SDK.
 - Move selekt onto the SDK, including migrating its `chat_session` / `llm_message` / `llm_message_content` data.
-- jsonl engine, then postgres if needed.
+- postgres engine if needed.
 
 ## Risks
 
