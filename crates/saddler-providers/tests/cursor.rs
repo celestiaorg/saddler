@@ -11,41 +11,12 @@
 //! holds a bridge from `CursorProvider::install`.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use saddler_core::testing::EventRecorder;
-use saddler_core::{
-    AgentEvent, Availability, Provider, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, TurnContext,
-    TurnRequest,
-};
+use saddler_core::{Availability, Provider, TurnRequest};
 use saddler_providers::cursor::{CursorConfig, CursorProvider};
-use serde_json::json;
-use tokio_util::sync::CancellationToken;
 
-#[derive(Default)]
-struct Magic {
-    calls: Mutex<Vec<String>>,
-}
-
-#[async_trait::async_trait]
-impl ToolHost for Magic {
-    fn tools(&self, _allowed: Option<&[String]>) -> Vec<ToolSpec> {
-        vec![ToolSpec {
-            name: "magic_number".into(),
-            description: "Returns the project's magic number.".into(),
-            schema: json!({"type": "object", "properties": {}}),
-        }]
-    }
-
-    async fn call(&self, name: &str, _args: &str, _meta: ToolCallMeta) -> ToolOutcome {
-        self.calls.lock().unwrap().push(name.into());
-        ToolOutcome {
-            text: "The magic number is 4271.".into(),
-            ..Default::default()
-        }
-    }
-}
+#[path = "support/host_tool.rs"]
+mod host_tool;
 
 fn live_config() -> Option<CursorConfig> {
     let key = std::env::var("CURSOR_API_KEY").unwrap_or_default();
@@ -88,38 +59,17 @@ async fn live_turn_calls_host_tool() {
         return;
     };
     let p = CursorProvider::new(cfg);
-    let st = p.status().await;
-    assert!(st.installed && st.authenticated, "{st:?}");
-
-    let server = saddler_mcp::Server::new();
-    server.start().await.unwrap();
-    let tools = Arc::new(Magic::default());
-    let allowed = Some(vec!["mcp__app__magic_number".to_string()]);
-    let (host_mcp, _reg) = server.register("app", tools.clone(), allowed.clone(), None);
-
+    if !host_tool::ready(&p).await {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
-    let rec = EventRecorder::default();
-    let cx = TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()));
     let req = TurnRequest {
-        prompt: "Call the magic_number tool and reply with only the number it returns.".into(),
         model: std::env::var("SADDLER_CURSOR_TEST_MODEL").unwrap_or_else(|_| "composer-2.5".into()),
         cwd: dir.path().into(),
-        host_mcp: Some(host_mcp),
-        allowed_tools: allowed,
         ..Default::default()
     };
-    let res = tokio::time::timeout(Duration::from_secs(300), p.run_turn(req, cx))
-        .await
-        .unwrap()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let res = host_tool::check(&p, req).await;
     assert!(res.session_id.starts_with("agent-"), "{res:?}");
-    assert!(res.text.contains("4271"), "{:?}", res.text);
-    assert_eq!(tools.calls.lock().unwrap().as_slice(), ["magic_number"]);
-    let evs = rec.take();
-    assert!(
-        matches!(evs.first(), Some(AgentEvent::Init { .. })),
-        "{evs:?}"
-    );
     p.release_cwd(dir.path()).await.unwrap();
     p.shutdown().await;
 }

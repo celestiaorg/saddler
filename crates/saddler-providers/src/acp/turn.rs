@@ -616,15 +616,19 @@ impl Tool {
 
     fn step(&mut self, id: &str, servers: &[String]) -> AgentEvent {
         self.stepped = true;
+        let name = self.name(servers);
+        let input = match mcp_args(&self.input) {
+            Some(args) if name.starts_with("mcp__") => args,
+            _ if self.input.is_empty() && !self.title.is_empty() => {
+                json!({"title": self.title}).to_string()
+            }
+            _ => self.input.clone(),
+        };
         AgentEvent::Step(ToolStep {
             id: id.into(),
-            name: self.name(servers),
+            name,
             summary: self.title.clone(),
-            input: if self.input.is_empty() && !self.title.is_empty() {
-                json!({"title": self.title}).to_string()
-            } else {
-                self.input.clone()
-            },
+            input,
             ..Default::default()
         })
     }
@@ -658,6 +662,7 @@ impl Tool {
             Value::String(s) => s.clone(),
             v => v["output"]
                 .as_str()
+                .or_else(|| v["output"]["OkayOutput"].as_str())
                 .map_or_else(|| v.to_string(), str::to_owned),
         }
     }
@@ -902,6 +907,29 @@ fn generic_mcp_name(input: &str, servers: &[String]) -> Option<String> {
         .iter()
         .any(|s| s == server)
         .then(|| format!("mcp__{server}__{tool}"))
+}
+
+/// The tool's own arguments inside an agent's MCP-call wrapper: Antigravity
+/// `call_mcp_tool` (`{"ServerName":…,"Arguments":…}`), Grok `use_tool`
+/// (`{"tool_name":…,"tool_input":…}`). A call without arguments is `{}`.
+fn mcp_args(input: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let args = if v["ServerName"].is_string() {
+        &v["Arguments"]
+    } else if v["tool_name"].is_string() {
+        &v["tool_input"]
+    } else {
+        return None;
+    };
+    match args {
+        Value::Null => Some("{}".into()),
+        Value::Object(_) => Some(args.to_string()),
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_object)
+            .map(|v| v.to_string()),
+        _ => None,
+    }
 }
 
 /// `mcp__<server>__<tool>` for an MCP call the agent names its own way:
@@ -1371,6 +1399,58 @@ mod tests {
             panic!()
         };
         assert_eq!(s.name, "mcp__app__report_finding");
+    }
+
+    /// Live shapes: Antigravity's `call_mcp_tool` and Grok's `use_tool` wrap
+    /// the arguments; the step and result carry the tool's own.
+    #[test]
+    fn wrapped_mcp_calls_carry_the_tool_input_and_output() {
+        let mut st = State {
+            servers: vec!["app".into()],
+            ..Default::default()
+        };
+        let input = json!({"Arguments": {"a": 1, "b": 2}, "ServerName": "app", "ToolName": "add"});
+        let mut evs = st.on_update(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "agy", "name": "call_mcp_tool",
+                "kind": "execute", "title": "MCP Tool add", "status": "in_progress", "rawInput": input}),
+            false,
+        );
+        evs.extend(st.on_update(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "agy", "status": "completed",
+                "rawOutput": "3", "content": [{"type": "content", "content": {"type": "text", "text": "3"}}]}),
+            false,
+        ));
+        let grok =
+            json!({"variant": "MCPTool", "tool_name": "app__add", "tool_input": {"a": 1, "b": 2}});
+        evs.extend(st.on_update(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "grok", "title": "use_tool",
+                "rawInput": {"tool_name": "app__add", "tool_input": {"a": 1, "b": 2}}}),
+            false,
+        ));
+        evs.extend(st.tool_events(
+            "grok",
+            &json!({"toolCallId": "grok", "kind": "other", "title": "app__add", "rawInput": grok}),
+            true,
+        ));
+        evs.extend(st.on_update(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "grok", "status": "completed",
+                "rawOutput": {"type": "MCP", "tool_name": "add", "server_name": "app",
+                    "output": {"OkayOutput": "3"}}}),
+            false,
+        ));
+        let got: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Step(s) => Some(format!("step {} {}", s.name, s.input)),
+                AgentEvent::ToolResult(r) => Some(format!("result {} {}", r.name, r.text)),
+                _ => None,
+            })
+            .collect();
+        let want = [
+            r#"step mcp__app__add {"a":1,"b":2}"#,
+            "result mcp__app__add 3",
+        ];
+        assert_eq!(got, [want, want].concat());
     }
 
     /// Replays a recorded agent stdout: `session/update`s for `sid` go

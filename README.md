@@ -296,6 +296,13 @@ For the compatible smoke, `SADDLER_COMPATIBLE_BASE_URL` has no `/v1`,
 `SADDLER_COMPATIBLE_API_KEY` is optional, and `SADDLER_COMPATIBLE_API=chat`
 selects Chat Completions instead of Responses.
 
+Each agent harness also runs a `*live_host_tool` smoke (the Cursor one is
+`live_turn_calls_host_tool`): a turn against a `saddler_mcp::Server` with an
+allowed `add` tool and an unlisted `secret` tool, recorded into a
+`MemoryStore`. It checks that the host saw only `add` with the requested
+arguments, that the step is named `mcp__app__add` with those arguments, and
+that the transcript pairs the tool_use with its result.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

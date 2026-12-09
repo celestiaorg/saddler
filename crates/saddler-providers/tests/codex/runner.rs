@@ -403,6 +403,34 @@ while next; do :; done
     );
 }
 
+/// A turn's text is its last agent message, not every message's deltas run
+/// together.
+#[tokio::test]
+async fn text_is_the_last_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"{THREAD_START}echo '{{"method":"item/agentMessage/delta","params":{{"delta":"Checking tools."}}}}'
+echo '{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","id":"m1","text":"Checking tools."}}}}}}'
+echo '{{"method":"item/agentMessage/delta","params":{{"delta":"6912"}}}}'
+echo '{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","id":"m2","text":"6912"}}}}}}'
+echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+while next; do :; done
+"#
+    );
+    let bin = fake(dir.path(), &body);
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let req = TurnRequest {
+        prompt: "add".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(10), run(rc(dir.path(), &bin), req, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.text, "6912");
+}
+
 /// `turn/start` carries `outputSchema`; the last completed agent message,
 /// not the streamed commentary before it, is the answer.
 #[tokio::test]

@@ -147,6 +147,18 @@ pub fn item_started(
     }
 }
 
+/// The text of an MCP `CallToolResult` whose content is all text; `None`
+/// keeps the raw result (images, resources, other shapes).
+fn mcp_result_text(result: &Value) -> Option<String> {
+    let content = result.get("content")?.as_array()?;
+    let texts: Vec<&str> = content
+        .iter()
+        .filter(|c| c["type"] == "text")
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    (texts.len() == content.len()).then(|| texts.join("\n"))
+}
+
 /// `item/completed`: text, reasoning, and tool results.
 pub fn item_completed(params: &str, st: &mut TurnState) -> Option<AgentEvent> {
     let (raw, item, typ, id) = item_of(params, false)?;
@@ -193,10 +205,13 @@ pub fn item_completed(params: &str, st: &mut TurnState) -> Option<AgentEvent> {
                 .filter(|n| !n.is_empty())
                 .cloned()
                 .unwrap_or_else(|| format!("mcp__{}__{}", item.str("server"), item.str("tool")));
-            let mut text = item.raw("result").unwrap_or_default().to_owned();
+            let result = item.value("result");
+            let mut text = mcp_result_text(&result)
+                .unwrap_or_else(|| item.raw("result").unwrap_or_default().to_owned());
             let status = item.str("status");
-            let mut is_error =
-                status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error");
+            let mut is_error = status.eq_ignore_ascii_case("failed")
+                || status.eq_ignore_ascii_case("error")
+                || result["isError"] == true;
             if let Value::Object(err) = item.value("error") {
                 is_error = true;
                 text = err
@@ -544,9 +559,37 @@ mod tests {
             panic!("{done:?}")
         };
         assert_eq!(r.name, "mcp__app__report_finding");
-        assert_eq!(r.text, r#"{"content":[]}"#);
+        assert_eq!(r.text, "");
         assert_eq!(r.input, s.input, "start args survive onto the result");
         assert!(!r.is_error);
+        let result = |id: &str, result: &str| {
+            let done = item_completed(
+                &format!(
+                    r#"{{"item":{{"type":"mcpToolCall","id":"{id}","server":"app","tool":"add","status":"completed","result":{result}}}}}"#
+                ),
+                &mut TurnState::default(),
+            );
+            let Some(AgentEvent::ToolResult(r)) = done else {
+                panic!("{done:?}")
+            };
+            (r.text, r.is_error)
+        };
+        assert_eq!(
+            result(
+                "t",
+                r#"{"content":[{"type":"text","text":"6912"}],"structuredContent":null,"_meta":null}"#
+            ),
+            ("6912".into(), false)
+        );
+        assert_eq!(
+            result(
+                "e",
+                r#"{"content":[{"type":"text","text":"not allowed"}],"isError":true}"#
+            ),
+            ("not allowed".into(), true)
+        );
+        let image = r#"{"content":[{"type":"image","data":"AA==","mimeType":"image/png"}]}"#;
+        assert_eq!(result("i", image), (image.into(), false));
         let failed = item_completed(
             r#"{"item":{"type":"mcpToolCall","id":"i2","server":"x","tool":"y","error":{"message":"boom"}}}"#,
             &mut st,
