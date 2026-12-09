@@ -116,6 +116,7 @@ impl Harness<'_> {
             (Some(host), false) => host
                 .tools(req.allowed_tools.as_deref())
                 .into_iter()
+                .filter(|t| tool_allowed_on_turn(&t.name, &req))
                 .map(|t| function_tool(&t.name, &t.description, Some(t.schema)))
                 .collect(),
             _ => Vec::new(),

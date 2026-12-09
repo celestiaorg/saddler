@@ -105,7 +105,6 @@ fn history_keeps_original_on_continuation() {
         &msgs,
         &TurnRequest {
             prompt: "Continue from where you left off.".into(),
-            skip_record_user: true,
             ..Default::default()
         },
         None,

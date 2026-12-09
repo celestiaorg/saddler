@@ -165,7 +165,6 @@ fn history_matches_go() {
             prompt: s(&sp["prompt"]),
             display_text: s(&sp["displayText"]),
             user_message_id: s(&sp["userMessageId"]),
-            skip_record_user: sp["skipRecordUser"].as_bool().unwrap(),
             history_after_id: s(&sp["historyAfterId"]),
             images,
             ..Default::default()

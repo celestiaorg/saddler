@@ -853,7 +853,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "again",
-    "skipRecordUser": false,
     "userMessageId": "u2"
    }
   },
@@ -1210,7 +1209,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "next",
-    "skipRecordUser": false,
     "userMessageId": ""
    }
   },
@@ -1558,7 +1556,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "again",
-    "skipRecordUser": true,
     "userMessageId": "u2"
    }
   },
@@ -1632,7 +1629,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "Your switch_mode call remounted this chat from ask to plan. The new tool policy is live on THIS turn. Continue the user's request. Do not ask them to switch modes, and do not use a built-in mode switch.\n\nYou are in PLAN mode (read-only on the git worktree). Investigate if needed, then file the FULL detailed plan with mcp__app__submit_plan (body is what later agents execute from, not chat). You may create artifacts with mcp__app__create_artifact in addition to, never instead of, submit_plan, and pass their ids in attachments.",
-    "skipRecordUser": true,
     "userMessageId": ""
    }
   },
@@ -1706,7 +1702,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "You were interrupted because The app restarted. Continue from where you left off.",
-    "skipRecordUser": true,
     "userMessageId": ""
    }
   },
@@ -1771,7 +1766,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "x",
-    "skipRecordUser": false,
     "userMessageId": "u1"
    }
   },
@@ -1859,7 +1853,6 @@
     "historyAfterId": "cut",
     "images": null,
     "prompt": "WIRE",
-    "skipRecordUser": false,
     "userMessageId": "new-u"
    }
   },
@@ -1974,7 +1967,6 @@
     "historyAfterId": "nope",
     "images": null,
     "prompt": "WIRE",
-    "skipRecordUser": false,
     "userMessageId": "new-u"
    }
   },
@@ -2027,7 +2019,6 @@
      }
     ],
     "prompt": "see",
-    "skipRecordUser": false,
     "userMessageId": ""
    }
   },
@@ -2076,7 +2067,6 @@
      }
     ],
     "prompt": "  ",
-    "skipRecordUser": false,
     "userMessageId": ""
    }
   },
@@ -2098,7 +2088,6 @@
     "historyAfterId": "",
     "images": null,
     "prompt": "",
-    "skipRecordUser": false,
     "userMessageId": ""
    }
   }

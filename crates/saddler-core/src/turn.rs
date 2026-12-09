@@ -55,9 +55,6 @@ pub struct TurnRequest {
     pub prompt: String,
     /// An optional UI label for the user row.
     pub display_text: String,
-    /// The app skipped recording the user row (retry). Informational: no
-    /// bundled provider reads it.
-    pub skip_record_user: bool,
     /// The durable id of this turn's user row, when the app stored one
     /// before the turn. [`crate::HistoryMode::App`] providers skip that row
     /// when they rebuild input (they append `prompt` themselves), so set it

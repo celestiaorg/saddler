@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use saddler_core::McpAttach;
 use serde::{Deserialize, Serialize};
 
 /// [`McpServer::transport`] for a streamable-HTTP server.
@@ -42,6 +43,25 @@ pub struct McpServer {
     pub env: BTreeMap<String, String>,
 }
 
+impl McpServer {
+    /// The turn attachment for this server (`TurnRequest.mcp_servers`);
+    /// `None` when it is disabled or has neither a URL nor a command.
+    pub fn attach(&self) -> Option<McpAttach> {
+        let (url, command) = (self.url.trim(), self.command.trim());
+        if !self.enabled || (url.is_empty() && command.is_empty()) {
+            return None;
+        }
+        Some(McpAttach {
+            name: self.id.trim().to_owned(),
+            url: url.to_owned(),
+            headers: self.headers.clone(),
+            command: command.to_owned(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+        })
+    }
+}
+
 /// Reports whether `id` can be an MCP config key (`mcp__<id>__*`): lowercase
 /// kebab `^[a-z][a-z0-9-]{0,40}$`, and not `host_name`, the app's own host
 /// server.
@@ -69,6 +89,35 @@ mod tests {
         for good in ["linear", "acme-jira", " acme ", &"a".repeat(41)] {
             assert!(valid_mcp_id(good, "app"), "{good:?}");
         }
+    }
+
+    #[test]
+    fn attach_maps_enabled_servers() {
+        let http = McpServer {
+            id: " acme ".into(),
+            enabled: true,
+            url: "https://x/mcp".into(),
+            ..Default::default()
+        };
+        let a = http.attach().unwrap();
+        assert_eq!((a.name.as_str(), a.url.as_str()), ("acme", "https://x/mcp"));
+        assert!(
+            McpServer {
+                enabled: false,
+                ..http.clone()
+            }
+            .attach()
+            .is_none()
+        );
+        assert!(
+            McpServer {
+                id: "empty".into(),
+                enabled: true,
+                ..Default::default()
+            }
+            .attach()
+            .is_none()
+        );
     }
 
     #[test]

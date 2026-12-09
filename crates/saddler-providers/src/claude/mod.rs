@@ -19,9 +19,9 @@ use std::path::PathBuf;
 
 use saddler_core::catalog::PROVIDER_CLAUDE_CODE;
 use saddler_core::{
-    Availability, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute, Provider,
-    ProviderCaps, ProviderError, ProviderStatus, SteerSupport, ToolDisplay, ToolTransport,
-    TurnContext, TurnRequest, TurnResult,
+    Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionMode,
+    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, SteerSupport,
+    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
 
 use crate::discover::find_binary;
@@ -199,6 +199,18 @@ impl Provider for ClaudeProvider {
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
         CAPS.check(&req, self.label())?;
+        if req.permission_mode == PermissionMode::Ask
+            && req
+                .host_mcp
+                .as_ref()
+                .is_none_or(|h| h.url.is_empty() || h.name.is_empty())
+        {
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                "Claude Code asks for permission through the host MCP server: set \
+                 TurnRequest.host_mcp, or use PermissionMode::Deny or Bypass",
+            ));
+        }
         runner::run(&self.cfg, req, cx).await
     }
 

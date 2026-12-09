@@ -51,8 +51,9 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: true,
 };
 
-/// Where to send a user who has no credentials.
-pub const LOGIN_HINT: &str = "CursorProvider::start_login";
+/// Where to send a user who has no credentials. Apps start the browser
+/// sign-in with [`CursorProvider::start_login`].
+pub const LOGIN_HINT: &str = "Sign in with your Cursor account, or set a Cursor API key";
 
 const NO_AUTH_FILE: &str = "Cursor sign-in needs CursorConfig::auth_file";
 
