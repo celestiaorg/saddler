@@ -1264,11 +1264,16 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "saddler"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "saddler",
  "saddler-core",
  "saddler-mcp",
  "saddler-providers",
  "saddler-session",
  "saddler-store",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

@@ -68,7 +68,7 @@ is not logged in, they print the login command.
   │                                                            ├─ app UI
   │                                                            └─ Recorder ──▶ SessionStore
   │
-  └─ ToolHost ──▶ saddler_mcp::Server::register ──▶ HostMcp { name, url }
+  └─ ToolHost ──▶ saddler::mcp::Server::register ──▶ HostMcp { name, url }
                                                        │ TurnRequest.host_mcp
                                                        ▼
                                       harness calls mcp__<name>__<tool> over HTTP
@@ -84,10 +84,10 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   never on provider ids.
 - **Events.** A provider turns the harness's output into `AgentEvent`s and
   emits them to `cx.sink` in order. The sink can be any `Fn(AgentEvent)`.
-  `saddler_store::Recorder` is a sink that writes events into a
+  `saddler::store::Recorder` is a sink that writes events into a
   `SessionStore`.
 - **Tools.** The app implements `ToolHost` and registers it on a
-  `saddler_mcp::Server` for each turn. The model sees the tools as
+  `saddler::mcp::Server` for each turn. The model sees the tools as
   `mcp__<name>__<tool>`. The compatible provider calls the `ToolHost` in
   process through `cx.tools` instead.
 - **Allowlist.** `TurnRequest.allowed_tools` is one list in Claude's
@@ -110,7 +110,7 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   [Permissions](#permissions)).
 - **History.** Claude, Codex, Cursor and ACP keep the conversation
   themselves; `compatible` rebuilds input from the stored transcript.
-  `saddler_session::Sessions` handles both, plus provider switches, forks
+  `saddler::session::Sessions` handles both, plus provider switches, forks
   and rewinds. See [Sessions](#sessions).
 - **Pooled processes.** Cursor keeps one bridge process per working
   directory. Call `provider.release_cwd(dir)` before deleting a directory and
@@ -338,7 +338,7 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
 ### Tools
 
 ```rust
-use saddler_core::{ToolCallMeta, ToolHost, ToolOutcome, ToolSpec};
+use saddler::{ToolCallMeta, ToolHost, ToolOutcome, ToolSpec};
 
 struct MyTools;
 
@@ -358,18 +358,18 @@ impl ToolHost for MyTools {
 }
 ```
 
-Start one `saddler_mcp::Server` per app (`Server::new()`, then
+Start one `saddler::mcp::Server` per app (`Server::new()`, then
 `start().await`), then register the host for each turn:
 
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{ToolHost, TurnRequest};
+use saddler::{ToolHost, TurnRequest};
 
 fn with_tools(
-    server: &saddler_mcp::Server,
+    server: &saddler::mcp::Server,
     tools: Arc<dyn ToolHost>,
-) -> (TurnRequest, saddler_mcp::Registration) {
+) -> (TurnRequest, saddler::mcp::Registration) {
     let allowed = Some(vec!["mcp__app__lookup".to_string()]);
     let (host_mcp, registration) = server.register("app", tools, allowed.clone(), None);
     let req = TurnRequest {
@@ -386,7 +386,7 @@ Keep the `Registration` alive until the turn ends; dropping it revokes the
 URL. The MCP server filters by the allowlist, so an MCP-only `tools` may
 ignore `allowed` (the compatible provider relies on it, see above). Extra
 user-configured servers go in `TurnRequest.mcp_servers` as `McpAttach`
-(`saddler_mcp::McpServer` is a settings type for them; map the enabled ones).
+(`saddler::mcp::McpServer` is a settings type for them; map the enabled ones).
 
 #### Ending a turn from a tool
 
@@ -403,7 +403,7 @@ with `*e.partial` as the result. Cancel on the first `ToolResult` event after
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{
+use saddler::{
     AgentEvent, ErrorKind, EventSink, Provider, ProviderError, TurnContext, TurnRequest,
     TurnResult,
 };
@@ -412,7 +412,7 @@ use tokio_util::sync::CancellationToken;
 async fn run(
     provider: &dyn Provider,
     req: TurnRequest,
-    registration: &saddler_mcp::Registration,
+    registration: &saddler::mcp::Registration,
     sink: Arc<dyn EventSink>,
 ) -> Result<TurnResult, ProviderError> {
     let (cancel, halted) = (CancellationToken::new(), registration.halted());
@@ -451,7 +451,7 @@ Cursor and compatible (`None`) never ask.
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{
+use saddler::{
     PermissionAbandoned, PermissionAsker, PermissionDecision, PermissionMode, PermissionRequest,
     ToolHost, TurnContext, TurnRequest,
 };
@@ -469,11 +469,11 @@ impl PermissionAsker for AskTheUser {
 }
 
 fn ask_the_user(
-    server: &saddler_mcp::Server,
+    server: &saddler::mcp::Server,
     tools: Arc<dyn ToolHost>,
     req: &mut TurnRequest,
     cx: &mut TurnContext,
-) -> saddler_mcp::Registration {
+) -> saddler::mcp::Registration {
     let asker: Arc<dyn PermissionAsker> = Arc::new(AskTheUser);
     let (host_mcp, registration) =
         server.register("app", tools, req.allowed_tools.clone(), Some(asker.clone()));
@@ -488,7 +488,7 @@ The asker should return promptly when the turn is cancelled
 (`Err(PermissionAbandoned)` is fine). A denial's `reason` goes back to the
 model. `remember: true` on an allow asks the harness not to ask again
 (Codex: for the session; ACP: the agent's allow-always option; Claude ignores
-it). `saddler_core::permission::summary(tool, input)` renders the same
+it). `saddler::permission::summary(tool, input)` renders the same
 one-line summary for transcripts.
 
 ### Steering
@@ -497,7 +497,7 @@ A steer adds a user message to a running turn. Arm it only when
 `caps().steer` is not `None`, and keep the sender:
 
 ```rust
-use saddler_core::{Provider, Steer, SteerInbox, SteerSupport, TurnContext};
+use saddler::{Provider, Steer, SteerInbox, SteerSupport, TurnContext};
 use tokio::sync::mpsc;
 
 fn arm_steering(provider: &dyn Provider, cx: &mut TurnContext) -> Option<mpsc::Sender<Steer>> {
@@ -534,7 +534,7 @@ provider stops the harness (process-group kill, `turn/interrupt`,
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{EventSink, Provider, ProviderError, TurnContext, TurnRequest, TurnResult};
+use saddler::{EventSink, Provider, ProviderError, TurnContext, TurnRequest, TurnResult};
 use tokio_util::sync::CancellationToken;
 
 async fn run_until_ctrl_c(
@@ -557,7 +557,7 @@ async fn run_until_ctrl_c(
 
 ### Sessions
 
-`saddler_session::Sessions` runs turns on a stored session and works out
+`saddler::session::Sessions` runs turns on a stored session and works out
 how the provider gets the conversation so far. Use it unless the app needs
 its own turn plumbing ([Resume and fork](#resume-and-fork) shows the
 pieces it uses).
@@ -565,10 +565,10 @@ pieces it uses).
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{
+use saddler::{
     AgentEvent, Provider, ProviderError, SessionId, TurnContext, TurnRequest, TurnResult,
 };
-use saddler_session::Sessions;
+use saddler::session::Sessions;
 use tokio_util::sync::CancellationToken;
 
 async fn send(
@@ -601,7 +601,7 @@ sets `session_id`, `user_message_id`, `resume_session` and `fork_session`
 on the request; set everything else (tools, permissions, model) as usual.
 Run one turn per session at a time.
 
-Stored ids are typed: `saddler_core::SessionId` and `MessageId`, so one
+Stored ids are typed: `saddler::SessionId` and `MessageId`, so one
 cannot be passed for the other. They deref to `str`; make one from an id
 the app kept with `SessionId::from(text)`. A provider's resume handle
 (`TurnResult.session_id`, `resume_session`) is a plain string.
@@ -644,10 +644,10 @@ from the transcript themselves, so they never get a preamble.
 **Fork and rewind.**
 
 ```rust
-use saddler_core::SessionId;
-use saddler_session::Sessions;
+use saddler::SessionId;
+use saddler::session::Sessions;
 
-async fn branch(sessions: &Sessions, session: &SessionId) -> saddler_store::Result<SessionId> {
+async fn branch(sessions: &Sessions, session: &SessionId) -> saddler::store::Result<SessionId> {
     let t = sessions.store().transcript(session).await?;
     // Keep the first exchange in a new session and continue there.
     let fork = sessions.fork(session, &t[1].id).await?;
@@ -689,8 +689,8 @@ The pieces `Sessions` uses, for apps that run turns themselves.
 fits. A handle the harness no longer knows starts a fresh session.
 
 ```rust
-use saddler_core::{Provider, TurnRequest};
-use saddler_store::Session;
+use saddler::{Provider, TurnRequest};
+use saddler::store::Session;
 
 fn resume(provider: &dyn Provider, session: &Session, req: &mut TurnRequest) {
     let handle = session.provider_ref.clone().unwrap_or_default();
@@ -725,7 +725,7 @@ returns is not resumable. Other providers ignore it.
 Check `caps().images`. Put each image in `TurnRequest.images` as a
 `UserImage` (base64 `data`, `mime`, `id`, and the `path` the app saved it
 under) and mark where it goes in the prompt with
-`saddler_core::attach::marker(id)` (`⟦attachment:<id>⟧`);
+`saddler::attach::marker(id)` (`⟦attachment:<id>⟧`);
 `attach::ensure_markers` appends any missing markers. Claude interleaves
 images at their markers; the others send the text plus the images in marker
 order. To record the user row, `attach::user_content_blocks(prompt, display,
@@ -762,8 +762,8 @@ and its partial result. `error::classify` does the same for either shape and
 returns the message to show:
 
 ```rust
-use saddler_core::error::classify;
-use saddler_core::{ErrorKind, ProviderError, TurnResult};
+use saddler::error::classify;
+use saddler::{ErrorKind, ProviderError, TurnResult};
 
 /// The message to show and whether to offer Retry; `None` for success and
 /// cancellation.
@@ -810,8 +810,8 @@ The app writes the user message itself (`append_message` with
 ```rust
 use std::sync::Arc;
 
-use saddler_core::{Provider, SessionId, TurnContext, TurnRequest};
-use saddler_store::{Recorder, SessionStore};
+use saddler::{Provider, SessionId, TurnContext, TurnRequest};
+use saddler::store::{Recorder, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 async fn record(
@@ -819,7 +819,7 @@ async fn record(
     store: Arc<dyn SessionStore>,
     session: &SessionId,
     req: TurnRequest,
-) -> saddler_store::Result<()> {
+) -> saddler::store::Result<()> {
     let recorder = Arc::new(Recorder::new(store, session, provider.id(), &req.model));
     let cx = TurnContext::new(CancellationToken::new(), recorder.clone());
     match provider.run_turn(req, cx).await {
@@ -868,7 +868,7 @@ rebuilds include it.
 | `jsonl::JsonlStore` | `jsonl` | `JsonlStore::open(dir)`: one append-only log per session in `dir`, one process per directory. Its module docs cover the record format, durability and recovery. |
 | `memory::MemoryStore` | `memory` | `MemoryStore::new()`: tests and the reference implementation. |
 
-To write your own, implement `saddler_store::SessionStore`. The trait covers
+To write your own, implement `saddler::store::SessionStore`. The trait covers
 sessions, appending messages and blocks, completion, transcript, truncate,
 fork and delete. Keep to its rules:
 
@@ -882,14 +882,14 @@ Then run the conformance suite from your tests on a fresh, empty store:
 
 ```toml
 [dev-dependencies]
-saddler-store = { version = "0.1", default-features = false, features = ["conformance"] }
+saddler = { version = "0.1", default-features = false, features = ["conformance"] }
 ```
 
 ```rust
 #[tokio::test]
 async fn conformance() {
-    let store = saddler_store::memory::MemoryStore::new(); // your engine here
-    saddler_store::conformance::run(&store).await;
+    let store = saddler::store::memory::MemoryStore::new(); // your engine here
+    saddler::store::conformance::run(&store).await;
 }
 ```
 
@@ -929,13 +929,13 @@ For the compatible smoke, `SADDLER_COMPATIBLE_BASE_URL` has no `/v1`,
 selects Chat Completions instead of Responses.
 
 Each agent harness also runs a `*live_host_tool` smoke (the Cursor one is
-`live_turn_calls_host_tool`): a turn against a `saddler_mcp::Server` with an
+`live_turn_calls_host_tool`): a turn against a `saddler::mcp::Server` with an
 allowed `add` tool and an unlisted `secret` tool, recorded into a
 `MemoryStore`. It checks that the host saw only `add` with the requested
 arguments, that the step is named `mcp__app__add` with those arguments, and
 that the transcript pairs the tool_use with its result.
 
-The README's Rust snippets compile as doctests of `saddler-providers`
+The README's Rust snippets compile as doctests of `saddler`
 (`cargo test --doc --workspace --all-features`).
 
 ## License

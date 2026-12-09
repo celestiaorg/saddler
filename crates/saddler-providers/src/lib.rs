@@ -68,10 +68,6 @@ macro_rules! internal_mods {
     )*};
 }
 
-#[cfg(doctest)]
-#[doc = include_str!("../../../README.md")]
-struct ReadmeDoctests;
-
 #[cfg(feature = "acp")]
 pub mod acp;
 #[cfg(feature = "compatible")]

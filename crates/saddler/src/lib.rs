@@ -25,3 +25,7 @@ pub use saddler_providers as providers;
 pub use saddler_session as session;
 /// Transcript storage and the recorder ([`saddler_store`]).
 pub use saddler_store as store;
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct ReadmeDoctests;
