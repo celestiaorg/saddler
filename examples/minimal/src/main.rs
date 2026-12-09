@@ -140,7 +140,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let failure = match provider.run_turn(req, cx).await {
         Ok(r) if r.is_error => Some(r.text),
         Ok(_) => None,
-        Err(e) => Some(e.to_string()),
+        Err(e) => {
+            recorder.finish_failed().await?;
+            Some(e.to_string())
+        }
     };
     recorder.finish().await?;
 

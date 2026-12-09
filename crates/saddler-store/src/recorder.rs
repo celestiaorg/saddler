@@ -96,12 +96,26 @@ impl Recorder {
     /// Completes the open message, sets the session idle and waits for every
     /// queued write. Returns the first write error. Later events are ignored.
     pub async fn finish(&self) -> Result<()> {
+        self.close_all(StreamStatus::Complete).await
+    }
+
+    /// [`Recorder::finish`] after `run_turn` returned `Err`: a failed turn
+    /// emits no `TurnEnd`, so the open message is closed as
+    /// [`StreamStatus::Error`] instead of complete.
+    pub async fn finish_failed(&self) -> Result<()> {
+        self.close_all(StreamStatus::Error).await
+    }
+
+    async fn close_all(&self, status: StreamStatus) -> Result<()> {
         {
             let mut s = self.state();
             if s.tx.is_none() {
                 return Ok(());
             }
-            s.close(Completion::complete());
+            s.close(Completion {
+                status,
+                ..Default::default()
+            });
             s.send(Op::Status(SessionStatus::Idle));
             s.tx = None;
         }
@@ -536,6 +550,18 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_turn_closes_the_open_message_as_error() {
+        let (store, s) = setup().await;
+        let rec = Recorder::new(store.clone(), &s.id, "scripted", "m1");
+        rec.emit(text("partial", ""));
+        rec.finish_failed().await.unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(t.last().unwrap().stream_status, StreamStatus::Error);
+        let sess = store.get_session(&s.id).await.unwrap().unwrap();
+        assert_eq!(sess.status, SessionStatus::Idle);
     }
 
     #[tokio::test]

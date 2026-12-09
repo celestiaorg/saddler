@@ -118,7 +118,10 @@ async fn turn(
         ..Default::default()
     };
     let result = provider.run_turn(req, cx).await;
-    recorder.finish().await?;
+    match &result {
+        Ok(_) => recorder.finish().await?,
+        Err(_) => recorder.finish_failed().await?,
+    }
     println!();
     let r = result.map_err(|e| e.to_string())?;
     if r.is_error {

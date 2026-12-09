@@ -255,7 +255,10 @@ impl Chat {
                 }
             }
         };
-        recorder.finish().await?;
+        match &result {
+            Ok(_) => recorder.finish().await?,
+            Err(_) => recorder.finish_failed().await?,
+        }
 
         let r = match &result {
             Ok(r) => r,
