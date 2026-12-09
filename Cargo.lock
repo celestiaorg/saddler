@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -275,7 +275,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "endpoint"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "saddler-core",
@@ -861,7 +861,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "minimal"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "saddler-core",
@@ -1271,7 +1271,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "saddler-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "saddler-mcp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "saddler-providers"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "saddler-session"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "saddler-core",
@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "saddler-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "rusqlite",

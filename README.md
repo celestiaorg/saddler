@@ -25,6 +25,15 @@ front page has a compiling example.
 | `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite`, `jsonl` and `memory` engines, and a conformance suite. |
 | `saddler-session` | `Sessions`: turns on a stored session with resume, provider switching (the transcript carries over), fork and rewind. Also `transcript::transcript_xml`, the provider-neutral transcript replay. |
 
+saddler is not on crates.io. Depend on a tag (providers default to all five
+harnesses; pick the ones you need):
+
+```toml
+[dependencies]
+saddler-core = { git = "https://github.com/celestiaorg/saddler", tag = "v0.1.0" }
+saddler-providers = { git = "https://github.com/celestiaorg/saddler", tag = "v0.1.0", default-features = false, features = ["claude", "codex"] }
+```
+
 ## Examples
 
 | Example | Shows | Run |
