@@ -1,0 +1,23 @@
+[package]
+name = "chat"
+description = "An interactive terminal chat with any provider, persisted to SQLite and resumed across runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+saddler-core.workspace = true
+saddler-mcp.workspace = true
+saddler-providers = { workspace = true, default-features = false, features = ["claude", "codex", "cursor", "acp"] }
+saddler-store.workspace = true
+async-trait.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true
