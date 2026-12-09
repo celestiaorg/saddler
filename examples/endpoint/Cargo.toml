@@ -1,0 +1,21 @@
+[package]
+name = "endpoint"
+description = "The OpenAI-compatible provider against a configurable server: models, tools, history rebuild, structured output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+saddler-core.workspace = true
+saddler-providers = { workspace = true, default-features = false, features = ["compatible"] }
+saddler-store = { workspace = true, default-features = false, features = ["memory"] }
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true
