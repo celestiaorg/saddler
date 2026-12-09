@@ -237,8 +237,8 @@ pub fn user_prompt(req: &TurnRequest, resumed: bool) -> String {
     prompt
 }
 
-/// The `turn/start` input: the user text, then the images in marker order.
-/// Codex has accepted `image` items since `turn/start` itself (0.56).
+/// The `turn/start` input: the user text, then the images in marker order as
+/// `image` items with `data:` URLs (checked against Codex 0.170).
 pub fn turn_input(req: &TurnRequest, prompt: String) -> Vec<UserInput> {
     let mut input = vec![UserInput::text(prompt)];
     input.extend(

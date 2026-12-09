@@ -119,7 +119,7 @@ Capabilities at a glance (`ProviderCaps`):
 | `history` | `Native` | `Native` | `Native` | `Native` | `App` |
 | `tool_transport` | `Mcp` | `Mcp` | `Mcp` | `Mcp` | `InProcess` |
 | `native_fork` | yes | no | no | no | no |
-| `images` | yes | no | yes | yes | yes |
+| `images` | yes | yes | yes | yes | yes |
 | `can_disable_tools` | yes | yes | no | no | yes |
 | `max_turns` | yes | no | no | no | yes |
 | `partials` | yes | yes | yes | yes | yes |
@@ -189,7 +189,8 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   developer instructions. Sandbox: read-only for a read-only allowlist,
   `workspace-write` otherwise, `danger-full-access` under `Bypass`.
   Approvals reach `cx.permissions` under `Ask`; under `Deny` Codex never
-  asks. No image input.
+  asks. Images go to `turn/start` as `image` items (`data:` URLs) after the
+  text, in marker order.
 
 ### Cursor
 
