@@ -96,6 +96,45 @@ async fn live_structured_output() {
     );
 }
 
+/// A solid red 8×8 PNG.
+const RED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mP4z8CAFTEMLQkAKP8/wc53yE8AAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn live_image_input() {
+    if !crate::support::live("codex") {
+        eprintln!("skipped: set SADDLER_LIVE=1 with codex installed");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let p = CodexProvider::new(CodexConfig {
+        home: home.path().into(),
+        ..Default::default()
+    });
+    let wt = tempfile::tempdir().unwrap();
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let req = TurnRequest {
+        cwd: wt.path().into(),
+        prompt: format!(
+            "What color is this image? Answer with one word and do not run any tools.\n{}",
+            saddler_core::attach::marker("swatch")
+        ),
+        images: vec![saddler_core::UserImage {
+            id: "swatch".into(),
+            name: "swatch.png".into(),
+            mime: "image/png".into(),
+            data: RED_PNG.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_secs(180), p.run_turn(req, cx))
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}\nstderr: {}", e.partial.stderr));
+    assert!(!res.is_error, "{res:?}");
+    assert!(res.text.to_lowercase().contains("red"), "{:?}", res.text);
+}
+
 #[tokio::test]
 async fn live_host_tool() {
     let home = tempfile::tempdir().unwrap();

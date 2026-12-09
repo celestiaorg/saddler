@@ -8,6 +8,7 @@
 //! | `system_prompt` | `developerInstructions` on thread/start and thread/resume, never also in the user text |
 //! | `append_system_prompt` | user-text suffix on a fresh thread or a remount |
 //! | `turn_append_prompt` | user-text suffix every turn |
+//! | `images` | `image` items (`data:` URLs) after the text, in marker order; markers kept in the text |
 //! | `host_mcp`, `mcp_servers` | `-c mcp_servers…` overrides (nothing written to the cwd) |
 //! | `resume_session` | thread/resume, falling back to a new thread |
 //! | steers | `turn/steer` (30 s each) |
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use saddler_core::attach::images_in_marker_order;
 use saddler_core::permission::server_tools;
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, Flags, McpServerStatus, PermissionMode,
@@ -235,6 +237,18 @@ pub fn user_prompt(req: &TurnRequest, resumed: bool) -> String {
     prompt
 }
 
+/// The `turn/start` input: the user text, then the images in marker order.
+/// Codex has accepted `image` items since `turn/start` itself (0.56).
+pub fn turn_input(req: &TurnRequest, prompt: String) -> Vec<UserInput> {
+    let mut input = vec![UserInput::text(prompt)];
+    input.extend(
+        images_in_marker_order(&req.prompt, &req.images)
+            .iter()
+            .map(|i| UserInput::image_data(&i.mime, &i.data)),
+    );
+    input
+}
+
 fn join_append_prompt(base: &str, extra: &str) -> String {
     let (base, extra) = (base.trim(), extra.trim());
     match (base.is_empty(), extra.is_empty()) {
@@ -386,7 +400,7 @@ async fn consume_turn(
             &ctx,
             &TurnStartParams {
                 thread_id: thread_id.into(),
-                input: vec![UserInput::text(prompt)],
+                input: turn_input(req, prompt),
                 model: req.model.clone(),
                 cwd: req.cwd.to_string_lossy().into_owned(),
                 approval_policy: approval_policy(req.permission_mode).into(),
@@ -982,6 +996,61 @@ mod tests {
         assert_eq!(
             scoped[1].enabled_tools, None,
             "only the host server is scoped"
+        );
+    }
+
+    fn img(id: &str, mime: &str, data: &str) -> saddler_core::UserImage {
+        saddler_core::UserImage {
+            id: id.into(),
+            mime: mime.into(),
+            data: data.into(),
+            ..Default::default()
+        }
+    }
+
+    fn wire(input: &[UserInput]) -> String {
+        serde_json::to_string(input).unwrap()
+    }
+
+    #[test]
+    fn turn_input_text_then_images_in_marker_order() {
+        use saddler_core::attach::marker;
+        let req = TurnRequest {
+            prompt: format!("compare {} with {}", marker("b"), marker("a")),
+            turn_append_prompt: "Be brief.".into(),
+            images: vec![img("a", "image/png", "QUFB"), img("b", "image/jpeg", "QkJC")],
+            ..Default::default()
+        };
+        let input = turn_input(&req, user_prompt(&req, false));
+        assert_eq!(
+            wire(&input),
+            r#"[{"type":"text","text":"compare ⟦attachment:b⟧ with ⟦attachment:a⟧\n\nBe brief."},{"type":"image","url":"data:image/jpeg;base64,QkJC"},{"type":"image","url":"data:image/png;base64,QUFB"}]"#
+        );
+    }
+
+    #[test]
+    fn turn_input_without_images_is_text_only() {
+        let req = TurnRequest {
+            prompt: "hi".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            wire(&turn_input(&req, user_prompt(&req, false))),
+            r#"[{"type":"text","text":"hi"}]"#
+        );
+    }
+
+    #[test]
+    fn turn_input_marker_without_image_stays_text() {
+        use saddler_core::attach::marker;
+        let req = TurnRequest {
+            prompt: format!("{} and {}", marker("gone"), marker("a")),
+            images: vec![img("a", "image/png", "QUFB")],
+            ..Default::default()
+        };
+        assert_eq!(
+            wire(&turn_input(&req, user_prompt(&req, false))),
+            r#"[{"type":"text","text":"⟦attachment:gone⟧ and ⟦attachment:a⟧"},{"type":"image","url":"data:image/png;base64,QUFB"}]"#
         );
     }
 }

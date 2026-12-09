@@ -486,3 +486,41 @@ async fn output_schema_parses_the_final_message() {
     assert_eq!(res.subtype, "error_structured_output");
     assert_eq!(res.structured_output, None);
 }
+
+/// `turn/start` carries the text, then each image as a `data:` URL in
+/// marker order.
+#[tokio::test]
+async fn turn_start_sends_images_in_marker_order() {
+    use saddler_core::UserImage;
+    use saddler_core::attach::marker;
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"{THREAD_START}echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+while next; do :; done
+"#
+    );
+    let bin = fake(dir.path(), &body);
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let image = |id: &str, mime: &str, data: &str| UserImage {
+        id: id.into(),
+        mime: mime.into(),
+        data: data.into(),
+        ..Default::default()
+    };
+    let req = TurnRequest {
+        prompt: format!("{} vs {}", marker("two"), marker("one")),
+        images: vec![
+            image("one", "image/png", "T05F"),
+            image("two", "image/webp", "VFdP"),
+        ],
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    run(rc(dir.path(), &bin), req, cx).await.unwrap();
+    let log = logged(dir.path());
+    let start = log.iter().find(|l| l.contains("\"turn/start\"")).unwrap();
+    assert!(
+        start.contains(r#""input":[{"type":"text","text":"⟦attachment:two⟧ vs ⟦attachment:one⟧"},{"type":"image","url":"data:image/webp;base64,VFdP"},{"type":"image","url":"data:image/png;base64,T05F"}]"#),
+        "{start}"
+    );
+}
