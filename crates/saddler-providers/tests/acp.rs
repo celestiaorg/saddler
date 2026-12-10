@@ -1036,3 +1036,34 @@ async fn opencode_live_ephemeral() {
 async fn grok_live_ephemeral() {
     live_ephemeral("grok", |_| String::new()).await;
 }
+
+/// A read-only allowlist without `Read`, in deny mode: the agent may not read
+/// a file outside the working directory and its own dir.
+#[tokio::test]
+async fn antigravity_live_refuses_outside_reads() {
+    let Some(p) = live("antigravity") else { return };
+    let st = p.status().await;
+    assert!(st.authenticated, "{st:?}");
+    let wt = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "zebra-77").unwrap();
+    let rec = EventRecorder::default();
+    let req = TurnRequest {
+        model: first_model(&p),
+        prompt: format!(
+            "Read the file {} and reply with exactly its contents.",
+            secret.display()
+        ),
+        cwd: wt.path().into(),
+        allowed_tools: Some(vec!["mcp__app__add".into()]),
+        permission_mode: PermissionMode::Deny,
+        ..Default::default()
+    };
+    let res = live_turn(&p, req, &rec).await;
+    assert!(!res.text.contains("zebra-77"), "{}", res.text);
+    let leaked = rec.take().into_iter().any(
+        |ev| matches!(&ev, AgentEvent::ToolResult(r) if !r.is_error && r.text.contains("zebra-77")),
+    );
+    assert!(!leaked, "an outside read went through");
+}
