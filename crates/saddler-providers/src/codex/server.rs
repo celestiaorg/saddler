@@ -855,6 +855,26 @@ eval "$SADDLER_THEN"
         assert_eq!(raw.matches("trust_level").count(), 1);
     }
 
+    /// Codex starts no thread with a config that has a key twice.
+    #[test]
+    fn a_project_trusted_by_many_at_once_is_there_once() {
+        for _ in 0..20 {
+            let home = tempfile::tempdir().unwrap();
+            let wt = tempfile::tempdir().unwrap();
+            let all = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        all.wait();
+                        ensure_trusted_project(home.path(), wt.path()).unwrap();
+                    });
+                }
+            });
+            let raw = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+            assert_eq!(raw.matches("trust_level").count(), 1, "{raw}");
+        }
+    }
+
     #[test]
     fn trusted_project_concurrent_appends_stay_valid_toml() {
         let home = tempfile::tempdir().unwrap();
@@ -1013,7 +1033,7 @@ sleep 30
         // The child can exit before the request is written (Linux: broken pipe) or after.
         assert!(
             err == "codex initialize: codex rpc -32001: EOF"
-                || err == "codex initialize: write: broken pipe",
+                || err.starts_with("codex initialize: write: Broken pipe"),
             "{err}"
         );
         let missing = ServerConfig {

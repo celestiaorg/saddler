@@ -16,6 +16,7 @@
 //! | cancel | `turn/interrupt` + process-group kill |
 //! | read-only allowlist, `tools = Some("")` | `read-only` sandbox with network (`gh pr view`) |
 //! | `PermissionMode::Bypass` | `danger-full-access`, approvals `never` |
+//! | in an external sandbox ([`RunConfig::external_sandbox`]) | `danger-full-access`; a read-only turn gets approvals `untrusted`, declined without a human |
 //!
 //! ## Allowlist translation
 //!
@@ -83,6 +84,9 @@ pub struct RunConfig {
     pub seed_auth_from: Option<std::path::PathBuf>,
     /// Extra `-c` overrides, applied before `approval_policy`.
     pub config_overrides: Vec<String>,
+    /// Runs inside a sandbox of the app's, which stands in for Codex's own
+    /// ([`full_access`], [`approval_for`]).
+    pub external_sandbox: bool,
 }
 
 /// Runs one turn on a fresh app-server (see the module docs for the request
@@ -102,7 +106,7 @@ pub async fn run(
     overrides.extend(rc.config_overrides.iter().cloned());
     overrides.push(format!(
         r#"approval_policy="{}""#,
-        approval_policy(req.permission_mode)
+        approval_for(&req, rc.external_sandbox)
     ));
     let api_key = rc.api_key.trim().to_owned();
     let mut env_scrub = rc.env_scrub.clone();
@@ -149,8 +153,13 @@ async fn drive(
 ) -> Result<TurnResult, ProviderError> {
     let client = Client::new(srv.conn().clone());
     let file_items = FileItems::default();
-    if routes_to_human(req.permission_mode, cx.permissions.is_some()) {
-        let mode = req.permission_mode;
+    let has_asker = cx.permissions.is_some();
+    let mut mode = req.permission_mode;
+    // Without Codex's sandbox, only approvals keep a read-only turn read-only.
+    if rc.external_sandbox && read_only(req) && !routes_to_human(mode, has_asker) {
+        mode = PermissionMode::Deny;
+    }
+    if routes_to_human(mode, has_asker) {
         let asker = cx.permissions.clone();
         let cancel = cx.cancel.clone();
         let items = file_items.clone();
@@ -166,11 +175,15 @@ async fn drive(
             })));
     }
 
-    let (sandbox, turn_sandbox) = sandbox_for(req, rc.network_access);
+    let (sandbox, turn_sandbox) = match rc.external_sandbox {
+        true => full_access(),
+        false => sandbox_for(req, rc.network_access),
+    };
+    let approval = approval_for(req, rc.external_sandbox);
     let thread_params = ThreadStartParams {
         model: req.model.clone(),
         cwd: req.cwd.to_string_lossy().into_owned(),
-        approval_policy: approval_policy(req.permission_mode).into(),
+        approval_policy: approval.into(),
         sandbox: sandbox.into(),
         developer_instructions: req.system_prompt.clone(),
         service_name: CLIENT_NAME.into(),
@@ -220,7 +233,7 @@ async fn drive(
         &client,
         req,
         &thread.id,
-        turn_sandbox,
+        (turn_sandbox, approval),
         prompt,
         cx,
         emitter,
@@ -312,7 +325,7 @@ async fn consume_turn(
     client: &Client,
     req: &TurnRequest,
     thread_id: &str,
-    turn_sandbox: SandboxPolicy,
+    (turn_sandbox, approval): (SandboxPolicy, &'static str),
     prompt: String,
     cx: TurnContext,
     emitter: Arc<Emitter>,
@@ -407,7 +420,7 @@ async fn consume_turn(
                 input: turn_input(req, prompt),
                 model: req.model.clone(),
                 cwd: req.cwd.to_string_lossy().into_owned(),
-                approval_policy: approval_policy(req.permission_mode).into(),
+                approval_policy: approval.into(),
                 sandbox_policy: Some(turn_sandbox),
                 effort: req.flags.get("effort").cloned().unwrap_or_default(),
                 service_tier: service_tier_from_flags(&req.flags),
@@ -431,7 +444,7 @@ async fn consume_turn(
     let turn_cancel = cx.cancel.child_token();
     let steer_task = cx.steer.map(|mut inbox| {
         let (client, emitter, cancel) = (client.clone(), Arc::clone(&emitter), turn_cancel.clone());
-        let thread_id = thread_id.to_owned();
+        let (thread_id, turn_id) = (thread_id.to_owned(), turn.id.clone());
         tokio::spawn(async move {
             loop {
                 let s = tokio::select! {
@@ -458,6 +471,7 @@ async fn consume_turn(
                         &ctx,
                         &TurnSteerParams {
                             thread_id: thread_id.clone(),
+                            expected_turn_id: turn_id.clone(),
                             input: vec![UserInput::text(text)],
                         },
                     )
@@ -625,8 +639,12 @@ pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
 /// The thread sandbox and turn policy. A read-only allowlist or
 /// `tools = Some("")` still gets network so `gh pr view` / `gh pr diff` work.
 /// Bypass on a writable turn is `danger-full-access`.
+///
+/// Inside an external sandbox Codex's own cannot start (its bubblewrap needs
+/// user namespaces, which an unprivileged box lacks), so every turn gets
+/// [`full_access`] there instead ([`approval_for`]).
 pub fn sandbox_for(req: &TurnRequest, network: bool) -> (&'static str, SandboxPolicy) {
-    if req.tools.as_deref() == Some("") || read_only_allowlist(req.allowed_tools.as_deref()) {
+    if read_only(req) {
         return (
             "read-only",
             SandboxPolicy {
@@ -636,13 +654,7 @@ pub fn sandbox_for(req: &TurnRequest, network: bool) -> (&'static str, SandboxPo
         );
     }
     if req.permission_mode == PermissionMode::Bypass {
-        return (
-            "danger-full-access",
-            SandboxPolicy {
-                typ: "dangerFullAccess".into(),
-                network_access: false,
-            },
-        );
+        return full_access();
     }
     (
         "workspace-write",
@@ -651,6 +663,31 @@ pub fn sandbox_for(req: &TurnRequest, network: bool) -> (&'static str, SandboxPo
             network_access: network,
         },
     )
+}
+
+/// The `danger-full-access` thread sandbox and turn policy.
+pub fn full_access() -> (&'static str, SandboxPolicy) {
+    (
+        "danger-full-access",
+        SandboxPolicy {
+            typ: "dangerFullAccess".into(),
+            network_access: false,
+        },
+    )
+}
+
+/// A read-only allowlist or `tools = Some("")`.
+fn read_only(req: &TurnRequest) -> bool {
+    req.tools.as_deref() == Some("") || read_only_allowlist(req.allowed_tools.as_deref())
+}
+
+/// The approval policy. A read-only turn in an external sandbox, which has
+/// full access there, asks before anything that is not a known-safe read.
+pub fn approval_for(req: &TurnRequest, external_sandbox: bool) -> &'static str {
+    match external_sandbox && read_only(req) {
+        true => "untrusted",
+        false => approval_policy(req.permission_mode),
+    }
 }
 
 /// An allowlist (empty included) without edit tools.

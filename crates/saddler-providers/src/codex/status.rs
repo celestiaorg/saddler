@@ -88,7 +88,7 @@ pub async fn probe(env: &ProbeEnv, bin: &str, api_key: &str) -> Result<Probe, St
     let out = async {
         let client = Client::new(srv.conn().clone());
         let acct = client
-            .account_read(&ctx)
+            .account_read(&ctx, false)
             .await
             .map_err(|e| format!("account/read: {e}"))?;
         let Some(account) = acct.account else {
@@ -107,6 +107,18 @@ pub async fn probe(env: &ProbeEnv, bin: &str, api_key: &str) -> Result<Probe, St
     .await;
     srv.close().await;
     out
+}
+
+/// Has a throwaway app-server refresh the ChatGPT login in `env.home`; the
+/// refreshed `auth.json` syncs back to `seed_auth_from` on exit.
+pub async fn refresh(env: &ProbeEnv, bin: &str) -> Result<(), String> {
+    let ctx = Ctx::new(CancellationToken::new()).with_timeout(PROBE_TIMEOUT);
+    let srv = start(env, bin, "", &ctx).await?;
+    let out = Client::new(srv.conn().clone())
+        .account_read(&ctx, true)
+        .await;
+    srv.close().await;
+    out.map(drop).map_err(|e| format!("account/read: {e}"))
 }
 
 /// The status card for the located binary (or why it was not found), plus

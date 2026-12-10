@@ -225,7 +225,7 @@ impl Session {
                     if !result.success {
                         return Err(format!("Codex sign-in failed: {}", result.error));
                     }
-                    let acct = client.account_read(ctx).await.map_err(|e| e.to_string())?;
+                    let acct = client.account_read(ctx, false).await.map_err(|e| e.to_string())?;
                     let Some(account) = acct.account.filter(|a| a.typ == "chatgpt") else {
                         return Err("Codex did not authenticate a ChatGPT account".into());
                     };
