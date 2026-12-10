@@ -23,11 +23,16 @@ pub const MAX_HISTORY_BYTES: usize = 8 << 20;
 /// Codex's default AGENTS.md budget.
 pub const MAX_REPO_RULES_BYTES: u64 = 32 << 10;
 
-/// The environment, repo rules, then the system prompts. The turn's context
-/// goes on the user message instead (see [`harness_history`]), so the
-/// instructions, and the server's prompt cache, hold across turns.
-pub fn harness_instructions(req: &TurnRequest) -> String {
-    let wt = req.cwd.to_string_lossy();
+/// The environment and repo rules (when `environment`), then the system
+/// prompts. The turn's context goes on the user message instead (see
+/// [`harness_history`]), so the instructions, and the server's prompt cache,
+/// hold across turns.
+pub fn harness_instructions(req: &TurnRequest, environment: bool) -> String {
+    let wt = if environment {
+        req.cwd.to_string_lossy()
+    } else {
+        "".into()
+    };
     join_system_parts(&[
         &harness_env(&wt),
         &repo_rules(&wt),

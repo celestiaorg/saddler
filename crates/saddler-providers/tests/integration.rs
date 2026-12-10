@@ -445,6 +445,7 @@ async fn compatible_rebuilds_history_from_the_store_and_forks() {
             }],
             ..Default::default()
         },
+        ..Default::default()
     });
     let requests = || {
         seen.lock()

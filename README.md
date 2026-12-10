@@ -362,6 +362,19 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
 - **History.** Set `cx.history` and `TurnRequest.user_message_id` (see
   [Resume and fork](#resume-and-fork)); the history source's
   `image_root()` resolves stored image paths when history is replayed.
+- **Instructions.** Each round sends an environment block (working
+  directory, platform, date), the cwd's `AGENTS.md` (else `CLAUDE.md`),
+  then `system_prompt` and `append_system_prompt`. Set
+  `CompatibleConfig::omit_environment` to drop the first two when your
+  prompts describe the environment themselves.
+- **ChatGPT.** `CompatibleHarness::with_chatgpt(auth)` speaks the ChatGPT
+  Codex route: `POST {base_url}/responses` (e.g.
+  `https://chatgpt.com/backend-api/codex`) whatever `api` says, streamed
+  and stateless (`store: false`, encrypted reasoning requested and each
+  round's output items replayed on the next). Sign-in is yours: `auth` is
+  an `Authorize` that sets the OAuth headers before every request, so it
+  can refresh tokens and keep the turn on one account. `status()` pings
+  without the ChatGPT body, so check the account yourself.
 
 ## Guides
 

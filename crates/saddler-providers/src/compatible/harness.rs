@@ -96,6 +96,8 @@ pub(crate) struct Harness<'a> {
     pub provider: &'a CompatibleProvider,
     pub client: &'a Client,
     pub data_root: Option<std::path::PathBuf>,
+    /// Leaves the environment block and repo rules out of the instructions.
+    pub omit_environment: bool,
 }
 
 impl Harness<'_> {
@@ -122,7 +124,7 @@ impl Harness<'_> {
             _ => Vec::new(),
         };
         let mut input = self.build_input(&req, cx.history.as_ref()).await;
-        let instructions = harness_instructions(&req);
+        let instructions = harness_instructions(&req, !self.omit_environment);
 
         let mut usage = Usage::default();
         let mut total = Usage::default();
@@ -164,7 +166,12 @@ impl Harness<'_> {
                 .map_err(|e| self.round_error(e, &req, start, &text, usage, total, &last_id))?;
             absorb(&round, &mut usage, &mut total, &mut last_id);
             text.push_str(&round.text);
-            if !round.text.is_empty() {
+            // The stateless ChatGPT route needs its own output items back,
+            // encrypted reasoning included, in place of the rebuilt ones.
+            let preserve = self.client.chatgpt && !round.output.is_empty();
+            if preserve {
+                input.extend(round.output.iter().cloned().filter_map(raw_item));
+            } else if !round.text.is_empty() {
                 input.push(assistant_text(&round.text));
             }
 
@@ -176,11 +183,13 @@ impl Harness<'_> {
                     return Err(self.canceled(&req, start, &text, usage, total, &last_id));
                 }
                 for (call, res) in round.calls.iter().zip(&results) {
-                    input.push(function_call_item(
-                        &call.call_id,
-                        &call.name,
-                        &call.arguments,
-                    ));
+                    if !preserve {
+                        input.push(function_call_item(
+                            &call.call_id,
+                            &call.name,
+                            &call.arguments,
+                        ));
+                    }
                     input.push(function_output_item(&call.call_id, &res.text));
                     halt |= res.halt;
                 }
@@ -306,7 +315,7 @@ impl Harness<'_> {
         tools: &[Tool],
         emitter: &TurnEmitter,
     ) -> Result<Round, RoundError> {
-        let api = self.provider.api;
+        let api = self.client.api;
         let mut body = match api {
             CompatibleApi::Responses => serde_json::to_value(Request {
                 model: model.into(),
@@ -335,6 +344,7 @@ impl Harness<'_> {
 
         let mut st = RoundState {
             label: api.label(),
+            keep_output: self.client.chatgpt,
             ..Default::default()
         };
         let streamed = self
@@ -386,6 +396,7 @@ impl Harness<'_> {
             text,
             usage: st.usage,
             resp_id: st.resp_id,
+            output: st.output,
         })
     }
 
@@ -540,6 +551,18 @@ struct Round {
     text: String,
     usage: Usage,
     resp_id: String,
+    output: Vec<Value>,
+}
+
+/// A server output item replayed as is.
+fn raw_item(v: Value) -> Option<InputItem> {
+    match v {
+        Value::Object(m) => Some(InputItem {
+            raw: Some(m),
+            ..Default::default()
+        }),
+        _ => None,
+    }
 }
 
 /// One Responses output item's streamed vs final text.
@@ -565,6 +588,8 @@ struct RoundState {
     fail: Option<String>,
     usage: Usage,
     resp_id: String,
+    keep_output: bool,
+    output: Vec<Value>,
 }
 
 impl RoundState {
@@ -586,6 +611,12 @@ impl RoundState {
     }
 
     fn on_event(&mut self, ev: Event, partials: bool, emitter: &TurnEmitter) {
+        if self.keep_output && !ev.output.is_empty() {
+            if ev.r#type == "response.completed" {
+                self.output.clear();
+            }
+            self.output.extend(ev.output.iter().cloned());
+        }
         if !ev.response_id.is_empty() {
             self.resp_id = ev.response_id.clone();
         }

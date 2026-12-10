@@ -1,7 +1,7 @@
 //! Request, tool, input, usage and event types for `POST /v1/responses`.
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The JSON body for `POST /v1/responses`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -103,6 +103,11 @@ pub struct InputItem {
     /// The output item id, when replaying one the server minted.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// A server output item replayed verbatim (encrypted reasoning
+    /// included), which the stateless ChatGPT route needs on the next tool
+    /// round. The other fields stay empty.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Map<String, Value>>,
 }
 
 /// One part of a message item.
@@ -169,6 +174,9 @@ pub struct Event {
     pub error_message: String,
     /// The final text of a non-streamed response.
     pub output_text: String,
+    /// Output items to replay: the `response.output_item.done` item, or a
+    /// terminal response's whole output.
+    pub output: Vec<Value>,
 }
 
 /// A function tool descriptor; a missing schema becomes an empty object

@@ -22,14 +22,14 @@ fn encoded(items: &[InputItem]) -> String {
 
 #[test]
 fn turn_context_rides_the_user_message() {
-    assert_eq!(harness_instructions(&TurnRequest::default()), "");
+    assert_eq!(harness_instructions(&TurnRequest::default(), true), "");
     let req = TurnRequest {
         system_prompt: "role identity".into(),
         prompt: "why is it slow?".into(),
         turn_append_prompt: "on the billing PR".into(),
         ..Default::default()
     };
-    assert_eq!(harness_instructions(&req), "role identity");
+    assert_eq!(harness_instructions(&req, true), "role identity");
     let items = serde_json::to_value(harness_history(&[], &req, None)).unwrap();
     let last = items.as_array().unwrap().last().unwrap().to_string();
     assert!(
@@ -47,16 +47,21 @@ fn instructions_include_env_and_repo_rules() {
         ..Default::default()
     };
     std::fs::write(dir.path().join("CLAUDE.md"), "claude rules").unwrap();
-    let got = harness_instructions(&req);
+    let got = harness_instructions(&req, true);
     assert!(got.contains(&format!("Working directory: {wt}")), "{got}");
     assert!(got.contains("claude rules"), "{got}");
 
     std::fs::write(dir.path().join("AGENTS.md"), "agents rules").unwrap();
-    let got = harness_instructions(&req);
+    let got = harness_instructions(&req, true);
     assert!(
         got.contains("agents rules") && !got.contains("claude rules"),
         "{got}"
     );
+    let bare = TurnRequest {
+        system_prompt: "## Env\nmine".into(),
+        ..req.clone()
+    };
+    assert_eq!(harness_instructions(&bare, false), "## Env\nmine");
 
     let other = tempfile::tempdir().unwrap();
     let secret = other.path().join("secret");
@@ -64,7 +69,7 @@ fn instructions_include_env_and_repo_rules() {
     std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
     std::fs::remove_file(dir.path().join("CLAUDE.md")).unwrap();
     std::os::unix::fs::symlink(&secret, dir.path().join("AGENTS.md")).unwrap();
-    assert!(!harness_instructions(&req).contains("hunter2"));
+    assert!(!harness_instructions(&req, true).contains("hunter2"));
 }
 
 #[test]

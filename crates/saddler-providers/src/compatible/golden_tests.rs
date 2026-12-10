@@ -54,6 +54,7 @@ fn items(v: &Value) -> Vec<InputItem> {
                     arguments: s(&i["arguments"]),
                     output: i["output"].as_str().map(str::to_owned),
                     id: s(&i["id"]),
+                    raw: None,
                 })
                 .collect()
         })
@@ -85,7 +86,7 @@ fn instructions_match_go() {
             turn_append_prompt: s(&c["turn"]),
             ..Default::default()
         };
-        assert_eq!(harness_instructions(&req), s(&c["out"]), "{c}");
+        assert_eq!(harness_instructions(&req, true), s(&c["out"]), "{c}");
     }
 }
 
