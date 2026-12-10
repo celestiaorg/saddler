@@ -477,7 +477,13 @@ pub fn terminal_response_error(status: &str, saw_completed: bool) -> Result<(), 
 
 fn terminal_error(label: &str, status: &str, saw_completed: bool) -> Result<(), String> {
     match status {
-        "failed" | "cancelled" | "canceled" | "incomplete" => {
+        // simplify: Chat Completions only ends incomplete on `length`; a
+        // Responses `incomplete` can also be a content filter, which needs
+        // `incomplete_details.reason` read to tell apart.
+        "incomplete" => {
+            return Err("the model hit its output limit before finishing the reply".into());
+        }
+        "failed" | "cancelled" | "canceled" => {
             return Err(format!("{label} status {status}"));
         }
         _ => {}

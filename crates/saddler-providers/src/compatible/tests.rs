@@ -387,7 +387,7 @@ async fn rejects_incomplete_response() {
             "arguments": r#"{"file_path":"x","content":"y"}"#}]});
     let (res, tools) = run_one((200, JSON, body.to_string()), &["Write"]).await;
     let err = res.unwrap_err();
-    assert!(err.message.contains("incomplete"), "{err}");
+    assert!(err.message.contains("output limit"), "{err}");
     assert!(tools.called().is_empty());
 }
 

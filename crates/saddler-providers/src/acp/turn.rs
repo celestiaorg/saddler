@@ -699,6 +699,9 @@ impl Emitter {
 struct Tool {
     /// The agent's own tool name (nonstandard `name`, Antigravity).
     tool: String,
+    /// Grok's wire name (`_meta["x.ai/tool"].name`), used when the kind says
+    /// nothing: its titles are for display ("Search tools: \"…\"").
+    wire: String,
     kind: String,
     title: String,
     input: String,
@@ -714,6 +717,13 @@ impl Tool {
         if !self.stepped {
             if let Some(n) = u["name"].as_str() {
                 self.tool = n.into();
+            }
+            // `use_tool` is Grok's MCP wrapper, named by its title.
+            if let Some(n) = u["_meta"]["x.ai/tool"]["name"]
+                .as_str()
+                .filter(|n| *n != "use_tool")
+            {
+                self.wire = n.into();
             }
             if let Some(k) = u["kind"].as_str() {
                 self.kind = k.into();
@@ -771,6 +781,7 @@ impl Tool {
             return "websearch".into();
         }
         match self.kind.as_str() {
+            "" | "other" if !self.wire.is_empty() => self.wire.clone(),
             "" | "other" if !self.title.is_empty() => self.title.clone(),
             "" => "tool".into(),
             k => k.into(),
@@ -1627,6 +1638,34 @@ mod tests {
             panic!()
         };
         assert_eq!(s.name, "mcp__app__report_finding");
+    }
+
+    /// Grok's live shape: the wire name in `_meta`, a display title later.
+    #[test]
+    fn grok_steps_use_the_wire_name() {
+        let mut st = State::default();
+        let meta = json!({"x.ai/tool": {"version": 1, "name": "search_tool",
+            "kind": "search_tool", "namespace": "grok_build", "label": "Search Tools"}});
+        let mut evs = st.on_update(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "s", "title": "search_tool",
+                "rawInput": {"query": "pets"}, "_meta": meta}),
+            false,
+        );
+        evs.extend(st.tool_events(
+            "s",
+            &json!({"toolCallId": "s", "kind": "other",
+                "title": "Search tools: \"selekt sqlite query pets\"",
+                "rawInput": {"query": "selekt sqlite query pets"}}),
+            true,
+        ));
+        let names: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Step(s) => Some(s.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["search_tool"]);
     }
 
     /// Live shapes: Antigravity's `call_mcp_tool` and Grok's `use_tool` wrap

@@ -411,7 +411,10 @@ async fn chat_errors() {
         finish("length"),
     ]);
     let (msg, tools) = chat_err(200, SSE, s).await;
-    assert_eq!(msg, "chat completions status incomplete");
+    assert_eq!(
+        msg,
+        "the model hit its output limit before finishing the reply"
+    );
     assert!(tools.called().is_empty(), "a cut-off round runs no tools");
 
     let (msg, _) = chat_err(200, SSE, frames(&[finish("content_filter")])).await;
