@@ -428,6 +428,21 @@ fn bridge_env_scrubs_and_adds_ours() {
         get(&env, ENV_ATTRIBUTION_PATH).as_deref(),
         Some("/d/cursor-attribution.json")
     );
+    assert_eq!(get(&env, "CURSOR_SDK_USE_HTTP1_FOR_AGENT"), None);
+}
+
+#[test]
+fn bridge_env_runs_http1_through_a_proxy() {
+    let cfg = BridgeConfig::default();
+    let env = bridge_env(
+        &cfg,
+        envs(&[("HTTPS_PROXY", "http://127.0.0.1:9")]).into_iter(),
+    );
+    assert_eq!(get(&env, "NODE_USE_ENV_PROXY").as_deref(), Some("1"));
+    assert_eq!(
+        get(&env, "CURSOR_SDK_USE_HTTP1_FOR_AGENT").as_deref(),
+        Some("1")
+    );
 }
 
 #[tokio::test]

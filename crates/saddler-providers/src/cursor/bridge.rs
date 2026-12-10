@@ -391,7 +391,9 @@ async fn kill(p: &Proc) {
 }
 
 /// The child environment: the parent's without `env_scrub`, plus `env`, the
-/// SDK client tag, the key, the attribution path, and a usable SHELL.
+/// SDK client tag, the key, the attribution path, and a usable SHELL. Under an
+/// HTTPS proxy its Node takes the proxy and runs agents over HTTP/1.1: HTTP/2
+/// would not go through it.
 fn bridge_env(
     cfg: &BridgeConfig,
     parent: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -400,6 +402,13 @@ fn bridge_env(
         .filter(|(k, _)| !cfg.env_scrub.iter().any(|s| k == s.as_str()))
         .collect();
     env.extend(cfg.env.iter().map(|(k, v)| (k.into(), v.into())));
+    let proxied = env
+        .iter()
+        .any(|(k, v)| (k == "HTTPS_PROXY" || k == "https_proxy") && !v.is_empty());
+    if proxied {
+        env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
+        env.push(("CURSOR_SDK_USE_HTTP1_FOR_AGENT".into(), "1".into()));
+    }
     env.push(("CURSOR_SDK_CLIENT_LANGUAGE".into(), "rust".into()));
     if !cfg.api_key.is_empty() {
         env.push(("CURSOR_API_KEY".into(), cfg.api_key.clone().into()));

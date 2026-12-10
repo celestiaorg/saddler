@@ -49,7 +49,8 @@ pub fn chat_image_mime_for_ext(ext: &str) -> Option<&'static str> {
 }
 
 /// One image attached to a turn (bytes already validated).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct UserImage {
     /// The attachment id its `⟦attachment:<id>⟧` marker in the prompt
     /// names ([`sanitize_attachment_id`]).

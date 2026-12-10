@@ -192,6 +192,13 @@ const CAPS: ProviderCaps = ProviderCaps {
         stdio: true,
     },
     structured_output: false,
+    mcp_call_hold: None,
+};
+
+/// Agents whose limit on an MCP call is not known.
+const SHORT_HOLD_CAPS: ProviderCaps = ProviderCaps {
+    mcp_call_hold: Some(saddler_core::SHORT_CALL_HOLD),
+    ..CAPS
 };
 
 use crate::discover::find_binary;
@@ -243,7 +250,7 @@ impl AcpProvider {
     async fn probe(&self, bin: &Path) -> Result<agent::Probe, String> {
         let dir = self.cache_dir();
         let a = &self.cfg.agent;
-        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask)?;
+        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask, "")?;
         let p = agent::probe(a, &launch, &dir).await?;
         if let Ok(info) = &p.session {
             *self.last_models.lock() = Some((Instant::now(), info.choices(a)));
@@ -263,7 +270,10 @@ impl Provider for AcpProvider {
     }
 
     fn caps(&self) -> &ProviderCaps {
-        &CAPS
+        match self.cfg.agent.tool_block {
+            AcpToolBlock::OpenCodeConfig => &CAPS,
+            _ => &SHORT_HOLD_CAPS,
+        }
     }
 
     fn availability(&self) -> Availability {
@@ -353,6 +363,7 @@ impl Provider for AcpProvider {
             &self.cache_dir(),
             self.scrub(&req.env_scrub),
             req.permission_mode,
+            &req.model,
         )
         .map_err(unavailable)?;
         turn::run(a, &launch, self.cfg.idle_timeout, req, cx).await

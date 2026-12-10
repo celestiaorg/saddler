@@ -56,6 +56,7 @@ const HARNESS_CAPS: ProviderCaps = ProviderCaps {
         stdio: false,
     },
     structured_output: true,
+    mcp_call_hold: None,
 };
 
 /// One compatible provider's setup.

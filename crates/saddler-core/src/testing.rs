@@ -65,6 +65,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         stdio: true,
     },
     structured_output: false,
+    mcp_call_hold: None,
 };
 
 impl ScriptedProvider {

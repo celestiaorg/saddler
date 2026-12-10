@@ -113,6 +113,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         stdio: true,
     },
     structured_output: true,
+    mcp_call_hold: None,
 };
 
 impl CodexProvider {

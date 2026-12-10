@@ -49,6 +49,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     },
     // sdk.v1 `SendOptions.output_schema` (cursor-sdk 1.5.6+).
     structured_output: true,
+    mcp_call_hold: Some(saddler_core::SHORT_CALL_HOLD),
 };
 
 /// Where to send a user who has no credentials. Apps start the browser

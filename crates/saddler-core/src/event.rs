@@ -121,7 +121,8 @@ pub struct TurnResult {
 }
 
 /// A tool call.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolStep {
     /// The provider's tool-use id; the recorder mints its own.
     pub id: String,
@@ -141,7 +142,8 @@ pub struct ToolStep {
 }
 
 /// A tool result.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolResultEvent {
     /// The provider tool-use id this answers.
     pub id: String,
@@ -169,7 +171,7 @@ pub struct ToolResultEvent {
 /// `parent` fields name the Task subagent an event belongs to (empty for the
 /// parent turn; see [`AgentEvent::nested`]). `uuid` fields are provider frame
 /// ids that a later [`AgentEvent::Fallback`] may retract.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AgentEvent {
     /// The harness started (or resumed) its session. Usually first.

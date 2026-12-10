@@ -4,6 +4,7 @@
 //! struct at construction; nothing here reads app settings.
 
 use std::path::Path;
+use std::time::Duration;
 
 use crate::catalog::ModelChoice;
 use crate::error::{ErrorKind, ProviderError};
@@ -144,7 +145,16 @@ pub struct ProviderCaps {
     /// Honors `TurnRequest.output_schema`. Providers without it fail a turn
     /// that sets one instead of ignoring it.
     pub structured_output: bool,
+    /// How long the harness safely holds a call to the app's MCP server open
+    /// (a tool waiting on a human); `None` when no limit matters. Past it the
+    /// harness may fail the call on its own, so the app should answer before
+    /// (e.g. end the call and ask again later).
+    pub mcp_call_hold: Option<Duration>,
 }
+
+/// [`ProviderCaps::mcp_call_hold`] of a harness on the MCP SDK's 60 second
+/// request timeout, or whose limit is unknown.
+pub const SHORT_CALL_HOLD: Duration = Duration::from_secs(45);
 
 impl ProviderCaps {
     /// A provider with no optional capability: no permission prompts, no
@@ -176,6 +186,7 @@ impl ProviderCaps {
             stdio: false,
         },
         structured_output: false,
+        mcp_call_hold: None,
     };
 
     /// Fails a request that needs a capability `label` lacks, so it is not
@@ -275,7 +286,8 @@ pub enum Availability {
 }
 
 /// Install and login state. Each provider fills the fields it has.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ProviderStatus {
     /// The CLI binary was found, or the endpoint is configured.
     pub installed: bool,
@@ -312,19 +324,7 @@ mod tests {
 
     #[test]
     fn check_rejects_an_unenforced_schema() {
-        let caps = ProviderCaps {
-            permission: PermissionRoute::None,
-            steer: SteerSupport::None,
-            history: HistoryMode::Native,
-            tool_transport: ToolTransport::Mcp,
-            native_fork: false,
-            images: false,
-            can_disable_tools: false,
-            max_turns: false,
-            partials: false,
-            user_mcp: McpTransports::default(),
-            structured_output: false,
-        };
+        let caps = ProviderCaps::BASELINE;
         let schema = TurnRequest {
             output_schema: Some(OutputSchema::default()),
             ..Default::default()

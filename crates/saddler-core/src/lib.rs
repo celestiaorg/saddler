@@ -101,7 +101,7 @@ pub use message::{ContentBlock, Message, Role, StreamStatus};
 pub use permission::{PermissionDecision, PermissionMode, PermissionRequest};
 pub use provider::{
     Availability, Flags, HistoryMode, McpTransports, PermissionRoute, Provider, ProviderCaps,
-    ProviderStatus, SteerSupport, ToolDisplay, ToolTransport,
+    ProviderStatus, SHORT_CALL_HOLD, SteerSupport, ToolDisplay, ToolTransport,
 };
 pub use turn::{
     EventSink, HistorySource, HostMcp, McpAttach, OutputSchema, PermissionAbandoned,

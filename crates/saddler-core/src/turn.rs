@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -18,7 +19,8 @@ use crate::permission::{PermissionDecision, PermissionMode, PermissionRequest};
 use crate::provider::Flags;
 
 /// Everything the app decides for a turn. Empty string fields mean unset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TurnRequest {
     /// The app's grouping key (workspace, connection, …); opaque to the SDK.
     pub scope: String,
@@ -145,7 +147,8 @@ impl TurnRequest {
 }
 
 /// A JSON Schema the turn's final answer must match.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OutputSchema {
     /// A short identifier (`[a-zA-Z0-9_-]`, OpenAI requires one).
     pub name: String,
@@ -155,7 +158,8 @@ pub struct OutputSchema {
 
 /// The app's MCP tool server for one turn. Tools appear to the model as
 /// `mcp__<name>__<tool>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostMcp {
     /// The MCP server name (`[A-Za-z0-9_-]`), the `<name>` in tool names.
     pub name: String,
@@ -165,7 +169,8 @@ pub struct HostMcp {
 
 /// One extra MCP server for a turn (`name` is the mcp config key). Set `url`
 /// for HTTP or `command` for stdio.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct McpAttach {
     /// The MCP config key; tools appear as `mcp__<name>__<tool>`.
     pub name: String,
@@ -483,6 +488,29 @@ pub struct ToolOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_and_its_events_cross_the_wire() {
+        let req = TurnRequest {
+            prompt: "hi".into(),
+            cwd: "/p".into(),
+            host_mcp: Some(HostMcp {
+                name: "app".into(),
+                url: "http://127.0.0.1:1/t/mcp".into(),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<TurnRequest>(&json).unwrap(), req);
+        let sparse: TurnRequest = serde_json::from_str(r#"{"prompt":"hi"}"#).unwrap();
+        assert_eq!(sparse.prompt, "hi");
+        let ev = AgentEvent::Step(crate::event::ToolStep {
+            id: "t1".into(),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<AgentEvent>(&json).unwrap(), ev);
+    }
 
     #[test]
     fn standing_in_user_prompt_cases() {

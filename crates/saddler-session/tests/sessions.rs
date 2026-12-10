@@ -34,6 +34,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         stdio: false,
     },
     structured_output: false,
+    mcp_call_hold: None,
 };
 
 /// A provider identity with handles: a resumed turn keeps its handle, any
