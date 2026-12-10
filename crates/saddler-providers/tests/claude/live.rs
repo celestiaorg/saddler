@@ -91,3 +91,60 @@ async fn live_host_tool() {
     };
     crate::host_tool::check(&p, req).await;
 }
+
+/// A session begun in one directory resumes in another (its transcript moves
+/// to the new project), and a remount resends the system prompt.
+#[tokio::test]
+async fn live_resume_in_another_directory() {
+    if !crate::support::live("claude") {
+        eprintln!("skipped: set SADDLER_LIVE=1 with claude installed");
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let p = ClaudeProvider::new(ClaudeConfig {
+        projects_dir: std::path::Path::new(&home).join(".claude/projects"),
+        ..Default::default()
+    });
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let run = |req: TurnRequest| {
+        let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+        let turn = p.run_turn(req, cx);
+        async move {
+            tokio::time::timeout(Duration::from_secs(120), turn)
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{e}\nstderr: {}", e.partial.stderr))
+        }
+    };
+    let base = TurnRequest {
+        model: "haiku".into(),
+        tools: Some(String::new()),
+        skip_thinking: true,
+        ..Default::default()
+    };
+    let one = run(TurnRequest {
+        prompt: "Remember the word kumquat. Reply with exactly: ok".into(),
+        cwd: first.path().into(),
+        ..base.clone()
+    })
+    .await;
+    assert!(!one.session_id.is_empty());
+    assert!(p.resume_handle_fits(&one.session_id));
+    let two = run(TurnRequest {
+        prompt: "Which word did I ask you to remember? Reply with just that word.".into(),
+        system_prompt: "After your answer, always add the word zebra.".into(),
+        refresh_standing: true,
+        resume_session: one.session_id.clone(),
+        cwd: second.path().into(),
+        ..base
+    })
+    .await;
+    let text = two.text.to_lowercase();
+    assert!(
+        text.contains("kumquat") && text.contains("zebra"),
+        "{:?}",
+        two.text
+    );
+}

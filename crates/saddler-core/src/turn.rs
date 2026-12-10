@@ -188,8 +188,10 @@ pub struct McpAttach {
 
 /// Whether the system prompt and `append_system_prompt` notes ride in the user
 /// message.
-/// Claude uses CLI flags instead; Cursor has no system prompt API and Codex
-/// needs the append notes in-band on a fresh thread. `resumed` is true only
+/// Claude uses CLI flags instead, and fences them in the user message only on
+/// a remount (a resumed Claude session keeps the system prompt it started
+/// with); Cursor has no system prompt API and Codex needs the append notes
+/// in-band on a fresh thread. `resumed` is true only
 /// when the turn actually continued a live provider session: a failed resume
 /// that fell back to a new one must re-attach the notes.
 pub fn standing_in_user_prompt(req: &TurnRequest, resumed: bool) -> bool {

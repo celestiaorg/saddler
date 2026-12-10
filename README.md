@@ -154,17 +154,27 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   itself), `turn_pid_dir` (records each turn's pid; call
   `reap_stale_turns()` at startup to kill what a crash left running) and
   `projects_dir` (Claude's `~/.claude/projects`; lets `resume_handle_fits`
-  drop handles whose transcript Claude has pruned, and makes a turn that
-  still resumes one start fresh with `resume_fallback_prompt`; unset, Claude
-  refuses the `--resume` and the turn fails).
+  drop handles whose transcript Claude has pruned, makes a turn that still
+  resumes one start fresh with `resume_fallback_prompt`, and moves a session
+  begun in another directory into the project of the turn's `cwd`, the only
+  place `--resume` looks; unset, Claude refuses those `--resume`s and the
+  turn fails).
   `replace_system_prompt` sends `system_prompt` as `--system-prompt`, replacing
   Claude Code's coding-agent prompt (for apps that are not coding tools).
 - **Quirks.** By default the system prompt is appended to Claude's own
-  (`--append-system-prompt`). Permission prompts go through the MCP server's
-  prompt tool, so `PermissionMode::Ask` needs `host_mcp` registered with an
-  asker; without `host_mcp`, `Ask` falls back to deny. `defers_prompt()` is
-  true: Claude boots while `cx.ready` (optional) is pending. `known_models()`
-  keeps the last probed catalog so account-only models do not flicker.
+  (`--append-system-prompt`). A resumed session keeps the system prompt it
+  started with, so a `refresh_standing` resume also sends the system and
+  append prompts in the user message, inside `<role-instructions>` (as Cursor
+  and ACP do). `claude::ALWAYS_DENIED` covers what a headless turn cannot
+  serve (`AskUserQuestion`, `ReportFindings`, background and scheduling
+  tools, `claude::CLOUD_BUILTINS`). Host MCP calls get Claude's longest
+  timeout, since a tool may wait on a human. Permission prompts go through
+  the MCP server's prompt tool, so `PermissionMode::Ask` needs `host_mcp`
+  registered with an asker; without `host_mcp`, `Ask` falls back to deny.
+  `defers_prompt()` is true: Claude boots while `cx.ready` (optional) is
+  pending. `known_models()` keeps the last probed catalog so account-only
+  models do not flicker. `reap_stale_turns()` sends SIGTERM, then SIGKILL
+  after a short grace.
 
 ### Codex
 
