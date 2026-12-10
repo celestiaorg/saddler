@@ -828,14 +828,18 @@ async fn exec_one(
         Some(ToolOutcome {
             text: format!("unknown tool: {name}"),
             is_error: true,
-            halt: false,
+            ..Default::default()
         })
     };
     let outcome = outcome.unwrap_or_else(|| ToolOutcome {
         text: format!("tool not allowed: {name}"),
         is_error: true,
-        halt: false,
+        ..Default::default()
     });
+    // simplify: outcome.images are dropped. Chat Completions `tool` messages
+    // carry text only, and the Responses `output` here is a string; sending
+    // them means a follow-up user message with the images (and storing them
+    // for history replay).
     emit_result(emitter, call, &outcome.text, outcome.is_error);
     CallResult {
         text: outcome.text,

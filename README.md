@@ -355,7 +355,8 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
 - **Tools.** The app's `ToolHost` goes in `cx.tools`. The harness advertises
   what `tools(allowed)` returns, so filter by `allowed` there, and it
   refuses calls the allowlist does not grant. There are no builtins and no
-  permission prompts: the `ToolHost` does its own checks. `halt` on a
+  permission prompts: the `ToolHost` does its own checks. `ToolOutcome`
+  images are dropped (only the text goes back). `halt` on a
   `ToolOutcome` ends the turn after that call: `run_turn` returns `Ok`
   (see [Ending a turn from a tool](#ending-a-turn-from-a-tool) for MCP
   harnesses).
@@ -411,6 +412,14 @@ fn with_tools(
     (req, registration)
 }
 ```
+
+`ToolOutcome.images` (`ToolImage { mime, data }`, base64) reach MCP
+harnesses as image content after the text; the compatible provider drops
+them. A call may run as long as it needs: when it takes over 15 s and the
+client accepts `text/event-stream`, the server switches the response to an
+event stream with a keepalive every 15 s (`notifications/progress` when the
+client sent a progress token), then sends the result. A client that hangs up
+cancels `ToolCallMeta.cancel`.
 
 Keep the `Registration` alive until the turn ends; dropping it revokes the
 URL. The MCP server filters by the allowlist, so an MCP-only `tools` may

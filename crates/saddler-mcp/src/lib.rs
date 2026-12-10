@@ -13,6 +13,13 @@
 //! and this server lists and runs only the `mcp__<name>__<tool>` entries it
 //! grants, answering anything else with "tool not allowed on this turn".
 //!
+//! A [`saddler_core::ToolOutcome`]'s images follow its text as MCP image
+//! content. A `tools/call` still running after 15 s, from a client that
+//! accepts `text/event-stream`, is answered as an event stream: a keepalive
+//! every 15 s (`notifications/progress` when the request carries a
+//! `_meta.progressToken`, an SSE comment otherwise), then the result.
+//! Dropping the stream cancels the call. Everything else is plain JSON.
+//!
 //! With an asker, the server also serves Claude Code's permission prompt
 //! tool ([`saddler_core::permission::prompt_tool`]), so under
 //! [`saddler_core::PermissionMode::Ask`] Claude's questions reach the asker.
