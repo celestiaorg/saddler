@@ -13,8 +13,8 @@ use crate::codex::proc::abs;
 use crate::discover::find_binary;
 
 /// Resolves the native `codex` binary, in order: the configured path, `codex`
-/// from [`find_binary`], then common Homebrew cask locations on macOS. The
-/// broken npm JS shim is rejected.
+/// from [`find_binary`] (an npm install's JS shim resolves to the native
+/// binary it ships), then common Homebrew cask locations on macOS.
 pub fn locate(configured: &str) -> Result<String, String> {
     locate_with(configured, find_binary("codex"), &common_bin_candidates())
 }
@@ -40,7 +40,7 @@ fn locate_with(
         return Ok(p);
     }
     if let Some(p) = on_path {
-        if let Some(resolved) = resolve_candidate(&p) {
+        if let Some(resolved) = resolve_candidate(&p).or_else(|| npm_native(&p)) {
             return Ok(resolved);
         }
         tried.push(format!("{} (unusable)", p.display()));
@@ -69,6 +69,23 @@ pub fn resolve_candidate(p: &Path) -> Option<String> {
         return None;
     }
     Some(abs.to_string_lossy().into_owned())
+}
+
+/// The native binary that an npm install's Node wrapper
+/// (`@openai/codex/bin/codex.js`) runs, in its full package layout:
+/// `node_modules/@openai/codex-<platform>/vendor/<target>/bin/codex`.
+fn npm_native(shim: &Path) -> Option<String> {
+    let package = std::fs::canonicalize(shim).ok()?;
+    let platforms = package.parent()?.parent()?.join("node_modules/@openai");
+    let vendors = std::fs::read_dir(platforms).ok()?.flatten();
+    let targets = vendors.flat_map(|p| {
+        std::fs::read_dir(p.path().join("vendor"))
+            .into_iter()
+            .flatten()
+    });
+    targets
+        .flatten()
+        .find_map(|t| resolve_candidate(&t.path().join("bin/codex")))
 }
 
 /// Rejects the Node wrapper at `node_modules/@openai/codex/bin/codex.js` (and
@@ -147,6 +164,27 @@ mod tests {
         write_exec(&bin, b"#!/usr/bin/env node\nconsole.log('shim')\n");
         assert_eq!(resolve_candidate(&bin), None);
         assert_eq!(resolve_candidate(dir.path()), None);
+    }
+
+    #[test]
+    fn an_npm_install_runs_its_native_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("lib/node_modules/@openai/codex");
+        let shim = pkg.join("bin/codex.js");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        write_exec(&shim, b"#!/usr/bin/env node\n");
+        let native = pkg.join(
+            "node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+        );
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        write_exec(&native, b"\x7fELF");
+        let link = dir.path().join("codex");
+        std::os::unix::fs::symlink(&shim, &link).unwrap();
+        let got = locate_with("", Some(link), &[]).unwrap();
+        assert_eq!(
+            Path::new(&got).canonicalize().unwrap(),
+            native.canonicalize().unwrap()
+        );
     }
 
     #[test]

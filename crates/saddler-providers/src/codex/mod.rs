@@ -64,6 +64,12 @@ pub struct CodexConfig {
     /// Extra `-c key=value` overrides for turns, e.g. [`NO_SKILLS`] and
     /// [`NO_SUBAGENTS`] when the app serves skills or delegation itself.
     pub config_overrides: Vec<String>,
+    /// Turns run inside a sandbox of the app's, where Codex's own (bubblewrap
+    /// on Linux) cannot start: every turn gets `danger-full-access`, and a
+    /// read-only turn (read-only allowlist or `tools = Some("")`) approvals
+    /// `untrusted` instead, so anything but a known-safe read goes to the
+    /// human, or is declined when there is none. `false` = Codex's sandbox.
+    pub external_sandbox: bool,
 }
 
 impl CodexConfig {
@@ -95,6 +101,8 @@ pub struct CodexProvider {
     /// The last good `model/list` (offline fallback for slot remaps).
     last_models: Mutex<Option<Vec<types::Model>>>,
     logins: login::Logins,
+    /// One login refresh at a time: refresh tokens are single-use.
+    refreshing: tokio::sync::Mutex<()>,
 }
 
 const CAPS: ProviderCaps = ProviderCaps {
@@ -124,7 +132,52 @@ impl CodexProvider {
             cfg,
             last_models: Mutex::default(),
             logins: login::Logins::default(),
+            refreshing: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// The ChatGPT login in the provider's `CODEX_HOME` (`auth.json`), after
+    /// the same newest-wins sync with `seed_auth_from` a turn starts with.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Auth`] when there is no login to read.
+    pub async fn auth_json(&self) -> Result<Vec<u8>, ProviderError> {
+        let env = self.cfg.probe_env();
+        let to = env.home.join("auth.json");
+        let read = move || {
+            let synced = match &env.seed_auth_from {
+                Some(from) => server::seed_auth(from, &to)?,
+                None => None,
+            };
+            synced.map_or_else(
+                || std::fs::read(&to).map_err(|e| format!("{}: {e}", to.display())),
+                Ok,
+            )
+        };
+        tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|e| e.to_string())
+            .flatten()
+            .map_err(|e| ProviderError::new(ErrorKind::Auth, e))
+    }
+
+    /// Has a throwaway app-server refresh the ChatGPT login in the
+    /// provider's `CODEX_HOME` (`account/read` with `refreshToken`), then
+    /// syncs it back to `seed_auth_from` like a turn does. Refreshes run one
+    /// at a time; read the result with [`CodexProvider::auth_json`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when the Codex binary is not found,
+    /// [`ErrorKind::Auth`] when the refresh fails.
+    pub async fn refresh_login(&self) -> Result<(), ProviderError> {
+        let bin = locate::locate(&self.cfg.bin)
+            .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
+        let _one = self.refreshing.lock().await;
+        status::refresh(&self.cfg.probe_env(), &bin)
+            .await
+            .map_err(|e| ProviderError::new(ErrorKind::Auth, e))
     }
 
     /// Starts a ChatGPT browser sign-in. Credentials land in the provider's
@@ -274,6 +327,7 @@ impl Provider for CodexProvider {
             env_scrub: env.env_scrub,
             seed_auth_from: env.seed_auth_from,
             config_overrides: self.cfg.config_overrides.clone(),
+            external_sandbox: self.cfg.external_sandbox,
         };
         runner::run(rc, req, cx).await
     }
@@ -344,6 +398,21 @@ mod tests {
         assert_eq!(p.model_label("gpt-5.6-sol"), "GPT-5.6 Sol");
         assert_eq!(p.context_window("gpt-5.6-sol", &Flags::new()), 0);
         assert!(p.cached_models().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auth_json_reads_the_synced_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine = tmp.path().join("machine.json");
+        let p = CodexProvider::new(CodexConfig {
+            home: tmp.path().join("home"),
+            seed_auth_from: Some(machine.clone()),
+            ..Default::default()
+        });
+        assert_eq!(p.auth_json().await.unwrap_err().kind, ErrorKind::Auth);
+        std::fs::write(&machine, br#"{"tokens":{}}"#).unwrap();
+        assert_eq!(p.auth_json().await.unwrap(), br#"{"tokens":{}}"#);
+        assert!(tmp.path().join("home/auth.json").exists());
     }
 
     #[test]

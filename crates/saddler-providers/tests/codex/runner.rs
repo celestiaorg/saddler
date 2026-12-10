@@ -195,7 +195,7 @@ while next; do :; done
     );
     assert!(
         find("turn/steer").ends_with(
-            r#""params":{"threadId":"thr-1","input":[{"type":"text","text":"also run vet"}]}}"#
+            r#""params":{"threadId":"thr-1","expectedTurnId":"turn-1","input":[{"type":"text","text":"also run vet"}]}}"#
         ),
         "{log:?}"
     );
@@ -364,6 +364,58 @@ while next; do :; done
     assert!(
         logged(dir.path()).contains(&r#"{"id":901,"result":{"decision":"decline"}}"#.to_owned())
     );
+}
+
+#[tokio::test]
+async fn a_turn_in_an_external_sandbox_has_full_access_there() {
+    for (allowed, mode, approval, decision) in [
+        (
+            &["Read", "Edit", "Bash"][..],
+            PermissionMode::Ask,
+            "on-request",
+            "acceptForSession",
+        ),
+        (&["Read"], PermissionMode::Bypass, "untrusted", "decline"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"{THREAD_START}echo '{{"method":"item/commandExecution/requestApproval","id":901,"params":{{"command":"rm -rf x"}}}}'
+next
+echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+while next; do :; done
+"#
+        );
+        let bin = fake(dir.path(), &body);
+        let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+        let req = TurnRequest {
+            prompt: "fix it".into(),
+            cwd: dir.path().into(),
+            permission_mode: mode,
+            allowed_tools: Some(allowed.iter().map(|s| (*s).to_owned()).collect()),
+            ..Default::default()
+        };
+        let boxed = RunConfig {
+            external_sandbox: true,
+            ..rc(dir.path(), &bin)
+        };
+        run(boxed, req, cx).await.unwrap();
+        let log = logged(dir.path());
+        let line = |method: &str| {
+            let m = format!(r#""method":"{method}""#);
+            let l = log.iter().find(|l| l.contains(&m)).expect(method);
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["params"].clone()
+        };
+        let thread = line("thread/start");
+        assert_eq!(
+            (&thread["sandbox"], &thread["approvalPolicy"]),
+            (&"danger-full-access".into(), &approval.into())
+        );
+        let turn = line("turn/start");
+        assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess");
+        assert_eq!(turn["approvalPolicy"], approval);
+        let answer = format!(r#"{{"id":901,"result":{{"decision":"{decision}"}}}}"#);
+        assert!(log.contains(&answer), "{log:?}");
+    }
 }
 
 #[tokio::test]

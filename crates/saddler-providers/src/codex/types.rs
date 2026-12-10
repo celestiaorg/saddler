@@ -270,6 +270,8 @@ pub struct TurnStartParams {
 pub struct TurnSteerParams {
     /// The thread whose running turn receives the input.
     pub thread_id: String,
+    /// The running turn; Codex refuses a steer for any other.
+    pub expected_turn_id: String,
     /// The steer message.
     pub input: Vec<UserInput>,
 }

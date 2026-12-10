@@ -1685,6 +1685,7 @@
    "overrides": [
     "mcp_servers.app.enabled=true",
     "mcp_servers.app.required=true",
+    "mcp_servers.app.tool_timeout_sec=2147483",
     "mcp_servers.app.default_tools_approval_mode=\"approve\"",
     "mcp_servers.app.url=\"http://127.0.0.1:9/tok/mcp\"",
     "approval_policy=\"never\"",
@@ -1830,7 +1831,7 @@
   },
   {
    "name": "turnSteer",
-   "json": "{\"threadId\":\"thr\",\"input\":[{\"type\":\"text\",\"text\":\"steer\"}]}"
+   "json": "{\"threadId\":\"thr\",\"expectedTurnId\":\"turn\",\"input\":[{\"type\":\"text\",\"text\":\"steer\"}]}"
   },
   {
    "name": "turnInterrupt",

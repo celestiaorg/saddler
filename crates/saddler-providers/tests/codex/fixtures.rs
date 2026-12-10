@@ -520,6 +520,7 @@ fn request_encodings_match_fixture() {
             "threadStartEmpty" => enc(&ThreadStartParams::default()),
             "turnSteer" => enc(&TurnSteerParams {
                 thread_id: "thr".into(),
+                expected_turn_id: "turn".into(),
                 input: vec![text("steer")],
             }),
             "turnInterrupt" => enc(&TurnInterruptParams {

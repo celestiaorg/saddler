@@ -169,8 +169,10 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
 ### Codex
 
 - **Install and discovery.** `CodexConfig::bin`, else `codex` from
-  `find_binary`, then the Homebrew cask locations. The npm JS shim is
-  rejected; install the native CLI. `enabled_tools` (the per-turn host tool
+  `find_binary`, then the Homebrew cask locations. An npm install's JS shim
+  resolves to the native binary its package ships
+  (`node_modules/@openai/codex-<platform>/vendor/<target>/bin/codex`); a
+  shim without one is rejected. `enabled_tools` (the per-turn host tool
   scoping) needs Codex 0.48 or newer. Older Codex ignores the key and lists
   every host tool to the model, but the MCP server still lists and runs only
   the allowlisted ones.
@@ -197,6 +199,15 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   or the `codex` CLI on `~/.codex` mid-turn) that start from the same token
   and both refresh before either exits. The later refresh fails for that
   run; the next start picks up the winning copy.
+- **Login for the app.** `auth_json()` returns the home's `auth.json` after
+  the same sync, under its lock. `refresh_login()` has a throwaway
+  app-server refresh the ChatGPT login (`account/read` with
+  `refreshToken`), synced back like a turn; refreshes run one at a time.
+- **External sandbox.** `CodexConfig::external_sandbox` is for turns inside
+  a sandbox of the app's, where Codex's own (bubblewrap) cannot start. Every
+  turn gets `danger-full-access`, and a read-only turn approvals
+  `untrusted`: anything but a known-safe read goes to `cx.permissions`, or
+  is declined when there is no one to ask (also under `Bypass`).
 - **Config.** `network_access` (network for `workspace-write` turns),
   `env` / `env_scrub`, and `config_overrides` (extra `-c key=value`, e.g.
   `codex::NO_SKILLS`, `codex::NO_SUBAGENTS`).
@@ -205,7 +216,8 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   (empty included) or `tools = Some("")` (the shell stays on),
   `workspace-write` otherwise, `danger-full-access` under `Bypass`.
   Approvals reach `cx.permissions` under `Ask`; under `Deny` Codex never
-  asks. Images go to `turn/start` as `image` items (`data:` URLs) after the
+  asks. The host MCP server gets `tool_timeout_sec = 2147483` (24 days; the
+  default is 5 minutes), since a host tool may wait on a human. Images go to `turn/start` as `image` items (`data:` URLs) after the
   text, in marker order.
 
 ### Cursor
