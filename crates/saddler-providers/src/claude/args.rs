@@ -306,7 +306,7 @@ pub fn build(
 const HOST_MCP_TIMEOUT_MS: i32 = i32::MAX;
 
 /// The inline `--mcp-config` value: the host MCP over HTTP (with
-/// [`HOST_MCP_TIMEOUT_MS`]) and the extra servers (HTTP with headers, or
+/// `HOST_MCP_TIMEOUT_MS`) and the extra servers (HTTP with headers, or
 /// stdio). With `--strict-mcp-config` only these load. Empty when there are
 /// none.
 pub fn mcp_config_json(req: &TurnRequest) -> String {
