@@ -352,7 +352,13 @@ impl Harness<'_> {
             Err(ClientError::Failed(e)) => return Err(RoundError::Failed(e)),
             Ok(()) => {}
         }
-        terminal_error(st.label, &st.status, st.saw_completed).map_err(RoundError::Failed)?;
+        terminal_error(
+            st.label,
+            &st.status,
+            &st.incomplete_reason,
+            st.saw_completed,
+        )
+        .map_err(RoundError::Failed)?;
         if !think.is_empty() {
             emitter.emit(AgentEvent::Thinking {
                 text: think,
@@ -472,17 +478,17 @@ pub fn responses_fresh_input(u: Usage) -> i64 {
 /// A round only counts when the response reached a terminal success state.
 #[cfg(test)]
 pub fn terminal_response_error(status: &str, saw_completed: bool) -> Result<(), String> {
-    terminal_error(CompatibleApi::Responses.label(), status, saw_completed)
+    terminal_error(CompatibleApi::Responses.label(), status, "", saw_completed)
 }
 
-fn terminal_error(label: &str, status: &str, saw_completed: bool) -> Result<(), String> {
+fn terminal_error(
+    label: &str,
+    status: &str,
+    incomplete_reason: &str,
+    saw_completed: bool,
+) -> Result<(), String> {
     match status {
-        // simplify: Chat Completions only ends incomplete on `length`; a
-        // Responses `incomplete` can also be a content filter, which needs
-        // `incomplete_details.reason` read to tell apart.
-        "incomplete" => {
-            return Err("the model hit its output limit before finishing the reply".into());
-        }
+        "incomplete" => return Err(incomplete_error(incomplete_reason)),
         "failed" | "cancelled" | "canceled" => {
             return Err(format!("{label} status {status}"));
         }
@@ -492,6 +498,16 @@ fn terminal_error(label: &str, status: &str, saw_completed: bool) -> Result<(), 
         return Ok(());
     }
     Err(format!("{label}: stream ended before completion"))
+}
+
+/// The user-facing reason an `incomplete` reply stopped.
+fn incomplete_error(reason: &str) -> String {
+    match reason {
+        "max_output_tokens" => "the model hit its output limit before finishing the reply".into(),
+        "content_filter" => "the reply was blocked by the content filter".into(),
+        "" => "the reply stopped before it finished".into(),
+        r => format!("the reply stopped before it finished ({r})"),
+    }
 }
 
 /// Constrains the reply to `schema`: Responses `text.format`, Chat
@@ -544,6 +560,7 @@ struct RoundState {
     item_order: Vec<String>,
     anon: usize,
     status: String,
+    incomplete_reason: String,
     saw_completed: bool,
     fail: Option<String>,
     usage: Usage,
@@ -574,6 +591,9 @@ impl RoundState {
         }
         if !ev.status.is_empty() {
             self.status = ev.status.clone();
+        }
+        if !ev.incomplete_reason.is_empty() {
+            self.incomplete_reason = ev.incomplete_reason.clone();
         }
         if ev.r#type == "response.completed" {
             self.saw_completed = true;

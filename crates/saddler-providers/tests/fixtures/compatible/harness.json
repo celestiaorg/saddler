@@ -3000,12 +3000,12 @@
    "status": "canceled"
   },
   {
-   "err": "the model hit its output limit before finishing the reply",
+   "err": "the reply stopped before it finished",
    "sawCompleted": false,
    "status": "incomplete"
   },
   {
-   "err": "the model hit its output limit before finishing the reply",
+   "err": "the reply stopped before it finished",
    "sawCompleted": true,
    "status": "incomplete"
   },

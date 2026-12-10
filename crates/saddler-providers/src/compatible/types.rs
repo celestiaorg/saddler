@@ -162,6 +162,9 @@ pub struct Event {
     pub usage: Option<Usage>,
     /// The response status on completion (`completed`, `incomplete`, `failed`).
     pub status: String,
+    /// Why an `incomplete` response stopped (`max_output_tokens`,
+    /// `content_filter`); empty when the server did not say.
+    pub incomplete_reason: String,
     /// Why the response failed.
     pub error_message: String,
     /// The final text of a non-streamed response.

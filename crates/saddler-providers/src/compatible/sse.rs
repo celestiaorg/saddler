@@ -123,6 +123,7 @@ pub(crate) fn decode_event(payload: &str) -> Option<Event> {
     {
         ev.response_id = resp.id;
         ev.status = resp.status;
+        ev.incomplete_reason = resp.incomplete_reason;
         ev.usage = parse_usage(resp.usage.as_ref());
         if let Some(msg) = resp.error {
             ev.error_message = msg;
@@ -163,6 +164,7 @@ pub(crate) fn decode_event(payload: &str) -> Option<Event> {
 struct ResponseHead {
     id: String,
     status: String,
+    incomplete_reason: String,
     usage: Option<Value>,
     error: Option<String>,
     output: Vec<Value>,
@@ -173,6 +175,7 @@ fn decode_response_head(v: &Value) -> Result<ResponseHead, Mismatch> {
         return Ok(ResponseHead {
             id: String::new(),
             status: String::new(),
+            incomplete_reason: String::new(),
             usage: None,
             error: None,
             output: Vec::new(),
@@ -181,10 +184,20 @@ fn decode_response_head(v: &Value) -> Result<ResponseHead, Mismatch> {
     Ok(ResponseHead {
         id: str_field(obj, "id")?,
         status: str_field(obj, "status")?,
+        incomplete_reason: incomplete_reason(obj),
         usage: obj.get("usage").cloned(),
         error: error_field(obj)?,
         output: array_field(obj, "output")?.to_vec(),
     })
+}
+
+/// `incomplete_details.reason`; empty when absent or malformed.
+fn incomplete_reason(obj: &Map<String, Value>) -> String {
+    obj.get("incomplete_details")
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A `*struct{Message string}` field: `None` when absent or `null`.
@@ -204,6 +217,7 @@ struct Envelope {
     object: String,
     id: String,
     status: String,
+    incomplete_reason: String,
     error: Option<String>,
     usage: Option<Value>,
     output: Option<Value>,
@@ -243,6 +257,10 @@ impl Envelope {
             if let Some(v) = obj.get(key) {
                 *slot = Some(v.clone());
             }
+        }
+        let reason = incomplete_reason(obj);
+        if !reason.is_empty() {
+            self.incomplete_reason = reason;
         }
         Ok(())
     }
@@ -301,6 +319,7 @@ pub fn decode_response(body: &[u8]) -> Result<Vec<Event>, String> {
         r#type: term_type.into(),
         response_id: env.id,
         status: env.status,
+        incomplete_reason: env.incomplete_reason,
         usage: parse_usage(env.usage.as_ref()),
         ..Default::default()
     };

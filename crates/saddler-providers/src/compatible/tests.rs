@@ -387,8 +387,42 @@ async fn rejects_incomplete_response() {
             "arguments": r#"{"file_path":"x","content":"y"}"#}]});
     let (res, tools) = run_one((200, JSON, body.to_string()), &["Write"]).await;
     let err = res.unwrap_err();
-    assert!(err.message.contains("output limit"), "{err}");
+    assert_eq!(err.message, "the reply stopped before it finished");
     assert!(tools.called().is_empty());
+}
+
+/// `incomplete_details.reason` picks the message, streamed or not.
+#[tokio::test]
+async fn incomplete_reason_names_the_cause() {
+    let cases = [
+        (
+            "max_output_tokens",
+            "the model hit its output limit before finishing the reply",
+        ),
+        (
+            "content_filter",
+            "the reply was blocked by the content filter",
+        ),
+        (
+            "other_thing",
+            "the reply stopped before it finished (other_thing)",
+        ),
+    ];
+    for (reason, want) in cases {
+        let body = json!({"id": "r", "status": "incomplete", "output": [],
+            "incomplete_details": {"reason": reason}});
+        let (res, _) = run_one((200, JSON, body.to_string()), &[]).await;
+        assert_eq!(res.unwrap_err().message, want, "json {reason}");
+
+        let resp = json!({"id": "r", "status": "incomplete", "output": [],
+            "incomplete_details": {"reason": reason}});
+        let sse = format!(
+            "data: {}\n\n",
+            json!({"type": "response.incomplete", "response": resp})
+        );
+        let (res, _) = run_one((200, "text/event-stream", sse), &[]).await;
+        assert_eq!(res.unwrap_err().message, want, "sse {reason}");
+    }
 }
 
 #[tokio::test]

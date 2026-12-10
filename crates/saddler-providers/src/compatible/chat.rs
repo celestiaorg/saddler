@@ -188,20 +188,21 @@ impl ChatStream {
         let Some(reason) = self.finish_reason.take() else {
             return;
         };
-        let (r#type, status) = match reason.as_str() {
-            "length" => ("response.incomplete", "incomplete"),
+        let (r#type, status, why) = match reason.as_str() {
+            "length" => ("response.incomplete", "incomplete", "max_output_tokens"),
             "content_filter" => {
                 emit(error_event(
                     "the reply was blocked by the content filter".into(),
                 ));
                 return;
             }
-            _ => ("response.completed", "completed"),
+            _ => ("response.completed", "completed", ""),
         };
         emit(Event {
             r#type: r#type.into(),
             response_id: self.id.clone(),
             status: status.into(),
+            incomplete_reason: why.into(),
             usage: self.usage.take(),
             ..Default::default()
         });
