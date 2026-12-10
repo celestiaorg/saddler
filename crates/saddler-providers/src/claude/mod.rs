@@ -61,7 +61,7 @@ pub struct ClaudeConfig {
     /// Send [`TurnRequest::system_prompt`] as `--system-prompt`, replacing
     /// Claude Code's own coding-agent prompt, for apps that are not coding
     /// tools. Off: it is appended to Claude Code's prompt.
-    /// `append_system_prompt` and `turn_append_prompt` are appended either way.
+    /// `append_system_prompt` is appended either way.
     pub replace_system_prompt: bool,
 }
 

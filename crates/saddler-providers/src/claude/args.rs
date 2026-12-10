@@ -141,6 +141,12 @@ pub fn permission_args(mode: PermissionMode, host: Option<&HostMcp>) -> Vec<Stri
 
 /// Joins two prompt parts with a blank line, trimming both; either may be
 /// empty.
+/// The user message: the prompt, then the turn's context. The context stays
+/// out of the system prompt so Claude's prompt cache holds across turns.
+pub fn user_text(req: &TurnRequest) -> String {
+    req.with_turn_context(&req.prompt)
+}
+
 pub fn join_append_prompt(base: &str, extra: &str) -> String {
     let (base, extra) = (base.trim(), extra.trim());
     match (base.is_empty(), extra.is_empty()) {
@@ -191,7 +197,7 @@ pub fn build(
     } else {
         vec![
             "-p".into(),
-            req.prompt.clone(),
+            user_text(req),
             "--output-format".into(),
             "stream-json".into(),
             "--verbose".into(),
@@ -238,10 +244,7 @@ pub fn build(
     } else {
         req.system_prompt.as_str()
     };
-    let append = join_append_prompt(
-        &join_append_prompt(base, &req.append_system_prompt),
-        &req.turn_append_prompt,
-    );
+    let append = join_append_prompt(base, &req.append_system_prompt);
     if !append.is_empty() {
         args.extend(["--append-system-prompt".into(), append]);
     }
@@ -636,7 +639,8 @@ mod tests {
         };
         let args = super::build(&r, false, &[], true);
         assert!(has_pair(&args, "--system-prompt", "You write SQL."));
-        assert!(has_pair(&args, "--append-system-prompt", "Be brief.\n\nTab: orders."));
+        assert!(has_pair(&args, "--append-system-prompt", "Be brief."));
+        assert!(has_pair(&args, "-p", "go\n\nTab: orders."));
         let args = build(&r, false);
         assert!(!has_flag(&args, "--system-prompt"));
         let empty = TurnRequest {

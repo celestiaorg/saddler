@@ -592,9 +592,11 @@ its own turn plumbing ([Resume and fork](#resume-and-fork) shows the
 pieces it uses).
 
 Put per-turn context (the open tab, the editor's contents) in
-`turn_append_prompt`, not in `prompt`. It is sent with that turn only and is
-not stored in the user row, so transcript replays after a switch or fork, and
-history rebuilds, never resend old context.
+`turn_append_prompt`, not in `prompt`. Every provider sends it after the
+prompt on that turn's user message, so the system prompt (and the provider's
+prompt cache) stays the same across turns. It is not stored in the user row,
+so transcript replays after a switch or fork, and history rebuilds, never
+resend old context.
 
 ```rust
 use std::sync::Arc;

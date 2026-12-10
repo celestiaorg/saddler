@@ -337,7 +337,7 @@
       },
       "args": [
         "-p",
-        "go",
+        "go\n\nThe operator is looking at PR #3.",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -347,7 +347,7 @@
         "--thinking-display",
         "summarized",
         "--append-system-prompt",
-        "You are the orchestrator.\n\nName the chat.\n\nThe operator is looking at PR #3.",
+        "You are the orchestrator.\n\nName the chat.",
         "--disallowedTools",
         "AskUserQuestion,ReportFindings,Monitor,TaskStop,CronCreate,CronDelete,CronList,ScheduleWakeup",
         "--permission-mode",

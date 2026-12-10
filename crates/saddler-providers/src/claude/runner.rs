@@ -157,7 +157,7 @@ pub(crate) async fn run(
     if use_stream
         && !cancel.is_cancelled()
         && let Some(w) = stdin.as_mut()
-        && write_line(w, &user_message_line(&req.prompt, &req.images))
+        && write_line(w, &user_message_line(&args::user_text(&req), &req.images))
             .await
             .is_err()
     {

@@ -23,7 +23,9 @@ pub const MAX_HISTORY_BYTES: usize = 8 << 20;
 /// Codex's default AGENTS.md budget.
 pub const MAX_REPO_RULES_BYTES: u64 = 32 << 10;
 
-/// The environment, repo rules, then the turn's prompts.
+/// The environment, repo rules, then the system prompts. The turn's context
+/// goes on the user message instead (see [`harness_history`]), so the
+/// instructions, and the server's prompt cache, hold across turns.
 pub fn harness_instructions(req: &TurnRequest) -> String {
     let wt = req.cwd.to_string_lossy();
     join_system_parts(&[
@@ -31,7 +33,6 @@ pub fn harness_instructions(req: &TurnRequest) -> String {
         &repo_rules(&wt),
         &req.system_prompt,
         &req.append_system_prompt,
-        &req.turn_append_prompt,
     ])
 }
 
@@ -102,7 +103,7 @@ pub fn join_system_parts(parts: &[&str]) -> String {
 /// The Responses input for this turn: the transcript after
 /// `history_after_id`, without unfinished rows or the current user row
 /// (`user_message_id`), then the prompt. Stored images resolve under
-/// `data_root`.
+/// `data_root`. The turn's context follows the prompt on the user message.
 pub fn harness_history(
     msgs: &[Message],
     req: &TurnRequest,
@@ -128,7 +129,10 @@ pub fn harness_history(
         }
         out.extend(items_from_message(m, &mut call_ids, data_root));
     }
-    out.push(current_user_item(&req.prompt, &req.images));
+    out.push(current_user_item(
+        &req.with_turn_context(&req.prompt),
+        &req.images,
+    ));
     cap_history(out)
 }
 

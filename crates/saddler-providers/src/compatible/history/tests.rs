@@ -21,14 +21,21 @@ fn encoded(items: &[InputItem]) -> String {
 }
 
 #[test]
-fn instructions_join_the_turn_prompts() {
+fn turn_context_rides_the_user_message() {
     assert_eq!(harness_instructions(&TurnRequest::default()), "");
-    let got = harness_instructions(&TurnRequest {
+    let req = TurnRequest {
         system_prompt: "role identity".into(),
+        prompt: "why is it slow?".into(),
         turn_append_prompt: "on the billing PR".into(),
         ..Default::default()
-    });
-    assert_eq!(got, "role identity\n\non the billing PR");
+    };
+    assert_eq!(harness_instructions(&req), "role identity");
+    let items = serde_json::to_value(harness_history(&[], &req, None)).unwrap();
+    let last = items.as_array().unwrap().last().unwrap().to_string();
+    assert!(
+        last.contains("why is it slow?\\n\\non the billing PR"),
+        "{last}"
+    );
 }
 
 #[test]

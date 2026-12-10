@@ -37,9 +37,10 @@ pub struct TurnRequest {
     /// Extra overlay concatenated after `system_prompt`.
     pub append_system_prompt: String,
     /// Per-turn context (the open tab, the editor's contents): sent with this
-    /// turn only. Claude gets it in the system prompt, other providers after
-    /// the user message. It is not part of the stored user row, so
-    /// transcript replays and history rebuilds never resend it.
+    /// turn only, after the prompt on the user message (every provider), so
+    /// the system prompt and the prompt cache stay stable. It is not part of
+    /// the stored user row, so transcript replays and history rebuilds never
+    /// resend it.
     pub turn_append_prompt: String,
     /// Re-attach the system prompt and append notes in the user message even
     /// when resuming. See [`standing_in_user_prompt`].
@@ -121,6 +122,16 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    /// `prompt`, then `turn_append_prompt` after a blank line: the user
+    /// message for providers that send the turn's context with it. The prompt
+    /// is kept as given.
+    pub fn with_turn_context(&self, prompt: &str) -> String {
+        match self.turn_append_prompt.trim() {
+            "" => prompt.to_owned(),
+            ctx => format!("{}\n\n{ctx}", prompt.trim_end()),
+        }
+    }
+
     /// The prompt for the session the provider actually opened: `prompt`,
     /// or `resume_fallback_prompt` when a resume was asked for (`resumed`
     /// false with `resume_session` set) and the fallback is non-empty.

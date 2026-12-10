@@ -2268,7 +2268,7 @@
   },
   {
    "append": "",
-   "out": "role identity\n\non the billing PR",
+   "out": "role identity",
    "system": "role identity",
    "turn": "on the billing PR"
   },
@@ -2286,7 +2286,7 @@
   },
   {
    "append": "b",
-   "out": "a\n\nb\n\nc",
+   "out": "a\n\nb",
    "system": "a",
    "turn": "c"
   }
