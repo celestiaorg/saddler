@@ -31,7 +31,7 @@ need), or on the individual crates:
 
 ```toml
 [dependencies]
-saddler = { version = "0.2", default-features = false, features = ["claude", "codex", "sqlite"] }
+saddler = { version = "0.3", default-features = false, features = ["claude", "codex", "sqlite"] }
 ```
 
 ## Examples
@@ -971,7 +971,7 @@ Then run the conformance suite from your tests on a fresh, empty store:
 
 ```toml
 [dev-dependencies]
-saddler = { version = "0.2", default-features = false, features = ["conformance"] }
+saddler = { version = "0.3", default-features = false, features = ["conformance"] }
 ```
 
 ```rust
