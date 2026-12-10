@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "examples/*"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -13,12 +13,12 @@ keywords = ["agent", "llm", "claude", "codex", "mcp"]
 categories = ["api-bindings", "asynchronous"]
 
 [workspace.dependencies]
-saddler = { path = "crates/saddler", version = "0.2.1" }
-saddler-core = { path = "crates/saddler-core", version = "0.2.1" }
-saddler-providers = { path = "crates/saddler-providers", version = "0.2.1" }
-saddler-mcp = { path = "crates/saddler-mcp", version = "0.2.1" }
-saddler-store = { path = "crates/saddler-store", version = "0.2.1" }
-saddler-session = { path = "crates/saddler-session", version = "0.2.1" }
+saddler = { path = "crates/saddler", version = "0.2.2" }
+saddler-core = { path = "crates/saddler-core", version = "0.2.2" }
+saddler-providers = { path = "crates/saddler-providers", version = "0.2.2" }
+saddler-mcp = { path = "crates/saddler-mcp", version = "0.2.2" }
+saddler-store = { path = "crates/saddler-store", version = "0.2.2" }
+saddler-session = { path = "crates/saddler-session", version = "0.2.2" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
