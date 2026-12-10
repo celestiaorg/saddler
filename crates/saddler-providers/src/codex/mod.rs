@@ -104,7 +104,8 @@ const CAPS: ProviderCaps = ProviderCaps {
     tool_transport: ToolTransport::Mcp,
     native_fork: false,
     images: true,
-    can_disable_tools: true,
+    // The shell stays on; `tools = Some("")` only makes the sandbox read-only.
+    can_disable_tools: false,
     max_turns: false,
     partials: true,
     user_mcp: McpTransports {

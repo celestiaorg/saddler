@@ -97,7 +97,7 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   - Claude passes the list through as `--allowedTools`, and denies the edit
     builtins (when the list omits them) plus a fixed set of unsafe builtins.
   - Codex gets the host entries as `enabled_tools`, and runs in a read-only
-    sandbox when the list has no `Edit`/`Write`/`NotebookEdit`.
+    sandbox when the list (empty included) has no `Edit`/`Write`/`NotebookEdit`.
   - Cursor has no per-run allowlist. A list without Edit/Write/NotebookEdit
     runs Cursor's plan mode; the MCP server still enforces the host tools.
   - ACP pre-approves matching permission requests, rejects edits on a
@@ -129,7 +129,7 @@ Capabilities at a glance (`ProviderCaps`):
 | `tool_transport` | `Mcp` | `Mcp` | `Mcp` | `Mcp` | `InProcess` |
 | `native_fork` | yes | no | no | no | no |
 | `images` | yes | yes | yes | yes | yes |
-| `can_disable_tools` | yes | yes | no | no | yes |
+| `can_disable_tools` | yes | no | no | no | yes |
 | `max_turns` | yes | no | no | no | yes |
 | `partials` | yes | yes | yes | yes | yes |
 | `user_mcp` (extra servers) | http, stdio | http, stdio | http, stdio | http, stdio | none |
@@ -201,7 +201,8 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   `env` / `env_scrub`, and `config_overrides` (extra `-c key=value`, e.g.
   `codex::NO_SKILLS`, `codex::NO_SUBAGENTS`).
 - **Quirks.** One `codex app-server` per turn. `system_prompt` becomes
-  developer instructions. Sandbox: read-only for a read-only allowlist,
+  developer instructions. Sandbox: read-only for a read-only allowlist
+  (empty included) or `tools = Some("")` (the shell stays on),
   `workspace-write` otherwise, `danger-full-access` under `Bypass`.
   Approvals reach `cx.permissions` under `Ask`; under `Deny` Codex never
   asks. Images go to `turn/start` as `image` items (`data:` URLs) after the

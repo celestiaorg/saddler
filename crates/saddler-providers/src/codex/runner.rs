@@ -14,14 +14,15 @@
 //! | `ephemeral` | `ephemeral` thread (not persisted) |
 //! | steers | `turn/steer` (30 s each) |
 //! | cancel | `turn/interrupt` + process-group kill |
-//! | read-only allowlist | `read-only` sandbox with network (`gh pr view`) |
+//! | read-only allowlist, `tools = Some("")` | `read-only` sandbox with network (`gh pr view`) |
 //! | `PermissionMode::Bypass` | `danger-full-access`, approvals `never` |
 //!
 //! ## Allowlist translation
 //!
 //! Codex has no per-tool allowlist. The app's Claude-syntax list is read
-//! for one bit: a non-empty list without `Edit`, `Write` or `NotebookEdit`
-//! runs in the read-only sandbox; anything else gets `workspace-write` (or
+//! for one bit: a list (empty included) without `Edit`, `Write` or
+//! `NotebookEdit` runs in the read-only sandbox, as does `tools = Some("")`
+//! (Codex's shell cannot be turned off); anything else gets `workspace-write` (or
 //! `danger-full-access` under bypass). Rule syntax (`Bash(git diff:*)`) is
 //! ignored and sandbox exceptions reach the human as approval requests. The
 //! host server's `mcp__<host>__<tool>` entries become its `enabled_tools`
@@ -621,11 +622,11 @@ pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
     out
 }
 
-/// The thread sandbox and turn policy. A read-only allowlist still gets
-/// network so `gh pr view` / `gh pr diff` work. Bypass on a writable turn is
-/// `danger-full-access`.
+/// The thread sandbox and turn policy. A read-only allowlist or
+/// `tools = Some("")` still gets network so `gh pr view` / `gh pr diff` work.
+/// Bypass on a writable turn is `danger-full-access`.
 pub fn sandbox_for(req: &TurnRequest, network: bool) -> (&'static str, SandboxPolicy) {
-    if read_only_allowlist(req.allowed_tools.as_deref()) {
+    if req.tools.as_deref() == Some("") || read_only_allowlist(req.allowed_tools.as_deref()) {
         return (
             "read-only",
             SandboxPolicy {
@@ -652,13 +653,12 @@ pub fn sandbox_for(req: &TurnRequest, network: bool) -> (&'static str, SandboxPo
     )
 }
 
-/// A non-empty allowlist without edit tools.
+/// An allowlist (empty included) without edit tools.
 fn read_only_allowlist(allowed: Option<&[String]>) -> bool {
-    let allowed = allowed.unwrap_or_default();
-    !allowed.is_empty()
-        && !allowed
-            .iter()
+    allowed.is_some_and(|a| {
+        !a.iter()
             .any(|t| matches!(t.as_str(), "Edit" | "Write" | "NotebookEdit"))
+    })
 }
 
 /// Lifts the workspace-write sandbox's network block.
@@ -885,6 +885,18 @@ mod tests {
             serde_json::to_string(&p).unwrap(),
             r#"{"type":"readOnly","networkAccess":true}"#
         );
+        let (s, p) = sandbox_for(&coder(&[]), false);
+        assert_eq!((s, p.typ.as_str()), ("read-only", "readOnly"));
+        let no_tools = TurnRequest {
+            tools: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(sandbox_for(&no_tools, false).0, "read-only");
+        let no_tools_edit = TurnRequest {
+            tools: Some(String::new()),
+            ..coder(&["Edit"])
+        };
+        assert_eq!(sandbox_for(&no_tools_edit, false).0, "read-only");
     }
 
     #[test]
@@ -906,6 +918,12 @@ mod tests {
         };
         let (s, p) = sandbox_for(&read_only, false);
         assert_eq!((s, p.network_access), ("read-only", true));
+        let none = TurnRequest {
+            allowed_tools: Some(Vec::new()),
+            permission_mode: PermissionMode::Bypass,
+            ..Default::default()
+        };
+        assert_eq!(sandbox_for(&none, false).0, "read-only");
     }
 
     #[test]

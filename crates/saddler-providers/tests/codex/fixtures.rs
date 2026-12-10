@@ -61,6 +61,7 @@ struct Spec {
     turn_append_prompt: String,
     refresh_standing: bool,
     allowed_tools: Option<Vec<String>>,
+    tools: Option<String>,
     permission_mode: PermissionMode,
     host_mcp: Option<Host>,
     mcp_servers: Option<Vec<Mcp>>,
@@ -78,6 +79,7 @@ impl Spec {
             turn_append_prompt: self.turn_append_prompt.clone(),
             refresh_standing: self.refresh_standing,
             allowed_tools: self.allowed_tools.clone(),
+            tools: self.tools.clone(),
             permission_mode: self.permission_mode,
             host_mcp: self.host_mcp.as_ref().map(|h| HostMcp {
                 name: h.name.clone(),
