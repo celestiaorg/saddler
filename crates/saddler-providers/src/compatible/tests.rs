@@ -116,7 +116,7 @@ impl ToolHost for FakeTools {
             return ToolOutcome {
                 text: format!("unknown tool: {name}"),
                 is_error: true,
-                halt: false,
+                ..Default::default()
             };
         }
         (self.call)(name.into(), args.into(), meta).await
@@ -312,6 +312,7 @@ async fn halting_tool_ends_the_turn() {
                 text: "The question is shown to the user.".into(),
                 is_error: false,
                 halt: true,
+                ..Default::default()
             }
         })
     });

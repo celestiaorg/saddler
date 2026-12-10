@@ -475,6 +475,9 @@ pub struct ToolCallMeta {
 pub struct ToolOutcome {
     /// The output the model sees.
     pub text: String,
+    /// Images the model sees after `text`. The MCP server sends them as
+    /// image content; the compatible provider drops them.
+    pub images: Vec<ToolImage>,
     /// Report the call as failed (the model sees an error result).
     pub is_error: bool,
     /// The tool ends the turn after this call (e.g. a question for the
@@ -483,6 +486,15 @@ pub struct ToolOutcome {
     /// it on its `Registration::halted` token (`saddler_mcp`) and the app
     /// cancels the turn, treating the `Canceled` error as a halt.
     pub halt: bool,
+}
+
+/// An image in a [`ToolOutcome`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolImage {
+    /// The MIME type, e.g. `image/png`.
+    pub mime: String,
+    /// The image bytes as standard base64 (no `data:` prefix).
+    pub data: String,
 }
 
 #[cfg(test)]

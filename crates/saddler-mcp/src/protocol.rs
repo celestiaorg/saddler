@@ -172,11 +172,18 @@ pub(crate) struct ToolEntry {
     pub input_schema: String,
 }
 
+/// One block of a tools/call result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TextContent {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub text: String,
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(crate) enum Content {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 
 /// A tools/call result. A tool-level failure is `is_error` plus a text
@@ -184,17 +191,14 @@ pub(crate) struct TextContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CallToolResult {
-    pub content: Vec<TextContent>,
+    pub content: Vec<Content>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
 }
 
 pub(crate) fn tool_text(s: impl Into<String>) -> CallToolResult {
     CallToolResult {
-        content: vec![TextContent {
-            kind: "text".into(),
-            text: s.into(),
-        }],
+        content: vec![Content::Text { text: s.into() }],
         is_error: false,
     }
 }

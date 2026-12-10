@@ -371,7 +371,7 @@ async fn run_matches_go_wire_and_events() {
                     ToolOutcome {
                         text: "path is required".into(),
                         is_error: true,
-                        halt: false,
+                        ..Default::default()
                     }
                 } else {
                     ok("ok")

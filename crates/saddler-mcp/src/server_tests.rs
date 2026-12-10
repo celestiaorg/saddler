@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use saddler_core::ToolOutcome;
+use saddler_core::{ToolImage, ToolOutcome};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -11,10 +11,13 @@ use super::*;
 
 const NAME: &str = "app";
 
-/// Records every call; `done` halts the turn, or errors without a summary.
+/// Records every call; `done` halts the turn, or errors without a summary;
+/// `list_skills` returns an image too; arguments with `wait` wait for
+/// `release`.
 #[derive(Default)]
 struct Tools {
     calls: Mutex<Vec<(String, String, String)>>,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -45,9 +48,21 @@ impl ToolHost for Tools {
             .lock()
             .unwrap()
             .push((name.into(), args.into(), meta.call_id));
+        if args.contains("wait") {
+            self.release.notified().await;
+        }
         let is_error = name == "done" && !args.contains("summary");
+        let images = if name == "mcp__app__list_skills" {
+            vec![ToolImage {
+                mime: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            }]
+        } else {
+            Vec::new()
+        };
         ToolOutcome {
             text: format!("ran {name}"),
+            images,
             is_error,
             halt: name == "done",
         }
@@ -126,7 +141,10 @@ async fn call(t: &Turn, name: &str, args: Value) -> CallToolResult {
 
 fn text(r: &CallToolResult) -> &str {
     assert_eq!(r.content.len(), 1, "one content block");
-    &r.content[0].text
+    match &r.content[0] {
+        Content::Text { text } => text,
+        other => panic!("not text: {other:?}"),
+    }
 }
 
 async fn list(t: &Turn) -> Vec<ToolEntry> {
@@ -181,7 +199,14 @@ async fn call_reaches_the_host() {
     };
     assert_eq!((text(&res), res.is_error), ("ran list_findings", false));
     let res = call(&t, "list_skills", json!({})).await;
-    assert_eq!(text(&res), "ran mcp__app__list_skills", "host name kept");
+    assert_eq!(
+        serde_json::to_value(&res).unwrap(),
+        json!({"content": [
+            {"type": "text", "text": "ran mcp__app__list_skills"},
+            {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+        ]}),
+        "host name kept, images after the text"
+    );
     let res = call(&t, "done", json!({})).await;
     assert!(res.is_error, "host error outcome is a tool error");
     let calls = tools.calls.lock().unwrap();
@@ -683,6 +708,115 @@ async fn client_disconnect_cancels_permission_wait() {
     tokio::time::timeout(Duration::from_secs(2), released.notified())
         .await
         .expect("a dead client releases the permission waiter");
+    s.close().await.unwrap();
+}
+
+async fn read_until(conn: &mut tokio::net::TcpStream, got: &mut String, want: &str) {
+    let mut buf = [0u8; 4096];
+    while !got.contains(want) {
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed before {want:?}: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+}
+
+fn post(path: &str, accept: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A call that outlives [`KEEPALIVE`] streams progress to a client that reads
+/// event streams, then its result; the client leaving still cancels the wait.
+#[tokio::test(start_paused = true)]
+async fn a_long_call_streams_keepalives_then_its_result() {
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(tokio::sync::Notify::new());
+    let (answer2, released2) = (answer.clone(), released.clone());
+    let asker = Arc::new(Asker {
+        on_ask: Some(Box::new(move |_| {
+            let (answer, released) = (answer2.clone(), released2.clone());
+            Box::pin(async move {
+                let _guard = OnDrop(released);
+                answer.notified().await;
+                Ok(PermissionDecision {
+                    allow: true,
+                    ..Default::default()
+                })
+            })
+        })),
+        ..Default::default()
+    });
+    let s = Server::new();
+    s.start().await.unwrap();
+    let (mcp, _reg) = s.register(NAME, Arc::new(Tools::default()), None, Some(asker));
+    let path = mcp.url.split_once(&s.port().to_string()).unwrap().1;
+    let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": PROMPT_TOOL_NAME,
+        "arguments": {"tool_name": "Bash", "input": {}},
+        "_meta": {"progressToken": "p1"},
+    }})
+    .to_string();
+    let req = post(path, "application/json, text/event-stream", &body);
+    let connect = || tokio::net::TcpStream::connect(("127.0.0.1", s.port()));
+    let mut conn = connect().await.unwrap();
+    conn.write_all(req.as_bytes()).await.unwrap();
+    let mut got = String::new();
+    read_until(&mut conn, &mut got, r#""progress":3"#).await;
+    assert!(got.contains("content-type: text/event-stream"), "{got}");
+    assert!(got.contains(r#""progressToken":"p1""#), "{got}");
+    answer.notify_one();
+    read_until(&mut conn, &mut got, r#"\"behavior\":\"allow\""#).await;
+    assert!(got.contains(r#"event: message"#), "{got}");
+    assert!(got.contains(r#""id":7"#), "{got}");
+    drop(conn);
+
+    let mut conn = connect().await.unwrap();
+    conn.write_all(req.as_bytes()).await.unwrap();
+    read_until(&mut conn, &mut String::new(), r#""progress":1"#).await;
+    drop(conn);
+    released.notified().await;
+    s.close().await.unwrap();
+}
+
+/// Without a progress token the keepalive is an SSE comment; a halting
+/// call's stream still fires `halted`; without `text/event-stream` the
+/// client waits for plain JSON.
+#[tokio::test(start_paused = true)]
+async fn keepalive_comments_and_plain_json_without_event_stream() {
+    let s = Server::new();
+    s.start().await.unwrap();
+    let tools = Arc::new(Tools::default());
+    let (mcp, reg) = s.register(NAME, tools.clone(), None, None);
+    let path = mcp.url.split_once(&s.port().to_string()).unwrap().1;
+    let connect = || tokio::net::TcpStream::connect(("127.0.0.1", s.port()));
+
+    let body = call_envelope("done", json!({"summary": "ok", "wait": true}));
+    let mut conn = connect().await.unwrap();
+    conn.write_all(post(path, "text/event-stream", &body).as_bytes())
+        .await
+        .unwrap();
+    let mut got = String::new();
+    read_until(&mut conn, &mut got, ": keepalive\n\n").await;
+    assert!(!reg.halted().is_cancelled());
+    tools.release.notify_one();
+    read_until(&mut conn, &mut got, "ran done").await;
+    tokio::time::timeout(Duration::from_secs(2), reg.halted().cancelled())
+        .await
+        .expect("a halting call's stream fires halted");
+
+    let body = call_envelope("list_findings", json!({"wait": true}));
+    let mut conn = connect().await.unwrap();
+    conn.write_all(post(path, "application/json", &body).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(KEEPALIVE * 5).await;
+    tools.release.notify_one();
+    let mut got = String::new();
+    read_until(&mut conn, &mut got, "ran list_findings").await;
+    assert!(got.contains("content-type: application/json"), "{got}");
+    assert!(!got.contains("keepalive"), "{got}");
     s.close().await.unwrap();
 }
 
