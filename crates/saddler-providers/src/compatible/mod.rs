@@ -2,9 +2,14 @@
 //! `/v1/chat/completions` ([`CompatibleApi`]): saddler runs the agent loop,
 //! the app's tools run in-process through `TurnContext::tools`, and history
 //! is rebuilt from `TurnContext::history` every turn.
+//!
+//! [`CompatibleHarness::with_chatgpt`] switches to the ChatGPT Codex route
+//! (`{base_url}/responses`, stateless streaming, per-request OAuth from an
+//! [`Authorize`]); the app owns sign-in and the account.
 
 mod catalog;
 mod chat;
+mod chatgpt;
 mod client;
 mod config;
 mod flags;
@@ -14,6 +19,7 @@ mod sse;
 mod types;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -25,7 +31,7 @@ use saddler_core::{
 
 #[cfg(test)]
 use catalog::compatible_catalog_models;
-pub use client::{Client, ClientError};
+pub use client::{Authorize, Client, ClientError};
 pub use config::{
     CompatibleApi, CompatibleError, CompatibleFlagDim, CompatibleFlagOption, CompatibleModel,
     CompatibleProvider, compatible_flag_preset, normalize_compatible_provider,
@@ -64,6 +70,11 @@ const HARNESS_CAPS: ProviderCaps = ProviderCaps {
 pub struct CompatibleConfig {
     /// The endpoint.
     pub provider: CompatibleProvider,
+    /// Leaves out the built-in environment block (working directory,
+    /// platform, date) and the cwd's `AGENTS.md`/`CLAUDE.md`, for apps whose
+    /// `system_prompt` or `append_system_prompt` describes the environment
+    /// instead. Off by default.
+    pub omit_environment: bool,
 }
 
 /// One endpoint, registered under its own slug. Rebuild it to change the
@@ -74,6 +85,7 @@ pub struct CompatibleHarness {
     http: reqwest::Client,
     /// The last good `/v1/models` list, used when the config lists none.
     listed: Mutex<Vec<CompatibleModel>>,
+    chatgpt: Option<Arc<dyn Authorize>>,
 }
 
 impl CompatibleHarness {
@@ -90,6 +102,7 @@ impl CompatibleHarness {
             http: client::default_http(),
             cfg,
             listed: Mutex::default(),
+            chatgpt: None,
         }
     }
 
@@ -100,13 +113,32 @@ impl CompatibleHarness {
         self
     }
 
+    /// Speaks the ChatGPT Codex route: `POST {base_url}/responses` with
+    /// the stateless streaming body (`store: false`, encrypted reasoning
+    /// requested and replayed between tool rounds), whatever
+    /// [`CompatibleProvider::api`] says. `auth` runs before every request,
+    /// so it can refresh tokens and pin the account for the whole turn.
+    #[must_use]
+    pub fn with_chatgpt(mut self, auth: Arc<dyn Authorize>) -> Self {
+        self.chatgpt = Some(auth);
+        self
+    }
+
     /// The endpoint config.
     pub fn config(&self) -> &CompatibleProvider {
         &self.cfg.provider
     }
 
     fn client(&self) -> Client {
-        Client::new(&self.cfg.provider).with_http(self.http.clone())
+        self.client_for(&self.cfg.provider)
+    }
+
+    fn client_for(&self, p: &CompatibleProvider) -> Client {
+        let c = Client::new(p).with_http(self.http.clone());
+        match &self.chatgpt {
+            Some(auth) => c.with_chatgpt(Arc::clone(auth)),
+            None => c,
+        }
     }
 
     /// The config with its models, or the last server list when it has
@@ -172,7 +204,7 @@ impl Provider for CompatibleHarness {
                 return st;
             }
         };
-        let c = Client::new(&np).with_http(self.http.clone());
+        let c = self.client_for(&np);
         let check = async {
             let models = self.fetch_models(&c).await?;
             st.model_count = i64::try_from(models.len()).unwrap_or(0);
@@ -221,6 +253,7 @@ impl Provider for CompatibleHarness {
             provider: &self.effective(),
             client: &self.client(),
             data_root: cx.history.as_ref().and_then(|h| h.image_root()),
+            omit_environment: self.cfg.omit_environment,
         }
         .run(req, cx)
         .await

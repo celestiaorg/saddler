@@ -3,6 +3,7 @@
 //! `GET {api_root}/models`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -10,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::catalog::parse_models;
 use super::chat::{ChatStream, decode_chat_completion};
+use super::chatgpt::chatgpt_body;
 use super::config::{CompatibleApi, CompatibleModel, CompatibleProvider};
 use super::sse::{SseParser, decode_event, decode_response};
 use super::types::{Event, Request, user_text};
@@ -29,6 +31,16 @@ pub enum ClientError {
     /// transport error).
     #[error("{0}")]
     Failed(String),
+}
+
+/// Adds credentials to every request, so rotating OAuth tokens are read per
+/// request instead of frozen into a turn. An error fails the request with
+/// its message.
+#[async_trait::async_trait]
+pub trait Authorize: Send + Sync {
+    /// Sets the request's auth headers. Runs after the API key and extra
+    /// headers, so it may override them.
+    async fn authorize(&self, headers: &mut HeaderMap) -> Result<(), String>;
 }
 
 /// A reqwest client that never panics: platforms without a CA store fall
@@ -57,6 +69,10 @@ pub struct Client {
     /// The wire API turns use.
     pub api: CompatibleApi,
     http: reqwest::Client,
+    /// The ChatGPT Codex route: `{base_url}/responses`, the stateless
+    /// streaming body, and `authorize` on every request.
+    pub(crate) chatgpt: bool,
+    authorize: Option<Arc<dyn Authorize>>,
 }
 
 impl Client {
@@ -68,7 +84,19 @@ impl Client {
             extra_headers: p.extra_headers.clone(),
             api: p.api,
             http: default_http(),
+            chatgpt: false,
+            authorize: None,
         }
+    }
+
+    /// Speaks the ChatGPT Codex route (Responses only), authorizing each
+    /// request with `auth`.
+    #[must_use]
+    pub(crate) fn with_chatgpt(mut self, auth: Arc<dyn Authorize>) -> Self {
+        self.chatgpt = true;
+        self.api = CompatibleApi::Responses;
+        self.authorize = Some(auth);
+        self
     }
 
     /// Uses `http` for every request (tests, shared pools).
@@ -78,8 +106,12 @@ impl Client {
         self
     }
 
-    /// The turn URL of the selected API.
+    /// The turn URL of the selected API; `{base_url}/responses` on the
+    /// ChatGPT route.
     pub fn endpoint(&self) -> String {
+        if self.chatgpt {
+            return format!("{}/responses", self.base_url.trim().trim_end_matches('/'));
+        }
         self.url(self.api.path())
     }
 
@@ -134,9 +166,14 @@ impl Client {
         body: String,
         emit: &mut (dyn FnMut(Event) + Send),
     ) -> Result<(), String> {
+        let body = if self.chatgpt {
+            chatgpt_body(&body)?
+        } else {
+            body
+        };
         let url = self.endpoint();
         let label = self.api.label();
-        let mut headers = self.headers()?;
+        let mut headers = self.headers().await?;
         headers.insert(
             reqwest::header::ACCEPT,
             HeaderValue::from_static("text/event-stream"),
@@ -248,7 +285,7 @@ impl Client {
         let mut resp = self
             .http
             .post(&url)
-            .headers(self.headers()?)
+            .headers(self.headers().await?)
             .timeout(PING_TIMEOUT)
             .body(body)
             .send()
@@ -319,7 +356,7 @@ impl Client {
         let mut resp = self
             .http
             .get(&url)
-            .headers(self.headers()?)
+            .headers(self.headers().await?)
             .timeout(PING_TIMEOUT)
             .send()
             .await
@@ -339,8 +376,9 @@ impl Client {
         parse_models(&raw)
     }
 
-    /// Content type, bearer key, then extra headers (which may override).
-    fn headers(&self) -> Result<HeaderMap, String> {
+    /// Content type, bearer key, extra headers (which may override), then
+    /// the authorizer.
+    async fn headers(&self) -> Result<HeaderMap, String> {
         let mut h = HeaderMap::new();
         h.insert(
             reqwest::header::CONTENT_TYPE,
@@ -361,6 +399,9 @@ impl Client {
             let value = HeaderValue::from_str(v)
                 .map_err(|_| format!("net/http: invalid header field value for {k:?}"))?;
             h.insert(name, value);
+        }
+        if let Some(auth) = &self.authorize {
+            auth.authorize(&mut h).await?;
         }
         Ok(h)
     }

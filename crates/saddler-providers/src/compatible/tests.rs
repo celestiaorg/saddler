@@ -39,7 +39,10 @@ pub(crate) fn test_config(base: &str) -> Config {
 }
 
 pub(crate) fn harness(cfg: Config) -> CompatibleHarness {
-    CompatibleHarness::new(CompatibleConfig { provider: cfg })
+    CompatibleHarness::new(CompatibleConfig {
+        provider: cfg,
+        ..Default::default()
+    })
 }
 
 type CallFuture = Pin<Box<dyn Future<Output = ToolOutcome> + Send>>;
@@ -240,6 +243,74 @@ async fn tool_then_text() {
             r#"{"file_path":"hello.txt","content":"hi"}"#.to_owned()
         )]
     );
+}
+
+/// Sets fixed OAuth headers and counts calls.
+struct Fixed(AtomicUsize);
+
+#[async_trait::async_trait]
+impl Authorize for Fixed {
+    async fn authorize(&self, h: &mut reqwest::header::HeaderMap) -> Result<(), String> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        h.insert(
+            "Authorization",
+            format!("Bearer oauth-{n}").parse().unwrap(),
+        );
+        h.insert("ChatGPT-Account-Id", "acct".parse().unwrap());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn chatgpt_route_authorizes_each_request_and_replays_output() {
+    let (base, seen) = serve(|n, req| {
+        if n == 0 {
+            return (200, SSE, sse(&[
+                r#"{"type":"response.output_item.done","item":{"id":"fc_read","type":"function_call","call_id":"call_read","name":"Read","arguments":"{}"}}"#,
+                r#"{"type":"response.completed","response":{"id":"resp_one","status":"completed","output":[{"id":"rs_one","type":"reasoning","summary":[],"encrypted_content":"sealed"},{"id":"fc_read","type":"function_call","call_id":"call_read","name":"Read","arguments":"{}"}]}}"#,
+            ]));
+        }
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(
+            json!(body["input"].as_array().unwrap()[1..]),
+            json!([
+                {"id": "rs_one", "type": "reasoning", "summary": [], "encrypted_content": "sealed"},
+                {"id": "fc_read", "type": "function_call", "call_id": "call_read", "name": "Read", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_read", "output": "file text"},
+            ])
+        );
+        (200, SSE, sse(&[
+            r#"{"type":"response.output_text.delta","delta":"done"}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_two","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}"#,
+        ]))
+    })
+    .await;
+    let mut cfg = test_config(&format!("{base}/backend-api/codex"));
+    cfg.api = CompatibleApi::ChatCompletions;
+    let auth = Arc::new(Fixed(AtomicUsize::new(0)));
+    let p = harness(cfg).with_chatgpt(auth.clone());
+    let req = TurnRequest {
+        model: "gpt-5".into(),
+        prompt: "read it".into(),
+        ..Default::default()
+    };
+    let (cx, _, _) = context(Some(FakeTools::answering(&["Read"], "file text")));
+    let res = p.run_turn(req, cx).await.unwrap();
+    assert_eq!(res.text, "done");
+    assert_eq!(auth.0.load(Ordering::SeqCst), 2);
+    let seen = seen.lock().clone();
+    assert_eq!(seen.len(), 2);
+    for (n, s) in seen.iter().enumerate() {
+        assert_eq!(s.path, "/backend-api/codex/responses");
+        assert_eq!(s.header("Authorization"), format!("Bearer oauth-{n}"));
+        assert_eq!(s.header("ChatGPT-Account-Id"), "acct");
+        let body: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(body["input"][0]["role"], "user");
+    }
 }
 
 #[tokio::test]

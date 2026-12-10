@@ -158,7 +158,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("the server lists no chat model; set SADDLER_MODEL")?;
     }
     println!("model: {model} over {}", api.path());
-    let provider = CompatibleHarness::new(CompatibleConfig { provider: endpoint });
+    let provider = CompatibleHarness::new(CompatibleConfig {
+        provider: endpoint,
+        ..Default::default()
+    });
 
     let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
     let session = store
