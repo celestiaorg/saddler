@@ -14,9 +14,10 @@
 //!   (the read-only guard, which `bypassPermissions` cannot override);
 //! - [`ALWAYS_DENIED`] whenever builtins are visible, even with no
 //!   allowlist: `AskUserQuestion` (headless `-p` cannot collect answers),
-//!   `ReportFindings` (it reports to Claude Code's own UI) and the
+//!   `ReportFindings` (it reports to Claude Code's own UI), the
 //!   background/scheduling builtins (the runner closes stdin at the result
-//!   and also sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`);
+//!   and also sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`) and
+//!   [`CLOUD_BUILTINS`] (Claude Code's own app and cloud features);
 //! - the app's [`crate::claude::ClaudeConfig::deny_builtins`], e.g.
 //!   [`SKILL_BUILTIN`], [`SUBAGENT_BUILTINS`] and [`TODO_BUILTINS`] when the
 //!   app serves skills, delegation or todos itself.
@@ -39,8 +40,14 @@ pub const EDIT_BUILTINS: [&str; 3] = ["Edit", "Write", "NotebookEdit"];
 pub const ASK_USER_BUILTIN: &str = "AskUserQuestion";
 /// Claude's native skill loader.
 pub const SKILL_BUILTIN: &str = "Skill";
-/// In-process subagent and worktree tools.
-pub const SUBAGENT_BUILTINS: [&str; 3] = ["Agent", "EnterWorktree", "ExitWorktree"];
+/// In-process subagent, worktree and cross-session messaging tools.
+pub const SUBAGENT_BUILTINS: [&str; 5] = [
+    "Agent",
+    "EnterWorktree",
+    "ExitWorktree",
+    "SendMessage",
+    "ListAgents",
+];
 /// Claude Code's host-UI findings tool.
 pub const REPORT_FINDINGS_BUILTIN: &str = "ReportFindings";
 /// Claude Code's todo and task-list tools. Names a given Claude Code version
@@ -65,10 +72,13 @@ pub const BACKGROUND_BUILTINS: [&str; 6] = [
     "ScheduleWakeup",
 ];
 
+/// Claude Code's own notification, cloud-trigger and design tools.
+pub const CLOUD_BUILTINS: [&str; 3] = ["PushNotification", "RemoteTrigger", "DesignSync"];
+
 /// Builtins headless turns cannot serve; denied whenever builtins show:
-/// [`ASK_USER_BUILTIN`], [`REPORT_FINDINGS_BUILTIN`] and
-/// [`BACKGROUND_BUILTINS`].
-pub const ALWAYS_DENIED: [&str; 8] = [
+/// [`ASK_USER_BUILTIN`], [`REPORT_FINDINGS_BUILTIN`], [`BACKGROUND_BUILTINS`]
+/// and [`CLOUD_BUILTINS`].
+pub const ALWAYS_DENIED: [&str; 11] = [
     "AskUserQuestion",
     "ReportFindings",
     "Monitor",
@@ -77,6 +87,9 @@ pub const ALWAYS_DENIED: [&str; 8] = [
     "CronDelete",
     "CronList",
     "ScheduleWakeup",
+    "PushNotification",
+    "RemoteTrigger",
+    "DesignSync",
 ];
 
 /// Keeps `--append-system-prompt` well under Linux's 128 KiB single-argument
@@ -139,14 +152,25 @@ pub fn permission_args(mode: PermissionMode, host: Option<&HostMcp>) -> Vec<Stri
     }
 }
 
-/// Joins two prompt parts with a blank line, trimming both; either may be
-/// empty.
 /// The user message: the prompt, then the turn's context. The context stays
-/// out of the system prompt so Claude's prompt cache holds across turns.
+/// out of the system prompt so Claude's prompt cache holds across turns. A
+/// resumed session keeps the system prompt it started with, so on a remount
+/// ([`TurnRequest::refresh_standing`]) the system and append prompts also
+/// ride in front, fenced as the other harnesses fence them.
 pub fn user_text(req: &TurnRequest) -> String {
-    req.with_turn_context(&req.prompt)
+    let body = req.with_turn_context(&req.prompt);
+    if req.resume_session.is_empty() || !req.refresh_standing {
+        return body;
+    }
+    let role = join_append_prompt(&req.system_prompt, &req.append_system_prompt);
+    if role.is_empty() {
+        return body;
+    }
+    format!("<role-instructions>\n{role}\n</role-instructions>\n\n{body}")
 }
 
+/// Joins two prompt parts with a blank line, trimming both; either may be
+/// empty.
 pub fn join_append_prompt(base: &str, extra: &str) -> String {
     let (base, extra) = (base.trim(), extra.trim());
     match (base.is_empty(), extra.is_empty()) {
@@ -275,9 +299,16 @@ pub fn build(
     args
 }
 
-/// The inline `--mcp-config` value: the host MCP over HTTP and the extra
-/// servers (HTTP with headers, or stdio). With `--strict-mcp-config` only
-/// these load. Empty when there are none.
+/// How long Claude waits on one host MCP tool call: its maximum, since a
+/// tool may wait on a human (a permission prompt, a question). Unset, Claude
+/// gives up after 60 seconds without response headers and 5 minutes without
+/// progress.
+const HOST_MCP_TIMEOUT_MS: i32 = i32::MAX;
+
+/// The inline `--mcp-config` value: the host MCP over HTTP (with
+/// [`HOST_MCP_TIMEOUT_MS`]) and the extra servers (HTTP with headers, or
+/// stdio). With `--strict-mcp-config` only these load. Empty when there are
+/// none.
 pub fn mcp_config_json(req: &TurnRequest) -> String {
     let mut servers: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(h) = req
@@ -287,7 +318,11 @@ pub fn mcp_config_json(req: &TurnRequest) -> String {
     {
         servers.insert(
             h.name.trim().to_owned(),
-            json!({"type": "http", "url": h.url}),
+            json!(BTreeMap::from([
+                ("type", json!("http")),
+                ("url", json!(h.url)),
+                ("timeout", json!(HOST_MCP_TIMEOUT_MS)),
+            ])),
         );
     }
     for u in &req.mcp_servers {
@@ -367,7 +402,7 @@ mod tests {
         })
     }
 
-    const DENIED: &str = "AskUserQuestion,ReportFindings,Monitor,TaskStop,CronCreate,CronDelete,CronList,ScheduleWakeup";
+    const DENIED: &str = "AskUserQuestion,ReportFindings,Monitor,TaskStop,CronCreate,CronDelete,CronList,ScheduleWakeup,PushNotification,RemoteTrigger,DesignSync";
 
     fn has_flag(args: &[String], flag: &str) -> bool {
         args.iter().any(|a| a == flag)
@@ -448,6 +483,43 @@ mod tests {
             "--append-system-prompt",
             "You are a release bot.\n\nName the chat."
         ));
+    }
+
+    #[test]
+    fn a_remount_resends_the_standing_prompts_in_the_user_message() {
+        let fresh = TurnRequest {
+            system_prompt: "Role.".into(),
+            append_system_prompt: "ASK mode.".into(),
+            turn_append_prompt: "## Git\nBranch: main".into(),
+            refresh_standing: true,
+            ..req("hi")
+        };
+        assert_eq!(user_text(&fresh), "hi\n\n## Git\nBranch: main");
+        let resumed = TurnRequest {
+            resume_session: "s1".into(),
+            refresh_standing: false,
+            ..fresh.clone()
+        };
+        assert_eq!(user_text(&resumed), "hi\n\n## Git\nBranch: main");
+        let remount = TurnRequest {
+            refresh_standing: true,
+            ..resumed.clone()
+        };
+        assert_eq!(
+            user_text(&remount),
+            "<role-instructions>\nRole.\n\nASK mode.\n</role-instructions>\n\nhi\n\n## Git\nBranch: main"
+        );
+        assert!(has_pair(
+            &build(&remount, false),
+            "--append-system-prompt",
+            "Role.\n\nASK mode."
+        ));
+        let plain = TurnRequest {
+            resume_session: "s1".into(),
+            refresh_standing: true,
+            ..req("hi")
+        };
+        assert_eq!(user_text(&plain), "hi");
     }
 
     #[test]
@@ -616,7 +688,7 @@ mod tests {
         };
         assert_eq!(
             mcp_config_json(&linear),
-            r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:9/tok/mcp"},"linear":{"headers":{"Authorization":"Bearer lin_api_x"},"type":"http","url":"https://mcp.linear.app/mcp"}}}"#
+            r#"{"mcpServers":{"app":{"timeout":2147483647,"type":"http","url":"http://127.0.0.1:9/tok/mcp"},"linear":{"headers":{"Authorization":"Bearer lin_api_x"},"type":"http","url":"https://mcp.linear.app/mcp"}}}"#
         );
         assert_eq!(mcp_config_json(&TurnRequest::default()), "");
         let unnamed = TurnRequest {

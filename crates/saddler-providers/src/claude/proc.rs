@@ -107,12 +107,15 @@ impl Drop for PidFile {
     }
 }
 
-/// SIGKILLs every session in `dir` that is still a `claude -p` turn, and clears `dir`. A
-/// recycled pid is skipped: it must still lead its own session with the turn flag on argv.
+/// Ends every session in `dir` that is still a `claude -p` turn, and clears `dir`. A recycled pid
+/// is skipped: it must still lead its own session with the turn flag on argv. SIGTERM comes
+/// first, then SIGKILL after [`KILL_GRACE`], as in [`kill_session`]: claude's shells are in
+/// sessions of their own, which only it ends.
 pub async fn reap_stale_turns(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut turns = Vec::new();
     for e in entries.flatten() {
         let _ = std::fs::remove_file(e.path());
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -123,6 +126,14 @@ pub async fn reap_stale_turns(dir: &Path) {
         };
         if session_of(p) != Some(p) || !is_turn(pid).await {
             continue;
+        }
+        signal_session(pid, Some(Signal::TERM)).await;
+        turns.push((pid, p));
+    }
+    let deadline = tokio::time::Instant::now() + KILL_GRACE;
+    for (pid, p) in turns {
+        while session_of(p) == Some(p) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         for _ in 0..3 {
             if signal_session(pid, Some(Signal::KILL)).await == 0 {
@@ -375,7 +386,7 @@ mod tests {
             .await
             .expect("turn survived")
             .unwrap();
-        assert_eq!(st.signal(), Some(9));
+        assert_eq!(st.signal(), Some(15));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while rustix::process::test_kill_process(job).is_ok() {
             assert!(std::time::Instant::now() < deadline, "tool job survived");
