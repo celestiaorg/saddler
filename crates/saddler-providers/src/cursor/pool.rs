@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -33,6 +34,21 @@ pub(crate) struct Entry {
     pub(crate) bridge: Option<Arc<Bridge>>,
     pub(crate) runner: Option<Arc<CursorRunner>>,
     pub(crate) last_used: Instant,
+    /// The config the bridge started on.
+    pub(crate) cfg: Arc<CursorConfig>,
+}
+
+/// Whether a bridge started on `a` can serve turns on `b`. The key is checked
+/// apart, and the attribution switches are re-read by every turn.
+fn same_bridge(a: &CursorConfig, b: &CursorConfig) -> bool {
+    a.install_dir == b.install_dir
+        && a.bridge_path == b.bridge_path
+        && a.logs_dir == b.logs_dir
+        && a.home == b.home
+        && a.env == b.env
+        && a.env_scrub == b.env_scrub
+        && a.strict_config == b.strict_config
+        && a.disallowed_tools == b.disallowed_tools
 }
 
 impl Entry {
@@ -47,6 +63,8 @@ impl Entry {
 pub(crate) struct PoolState {
     /// Keyed by cleaned absolute cwd.
     pub(crate) entries: HashMap<PathBuf, Entry>,
+    /// Bridges replaced while a turn was running on them, closed once idle.
+    pub(crate) retired: Vec<(PathBuf, Entry)>,
     /// One gate per cwd, held across that cwd's cold start so other cwds
     /// are not held up by it. Lock order: a gate first, then `Pool::state`;
     /// never wait for a gate while holding the state.
@@ -54,11 +72,14 @@ pub(crate) struct PoolState {
 }
 
 impl PoolState {
-    /// The live runner for `dir` on `api_key`, marked used.
-    fn live(&mut self, dir: &Path, api_key: &str) -> Option<Arc<CursorRunner>> {
+    /// The live runner for `dir` on `api_key` and `cfg`, marked used.
+    fn live(&mut self, dir: &Path, api_key: &str, cfg: &CursorConfig) -> Option<Arc<CursorRunner>> {
         let e = self.entries.get_mut(dir)?;
         let r = e.runner.clone()?;
-        if !e.bridge.as_ref().is_some_and(|b| b.alive()) || r.api_key != api_key {
+        if !e.bridge.as_ref().is_some_and(|b| b.alive())
+            || r.api_key != api_key
+            || !same_bridge(&e.cfg, cfg)
+        {
             return None;
         }
         e.last_used = Instant::now();
@@ -76,7 +97,7 @@ pub(crate) struct Pool {
     pub(crate) state: Mutex<PoolState>,
     /// Serializes patching the shared install tree across cold starts.
     patching: Mutex<()>,
-    cfg: Arc<CursorConfig>,
+    cfg: RwLock<Arc<CursorConfig>>,
 }
 
 /// An error that keeps the turn from starting, with its user-facing wording.
@@ -88,8 +109,17 @@ impl Pool {
         Self {
             state: Mutex::new(PoolState::default()),
             patching: Mutex::new(()),
-            cfg,
+            cfg: RwLock::new(cfg),
         }
+    }
+
+    pub(crate) fn cfg(&self) -> Arc<CursorConfig> {
+        self.cfg.read().clone()
+    }
+
+    /// Bridges `cfg` does not fit are replaced by the next turn in their cwd.
+    pub(crate) fn set_cfg(&self, cfg: CursorConfig) {
+        *self.cfg.write() = Arc::new(cfg);
     }
 
     /// A runner backed by a live bridge for `cwd`, starting or restarting
@@ -97,16 +127,15 @@ impl Pool {
     /// drops; dropping the reservation releases it. A cold start holds only
     /// its own cwd's gate, so turns in other cwds keep going.
     ///
-    /// A bridge started on another key is restarted: the key rides its
-    /// environment and its agents. That kills a turn still running on it,
-    /// which a revoked key would fail anyway.
+    /// A bridge started on another key or config is replaced: both ride its
+    /// environment and its agents. A turn still running on it finishes there.
     pub(crate) async fn ensure_runner(
         self: &Arc<Self>,
         cancel: &CancellationToken,
         cwd: &Path,
         api_key: &str,
     ) -> Result<Reservation, PoolError> {
-        let cfg = &self.cfg;
+        let cfg = self.cfg();
         if api_key.is_empty() {
             return Err(PoolError(NO_API_KEY.into()));
         }
@@ -115,7 +144,7 @@ impl Pool {
 
         let gate = {
             let mut p = self.state.lock().await;
-            if let Some(r) = p.live(&dir, api_key) {
+            if let Some(r) = p.live(&dir, api_key, &cfg) {
                 return Ok(Reservation::new(self.clone(), r));
             }
             p.gates.entry(dir.clone()).or_default().clone()
@@ -124,11 +153,11 @@ impl Pool {
         {
             let mut p = self.state.lock().await;
             // Another turn may have started it while this one waited.
-            if let Some(r) = p.live(&dir, api_key) {
+            if let Some(r) = p.live(&dir, api_key, &cfg) {
                 return Ok(Reservation::new(self.clone(), r));
             }
-            // Dead, missing or on an old key: close just that slot.
-            close_entry_locked(&mut p, &dir).await;
+            // Dead, missing or on an old key or config: free just that slot.
+            retire_locked(&mut p, &dir).await;
             evict_locked(&mut p, MAX_CURSOR_BRIDGES.saturating_sub(1)).await;
         }
 
@@ -239,6 +268,7 @@ impl Pool {
                 bridge: Some(b),
                 runner: Some(r.clone()),
                 last_used: Instant::now(),
+                cfg,
             },
         );
         Ok(Reservation::new(self.clone(), r))
@@ -264,6 +294,9 @@ impl Pool {
         };
         let mut p = self.state.lock().await;
         close_entry_locked(&mut p, &dir).await;
+        for (_, e) in p.retired.extract_if(.., |(d, _)| *d == dir) {
+            close(e).await;
+        }
         drop(starting);
         p.prune_gates();
     }
@@ -289,9 +322,23 @@ impl Pool {
         p.prune_gates();
     }
 
-    /// Trims idle overflow once a runner's last handout returns.
+    /// Closes idle bridges now and busy ones when their turns end, so the
+    /// next turn in every cwd starts a fresh one.
+    pub(crate) async fn close_when_idle(&self) {
+        let mut p = self.state.lock().await;
+        let keys: Vec<PathBuf> = p.entries.keys().cloned().collect();
+        for k in keys {
+            retire_locked(&mut p, &k).await;
+        }
+    }
+
+    /// Closes replaced bridges and idle overflow once a runner's last
+    /// handout returns.
     async fn trim(&self) {
         let mut p = self.state.lock().await;
+        for (_, e) in p.retired.extract_if(.., |(_, e)| !e.busy()) {
+            close(e).await;
+        }
         evict_locked(&mut p, MAX_CURSOR_BRIDGES).await;
     }
 }
@@ -382,11 +429,27 @@ fn lru_idle(p: &PoolState) -> Option<PathBuf> {
         .map(|(k, _)| k.clone())
 }
 
-async fn close_entry_locked(p: &mut PoolState, cwd: &Path) {
-    if let Some(e) = p.entries.remove(cwd)
-        && let Some(b) = e.bridge
-    {
+async fn close(e: Entry) {
+    if let Some(b) = e.bridge {
         b.close().await;
+    }
+}
+
+async fn close_entry_locked(p: &mut PoolState, cwd: &Path) {
+    if let Some(e) = p.entries.remove(cwd) {
+        close(e).await;
+    }
+}
+
+/// Frees `cwd`'s slot: a bridge still running a turn finishes it first.
+async fn retire_locked(p: &mut PoolState, cwd: &Path) {
+    let Some(e) = p.entries.remove(cwd) else {
+        return;
+    };
+    if e.busy() && e.bridge.as_ref().is_some_and(|b| b.alive()) {
+        p.retired.push((cwd.to_owned(), e));
+    } else {
+        close(e).await;
     }
 }
 
@@ -394,6 +457,9 @@ async fn close_all_locked(p: &mut PoolState) {
     let keys: Vec<PathBuf> = p.entries.keys().cloned().collect();
     for k in keys {
         close_entry_locked(p, &k).await;
+    }
+    for (_, e) in p.retired.drain(..) {
+        close(e).await;
     }
 }
 

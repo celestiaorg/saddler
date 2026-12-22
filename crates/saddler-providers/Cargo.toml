@@ -12,7 +12,7 @@ categories.workspace = true
 
 [features]
 default = ["claude", "codex", "cursor", "acp", "compatible"]
-claude = ["dep:libc", "dep:parking_lot", "dep:rustix", "dep:tempfile"]
+claude = ["dep:libc", "dep:parking_lot", "dep:rustix", "dep:tempfile", "dep:tracing"]
 codex = ["dep:chrono", "dep:parking_lot", "dep:rustix", "dep:tracing", "dep:uuid"]
 acp = ["dep:parking_lot", "dep:rustix", "dep:tracing"]
 cursor = [
@@ -29,6 +29,18 @@ cursor = [
     "dep:zip",
 ]
 compatible = ["dep:parking_lot", "dep:reqwest", "dep:base64", "dep:chrono"]
+chatgpt = [
+    "compatible",
+    "dep:aws-lc-rs",
+    "dep:getrandom",
+    "dep:sha2",
+    "dep:tempfile",
+    "tokio/net",
+]
+# Subscription quota (`usage_probe()`) on the enabled harnesses.
+usage = ["dep:base64", "dep:chrono", "dep:reqwest", "dep:sha2"]
+# Logins for agents that run in a sandbox (`remote_auth`).
+remote-auth = ["dep:base64", "dep:chrono", "dep:sha2"]
 # Test doubles (`claude::testing::NdjsonScript`) and the hidden internals
 # this crate's integration tests drive.
 testing = ["saddler-core/testing"]
@@ -41,6 +53,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
@@ -55,6 +68,7 @@ uuid = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 
 [dev-dependencies]
+saddler-coding-tools.workspace = true
 saddler-core = { workspace = true, features = ["testing"] }
 saddler-providers = { path = ".", default-features = false, features = ["testing"] }
 saddler-mcp.workspace = true

@@ -121,8 +121,13 @@ impl RpcResult {
                 let entries: Vec<String> = tools
                     .iter()
                     .map(|t| {
+                        let title = if t.title.is_empty() {
+                            String::new()
+                        } else {
+                            format!(r#""title":{},"#, to_json(&t.title))
+                        };
                         format!(
-                            r#"{{"name":{},"description":{},"inputSchema":{}}}"#,
+                            r#"{{"name":{},{title}"description":{},"inputSchema":{}}}"#,
                             to_json(&t.name),
                             to_json(&t.description),
                             compact(&t.input_schema).unwrap_or_else(|_| "null".into())
@@ -144,6 +149,8 @@ pub(crate) struct InitializeResult {
     pub protocol_version: String,
     pub capabilities: ServerCapabilities,
     pub server_info: Implementation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -168,6 +175,7 @@ pub(crate) struct Implementation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolEntry {
     pub name: String,
+    pub title: String,
     pub description: String,
     pub input_schema: String,
 }

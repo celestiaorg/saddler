@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use saddler_core::{ErrorKind, ProviderError};
 use tokio_util::sync::CancellationToken;
 
 use super::catalog::parse_models;
@@ -31,16 +32,85 @@ pub enum ClientError {
     /// transport error).
     #[error("{0}")]
     Failed(String),
+    /// The endpoint refused the credentials (HTTP 401 or 403); the message
+    /// holds the status and body.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// The authorizer could not reach its sign-in service; trying again may
+    /// work.
+    #[error("{0}")]
+    Transient(String),
+}
+
+impl From<ClientError> for ProviderError {
+    fn from(e: ClientError) -> Self {
+        match e {
+            ClientError::Canceled => Self::canceled(),
+            ClientError::Failed(msg) => Self::failed(msg),
+            ClientError::Unauthorized(msg) => Self::new(ErrorKind::Auth, msg),
+            ClientError::Transient(msg) => Self::new(ErrorKind::Transient, msg),
+        }
+    }
+}
+
+impl From<String> for ClientError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<&str> for ClientError {
+    fn from(e: &str) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+fn authorize_error(e: ProviderError) -> ClientError {
+    match e.kind {
+        ErrorKind::Auth => ClientError::Unauthorized(e.message),
+        ErrorKind::Transient => ClientError::Transient(e.message),
+        _ => ClientError::Failed(e.message),
+    }
+}
+
+fn status_error(status: reqwest::StatusCode, msg: String) -> ClientError {
+    match status.as_u16() {
+        401 | 403 => ClientError::Unauthorized(msg),
+        _ => ClientError::Failed(msg),
+    }
 }
 
 /// Adds credentials to every request, so rotating OAuth tokens are read per
-/// request instead of frozen into a turn. An error fails the request with
-/// its message.
+/// request instead of frozen into a turn.
 #[async_trait::async_trait]
 pub trait Authorize: Send + Sync {
     /// Sets the request's auth headers. Runs after the API key and extra
     /// headers, so it may override them.
-    async fn authorize(&self, headers: &mut HeaderMap) -> Result<(), String>;
+    ///
+    /// # Errors
+    ///
+    /// Fails the request with the error's message: `Auth` when the user must
+    /// sign in again, `Transient` when a token refresh could not reach the
+    /// service.
+    async fn authorize(&self, headers: &mut HeaderMap) -> Result<(), ProviderError>;
+
+    /// Replaces the auth headers in `headers`, which the endpoint refused with
+    /// HTTP 401. `true` sends the request once more; `false` (the default)
+    /// leaves the refusal as the request's error.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Authorize::authorize`].
+    async fn reauthorize(&self, _headers: &mut HeaderMap) -> Result<bool, ProviderError> {
+        Ok(false)
+    }
+
+    /// The authorizer for one turn (or probe, or model list), when that
+    /// turn's requests must share something, like the account. `None` (the
+    /// default) keeps using this one.
+    fn for_turn(&self) -> Option<Arc<dyn Authorize>> {
+        None
+    }
 }
 
 /// A reqwest client that never panics: platforms without a CA store fall
@@ -157,7 +227,7 @@ impl Client {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ClientError::Canceled),
-            r = self.post_stream(body, emit) => r.map_err(ClientError::Failed),
+            r = self.post_stream(body, emit) => r,
         }
     }
 
@@ -165,7 +235,7 @@ impl Client {
         &self,
         body: String,
         emit: &mut (dyn FnMut(Event) + Send),
-    ) -> Result<(), String> {
+    ) -> Result<(), ClientError> {
         let body = if self.chatgpt {
             chatgpt_body(&body)?
         } else {
@@ -179,13 +249,10 @@ impl Client {
             HeaderValue::from_static("text/event-stream"),
         );
         let mut resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("{label} POST: {}", url_error("Post", &url, &e)))?;
+            .send(self.http.post(&url).body(body), headers, |e| {
+                format!("{label} POST: {}", url_error("Post", &url, e))
+            })
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let raw = read_limited(&mut resp, MAX_ERROR_BODY)
@@ -197,10 +264,9 @@ impl Client {
             } else {
                 msg
             };
-            return Err(format!(
-                "{label} {}: {}",
-                status_text(status),
-                clip(&msg, 800)
+            return Err(status_error(
+                status,
+                format!("{label} {}: {}", status_text(status), clip(&msg, 800)),
             ));
         }
         let ct = resp
@@ -221,7 +287,7 @@ impl Client {
                 match resp.chunk().await {
                     Ok(Some(chunk)) => parser.push_data(&chunk, &mut |p| on_payload(p, emit)),
                     Ok(None) => break,
-                    Err(e) => return Err(err_chain(&e)),
+                    Err(e) => return Err(err_chain(&e).into()),
                 }
             }
             parser.finish_data(&mut |p| on_payload(p, emit));
@@ -256,12 +322,9 @@ impl Client {
     ///
     /// [`ClientError::Failed`] with the reason: a blank model, a transport
     /// error, the HTTP status and body, or a body that is not the selected
-    /// API's.
+    /// API's. Refused credentials and an offline authorizer fail like
+    /// [`Client::list_models`].
     pub async fn ping(&self, model: &str) -> Result<(), ClientError> {
-        self.ping_text(model).await.map_err(ClientError::Failed)
-    }
-
-    async fn ping_text(&self, model: &str) -> Result<(), String> {
         let model = model.trim();
         if model.is_empty() {
             return Err("model is required".into());
@@ -282,15 +345,10 @@ impl Client {
             .to_string(),
         };
         let url = self.endpoint();
+        let req = self.http.post(&url).timeout(PING_TIMEOUT).body(body);
         let mut resp = self
-            .http
-            .post(&url)
-            .headers(self.headers().await?)
-            .timeout(PING_TIMEOUT)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| url_error("Post", &url, &e))?;
+            .send(req, self.headers().await?, |e| url_error("Post", &url, e))
+            .await?;
         let status = resp.status();
         let raw = read_limited(&mut resp, MAX_ERROR_BODY)
             .await
@@ -303,13 +361,16 @@ impl Client {
             } else {
                 msg.to_owned()
             };
-            return Err(format!("{}: {}", status_text(status), clip(&msg, 800)));
+            return Err(status_error(
+                status,
+                format!("{}: {}", status_text(status), clip(&msg, 800)),
+            ));
         }
         if self.api == CompatibleApi::ChatCompletions {
             let evs = decode_chat_completion(&raw)
                 .map_err(|_| format!("not a Chat Completions body: {}", clip(&text, 800)))?;
             return match evs.iter().find(|e| !e.error_message.is_empty()) {
-                Some(e) => Err(e.error_message.clone()),
+                Some(e) => Err(e.error_message.clone().into()),
                 None => Ok(()),
             };
         }
@@ -318,13 +379,13 @@ impl Client {
         let mut terminal = false;
         for ev in &evs {
             if !ev.error_message.is_empty() {
-                return Err(ev.error_message.clone());
+                return Err(ev.error_message.clone().into());
             }
             if ev.r#type == "error" || ev.r#type == "response.failed" {
                 return Err("provider failed".into());
             }
             if matches!(ev.status.as_str(), "failed" | "cancelled" | "canceled") {
-                return Err(format!("responses status {}", ev.status));
+                return Err(format!("responses status {}", ev.status).into());
             }
             if matches!(
                 ev.r#type.as_str(),
@@ -335,7 +396,7 @@ impl Client {
             }
         }
         if !terminal {
-            return Err(format!("not a Responses body: {}", clip(&text, 800)));
+            return Err(format!("not a Responses body: {}", clip(&text, 800)).into());
         }
         Ok(())
     }
@@ -345,22 +406,16 @@ impl Client {
     ///
     /// # Errors
     ///
+    /// [`ClientError::Unauthorized`] on HTTP 401 or 403,
+    /// [`ClientError::Transient`] when the authorizer is offline, else
     /// [`ClientError::Failed`] with the transport error, the HTTP status
     /// and body, or the decode error.
     pub async fn list_models(&self) -> Result<Vec<CompatibleModel>, ClientError> {
-        self.list_models_text().await.map_err(ClientError::Failed)
-    }
-
-    async fn list_models_text(&self) -> Result<Vec<CompatibleModel>, String> {
         let url = self.url("/models");
+        let req = self.http.get(&url).timeout(PING_TIMEOUT);
         let mut resp = self
-            .http
-            .get(&url)
-            .headers(self.headers().await?)
-            .timeout(PING_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| url_error("Get", &url, &e))?;
+            .send(req, self.headers().await?, |e| url_error("Get", &url, e))
+            .await?;
         let status = resp.status();
         let raw = read_limited(&mut resp, MAX_JSON_BODY)
             .await
@@ -371,14 +426,41 @@ impl Client {
                 "" => status_text(status),
                 t => t.to_owned(),
             };
-            return Err(format!("{}: {}", status_text(status), clip(&msg, 800)));
+            return Err(status_error(
+                status,
+                format!("{}: {}", status_text(status), clip(&msg, 800)),
+            ));
         }
-        parse_models(&raw)
+        Ok(parse_models(&raw)?)
+    }
+
+    /// Sends `req` with `headers`, once more on a 401 when the authorizer has
+    /// other credentials. `failed` words a transport error.
+    async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+        mut headers: HeaderMap,
+        failed: impl Fn(&reqwest::Error) -> String,
+    ) -> Result<reqwest::Response, ClientError> {
+        let again = req.try_clone();
+        let resp = req.headers(headers.clone()).send().await;
+        let resp = resp.map_err(|e| failed(&e))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let (Some(auth), Some(again)) = (&self.authorize, again)
+            && auth
+                .reauthorize(&mut headers)
+                .await
+                .map_err(authorize_error)?
+        {
+            let resp = again.headers(headers).send().await;
+            return Ok(resp.map_err(|e| failed(&e))?);
+        }
+        Ok(resp)
     }
 
     /// Content type, bearer key, extra headers (which may override), then
     /// the authorizer.
-    async fn headers(&self) -> Result<HeaderMap, String> {
+    pub(super) async fn headers(&self) -> Result<HeaderMap, ClientError> {
         let mut h = HeaderMap::new();
         h.insert(
             reqwest::header::CONTENT_TYPE,
@@ -401,7 +483,7 @@ impl Client {
             h.insert(name, value);
         }
         if let Some(auth) = &self.authorize {
-            auth.authorize(&mut h).await?;
+            auth.authorize(&mut h).await.map_err(authorize_error)?;
         }
         Ok(h)
     }

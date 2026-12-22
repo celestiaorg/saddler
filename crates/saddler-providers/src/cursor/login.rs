@@ -12,13 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+use crate::jwt;
+use crate::oauth::pkce;
 
 /// How long a browser sign-in may take.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -85,6 +86,18 @@ pub struct CursorSession {
     pub api_key_id: i64,
 }
 
+/// What happened to the API key minted from the browser sign-in
+/// ([`CursorProvider::key_events`](super::CursorProvider::key_events)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKeyEvent {
+    /// The first key of a sign-in.
+    Minted,
+    /// A new key replaced one near its expiry.
+    Rotated,
+    /// Sign-out ended the key and deleted the session.
+    Revoked,
+}
+
 fn is_zero(n: &i64) -> bool {
     *n == 0
 }
@@ -135,19 +148,13 @@ pub(crate) fn remove_session(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn jwt_claims(tok: &str) -> Option<Map<String, Value>> {
-    let seg = tok.split('.').nth(1)?;
-    let raw = URL_SAFE_NO_PAD.decode(seg.trim_end_matches('=')).ok()?;
-    serde_json::from_slice(&raw).ok()
-}
-
 fn looks_like_email(s: &str) -> bool {
     s.find('@')
         .is_some_and(|at| at > 0 && at < s.len() - 1 && !s.contains([' ', '\t']))
 }
 
 pub(crate) fn email_from_jwt(tok: &str) -> String {
-    let Some(m) = jwt_claims(tok) else {
+    let Some(m) = jwt::claims(tok) else {
         return String::new();
     };
     [
@@ -168,7 +175,7 @@ pub(crate) fn email_from_jwt(tok: &str) -> String {
 
 /// Whether the session JWT expires within the leeway. Opaque tokens never do.
 pub(crate) fn session_needs_refresh(access: &str, now_ms: i64) -> bool {
-    let exp = jwt_claims(access)
+    let exp = jwt::claims(access)
         .and_then(|m| m.get("exp").and_then(Value::as_f64))
         .unwrap_or(0.0);
     exp > 0.0 && now_ms + REFRESH_LEEWAY_MS >= (exp * 1000.0) as i64
@@ -283,10 +290,16 @@ pub(crate) struct Auth {
     pub(crate) endpoints: AuthEndpoints,
     pub(crate) path: PathBuf,
     key_name: String,
+    events: broadcast::Sender<CursorKeyEvent>,
 }
 
 impl Auth {
-    pub(crate) fn new(path: PathBuf, endpoints: AuthEndpoints, key_name: &str) -> Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        endpoints: AuthEndpoints,
+        key_name: &str,
+        events: broadcast::Sender<CursorKeyEvent>,
+    ) -> Self {
         let key_name = match key_name.trim() {
             "" => DEFAULT_KEY_NAME,
             n => n,
@@ -296,14 +309,12 @@ impl Auth {
             endpoints,
             path,
             key_name: key_name.to_owned(),
+            events,
         }
     }
 
     pub(crate) fn pkce(&self) -> Result<Pkce, String> {
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
-        let verifier = URL_SAFE_NO_PAD.encode(raw);
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let (verifier, challenge) = pkce()?;
         let uuid = uuid::Uuid::now_v7().to_string();
         // `redirectTarget=sdk` only picks the portal's wording ("Sign in to
         // an app using the Cursor SDK").
@@ -498,6 +509,11 @@ impl Auth {
         s.api_key_expires_at_ms = exp;
         s.api_key_id = 0;
         self.save(&s);
+        let _ = self.events.send(if prev.is_empty() {
+            CursorKeyEvent::Minted
+        } else {
+            CursorKeyEvent::Rotated
+        });
         if !prev.is_empty()
             && let Err(e) = self.revoke(&s.access, &prev, prev_id).await
         {
@@ -549,13 +565,17 @@ impl Auth {
 
     /// Revokes the minted key (best effort) and deletes the token file.
     pub(crate) async fn logout(&self) -> Result<(), String> {
-        if let Some(s) = read_session(&self.path)
-            && !s.api_key.is_empty()
+        let had_key = read_session(&self.path).filter(|s| !s.api_key.is_empty());
+        if let Some(s) = &had_key
             && let Err(e) = self.revoke(&s.access, &s.api_key, s.api_key_id).await
         {
             tracing::warn!("revoke cursor api key: {e}");
         }
-        remove_session(&self.path).map_err(|e| format!("remove {}: {e}", self.path.display()))
+        remove_session(&self.path).map_err(|e| format!("remove {}: {e}", self.path.display()))?;
+        if had_key.is_some() {
+            let _ = self.events.send(CursorKeyEvent::Revoked);
+        }
+        Ok(())
     }
 }
 

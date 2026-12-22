@@ -14,6 +14,7 @@
 
 use std::error::Error;
 
+use crate::catalog::PROVIDER_CODEX;
 use crate::event::TurnResult;
 
 /// Matched case-insensitively against a failure's full text (error + result
@@ -84,6 +85,9 @@ pub enum ErrorKind {
     Auth,
     /// The provider cannot run (not installed, not configured, bridge down).
     Unavailable,
+    /// The sign-in of the provider with this id expired; Retry works after
+    /// signing in again. Only [`classify`] reports it.
+    LoginExpired(&'static str),
     /// Anything else: the harness crashed, the protocol broke, the request
     /// was refused. [`ProviderError::transient`] may still find a retryable
     /// cause in the message.
@@ -140,34 +144,67 @@ impl ProviderError {
     /// Whether Retry is worth offering: the provider-set kind first, then the
     /// shared marker list over the error and its partial result.
     pub fn transient(&self) -> bool {
-        classify(Some(self), &self.partial).1
+        classify(Some(self), &self.partial).transient
     }
 }
 
-/// Decides whether a failed turn is transient (retryable from the checkpoint)
-/// and returns the best human-readable reason. The reason prefers the
-/// provider's own words over the internal subtype. `err` may be any error; a
-/// [`ProviderError`] of kind [`ErrorKind::Transient`] anywhere in its source
-/// chain is transient.
-pub fn classify(err: Option<&(dyn Error + 'static)>, res: &TurnResult) -> (String, bool) {
+/// Why a turn failed ([`classify`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// What went wrong, for apps with their own wording. An
+    /// [`ErrorKind::Failed`] error whose text names a transient condition
+    /// reads as [`ErrorKind::Transient`].
+    pub kind: ErrorKind,
+    /// The best human-readable reason, preferring the provider's own words
+    /// over the internal subtype.
+    pub reason: String,
+    /// Whether Retry is worth offering.
+    pub transient: bool,
+}
+
+/// Decides why a turn failed and whether it is transient (retryable from the
+/// checkpoint). `err` may be any error; the first [`ProviderError`] in its
+/// source chain sets the kind, and one of kind [`ErrorKind::Transient`]
+/// anywhere in the chain is transient.
+pub fn classify(err: Option<&(dyn Error + 'static)>, res: &TurnResult) -> Failure {
     let reason = failure_reason(err, res);
+    let mut kind = None;
     let mut cur = err;
     while let Some(e) = cur {
-        if e.downcast_ref::<ProviderError>()
-            .is_some_and(|p| p.kind == ErrorKind::Transient)
-        {
-            return (reason, true);
+        if let Some(p) = e.downcast_ref::<ProviderError>() {
+            if p.kind == ErrorKind::Transient {
+                return Failure {
+                    kind: p.kind,
+                    reason,
+                    transient: true,
+                };
+            }
+            kind.get_or_insert(p.kind);
         }
         cur = e.source();
     }
-    let hay = [err_text(err).as_str(), &res.subtype, &res.text, &res.stderr]
-        .join("\n")
-        .to_lowercase();
-    if !known_agent_error(&hay).is_empty() {
-        return (reason, true);
+    let hay = [err_text(err).as_str(), &res.subtype, &res.text, &res.stderr].join("\n");
+    let transient = is_transient_text(&hay);
+    let kind = if !known_agent_error(&hay).is_empty() {
+        ErrorKind::LoginExpired(PROVIDER_CODEX)
+    } else {
+        match kind {
+            None | Some(ErrorKind::Failed) if transient => ErrorKind::Transient,
+            k => k.unwrap_or(ErrorKind::Failed),
+        }
+    };
+    Failure {
+        kind,
+        reason,
+        transient,
     }
-    let transient = TRANSIENT_MARKERS.iter().any(|m| hay.contains(m));
-    (reason, transient)
+}
+
+/// Whether failure text that carries no [`ProviderError`] (a log line, a
+/// stored message) names a condition worth a Retry.
+pub fn is_transient_text(text: &str) -> bool {
+    let low = text.to_lowercase();
+    !known_agent_error(&low).is_empty() || TRANSIENT_MARKERS.iter().any(|m| low.contains(m))
 }
 
 /// The message shown for a failed turn: the provider's own text (stderr tail,
@@ -394,27 +431,48 @@ mod tests {
             ErrorKind::Transient,
             "cursor bridge: [internal] internal error",
         );
-        let (reason, transient) = classify(Some(&e), &TurnResult::default());
-        assert!(transient);
-        assert_eq!(reason, "cursor bridge: [internal] internal error");
+        let f = classify(Some(&e), &TurnResult::default());
+        assert!(f.transient);
+        assert_eq!(f.kind, ErrorKind::Transient);
+        assert_eq!(f.reason, "cursor bridge: [internal] internal error");
         assert!(e.transient());
         assert!(!ProviderError::failed("compile error").transient());
     }
 
     #[test]
     fn spend_limit_on_stderr_is_transient_with_provider_words() {
-        let (reason, transient) = classify(
+        let f = classify(
             None,
             &res("\n  You've hit your org's monthly spend limit\nmore"),
         );
-        assert!(transient);
-        assert_eq!(reason, "You've hit your org's monthly spend limit");
+        assert!(f.transient);
+        assert_eq!(f.kind, ErrorKind::Transient);
+        assert_eq!(f.reason, "You've hit your org's monthly spend limit");
     }
 
     #[test]
     fn codex_login_is_one_sentence() {
         let r = res("2026-01-01T00:00:00Z ERROR codex_login: refresh 401 {\"a\":1}");
-        assert_eq!(classify(None, &r), (CODEX_LOGIN_EXPIRED.to_owned(), true));
+        assert_eq!(
+            classify(None, &r),
+            Failure {
+                kind: ErrorKind::LoginExpired("codex"),
+                reason: CODEX_LOGIN_EXPIRED.to_owned(),
+                transient: true,
+            }
+        );
+    }
+
+    #[test]
+    fn kinds_survive_classification() {
+        let auth = ProviderError::new(ErrorKind::Auth, "no key");
+        let f = classify(Some(&auth), &TurnResult::default());
+        assert_eq!((f.kind, f.transient), (ErrorKind::Auth, false));
+        let down = ProviderError::new(ErrorKind::Unavailable, "bridge: connection refused");
+        let f = classify(Some(&down), &TurnResult::default());
+        assert_eq!((f.kind, f.transient), (ErrorKind::Unavailable, true));
+        assert!(is_transient_text("HTTP 503 Service Unavailable"));
+        assert!(!is_transient_text("compile error"));
     }
 
     #[test]
@@ -436,7 +494,9 @@ mod tests {
             subtype: "error_max_turns".into(),
             ..Default::default()
         };
-        assert_eq!(classify(None, &r), ("error_max_turns".to_owned(), false));
+        let f = classify(None, &r);
+        assert_eq!((f.reason.as_str(), f.transient), ("error_max_turns", false));
+        assert_eq!(f.kind, ErrorKind::Failed);
         assert_eq!(
             failure_reason(None, &TurnResult::default()),
             "the agent turn failed"
@@ -482,6 +542,6 @@ mod tests {
         #[error("phase failed: {0}")]
         struct Wrap(#[source] ProviderError);
         let w = Wrap(ProviderError::new(ErrorKind::Transient, "blip"));
-        assert!(classify(Some(&w), &TurnResult::default()).1);
+        assert!(classify(Some(&w), &TurnResult::default()).transient);
     }
 }

@@ -27,13 +27,17 @@ impl ToolHost for Tools {
             name: name.into(),
             description: format!("{name} tool"),
             schema: json!({"type": "object"}),
+            ..Default::default()
         };
         vec![
             spec("list_findings"),
             spec("update_finding"),
             spec("done"),
             // Advertised under its full MCP name; served bare.
-            spec("mcp__app__list_skills"),
+            ToolSpec {
+                title: "Skills".into(),
+                ..spec("mcp__app__list_skills")
+            },
             // Shadowed by the server's own prompt tool.
             spec(PROMPT_TOOL_NAME),
             ToolSpec {
@@ -66,6 +70,10 @@ impl ToolHost for Tools {
             is_error,
             halt: name == "done",
         }
+    }
+
+    fn instructions(&self) -> Option<String> {
+        Some("Call done last.".into())
     }
 }
 
@@ -104,7 +112,11 @@ fn turn(allowed: Option<&[&str]>, asker: Option<Arc<Asker>>) -> (Arc<Tools>, Tur
     let allowed_tools: Option<Vec<String>> =
         allowed.map(|a| a.iter().map(|s| s.to_string()).collect());
     let t = Turn {
-        name: NAME.into(),
+        mcp: HostMcp {
+            name: NAME.into(),
+            titles: [("list_skills".into(), "Skills".into())].into(),
+            ..Default::default()
+        },
         host: tools.clone(),
         allowed: server_tools(NAME, allowed_tools.as_deref()),
         allowed_tools,
@@ -416,6 +428,7 @@ async fn initialize_and_tools_list() {
     };
     assert_eq!(ir.protocol_version, "2025-03-26");
     assert_eq!(ir.server_info.name, NAME);
+    assert_eq!(ir.instructions.as_deref(), Some("Call done last."));
     assert!(ir.capabilities.tools.is_some());
     let req = RpcRequest {
         params: String::new(),
@@ -729,7 +742,7 @@ fn post(path: &str, accept: &str, body: &str) -> String {
 
 /// A call that outlives [`KEEPALIVE`] streams progress to a client that reads
 /// event streams, then its result; the client leaving still cancels the wait.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_long_call_streams_keepalives_then_its_result() {
     let answer = Arc::new(tokio::sync::Notify::new());
     let released = Arc::new(tokio::sync::Notify::new());
@@ -783,7 +796,7 @@ async fn a_long_call_streams_keepalives_then_its_result() {
 /// Without a progress token the keepalive is an SSE comment; a halting
 /// call's stream still fires `halted`; without `text/event-stream` the
 /// client waits for plain JSON.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn keepalive_comments_and_plain_json_without_event_stream() {
     let s = Server::new();
     s.start().await.unwrap();

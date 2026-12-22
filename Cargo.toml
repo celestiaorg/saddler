@@ -19,6 +19,7 @@ saddler-providers = { path = "crates/saddler-providers", version = "0.3.0" }
 saddler-mcp = { path = "crates/saddler-mcp", version = "0.3.0" }
 saddler-store = { path = "crates/saddler-store", version = "0.3.0" }
 saddler-session = { path = "crates/saddler-session", version = "0.3.0" }
+saddler-coding-tools = { path = "crates/saddler-coding-tools", version = "0.3.0" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +35,7 @@ tracing = "0.1"
 libc = "0.2"
 rustix = { version = "1", features = ["process"] }
 getrandom = "0.4"
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json"] }
@@ -44,6 +46,12 @@ http-body-util = "0.1"
 bytes = "1"
 sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+grep-printer = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+hayro = "0.10"
+ignore = "0.4"
+memchr = "2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

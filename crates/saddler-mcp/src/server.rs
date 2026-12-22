@@ -25,7 +25,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use parking_lot::{Mutex, RwLock};
-use saddler_core::permission::{PROMPT_TOOL_NAME, server_tools, summary};
+use saddler_core::permission::{PROMPT_TOOL_NAME, server_tools, summary_labeled};
 use saddler_core::{
     HostMcp, PermissionAbandoned, PermissionAsker, PermissionDecision, PermissionRequest,
     ToolCallMeta, ToolHost, ToolSpec,
@@ -47,7 +47,11 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A tool call that takes longer is answered as an event stream, with a
 /// keepalive this often. MCP SDK clients give up after 60 s without headers
 /// or progress.
-const KEEPALIVE: Duration = Duration::from_secs(15);
+const KEEPALIVE: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(15)
+};
 
 const PROMPT_TOOL_DESCRIPTION: &str = "Permission broker. Claude Code calls this itself via \
 --permission-prompt-tool when a tool needs approval; do not call it directly.";
@@ -83,8 +87,8 @@ pub enum ServerError {
 
 /// One registered turn.
 pub(crate) struct Turn {
-    /// The MCP server name the harness knows this server by.
-    pub name: String,
+    /// The server name, URL and tool titles the harness gets.
+    pub mcp: HostMcp,
     pub host: Arc<dyn ToolHost>,
     /// The turn's allowlist as given, passed to [`ToolHost::tools`].
     pub allowed_tools: Option<Vec<String>>,
@@ -102,7 +106,7 @@ impl Turn {
 
     /// `name` without this server's `mcp__<name>__` prefix.
     fn bare<'a>(&self, name: &'a str) -> &'a str {
-        name.strip_prefix(&format!("mcp__{}__", self.name))
+        name.strip_prefix(&format!("mcp__{}__", self.mcp.name))
             .unwrap_or(name)
     }
 }
@@ -111,6 +115,8 @@ impl Turn {
 pub(crate) struct Inner {
     port: AtomicU16,
     turns: RwLock<HashMap<String, Arc<Turn>>>,
+    /// [`Server::register_keyed`] key → its token.
+    keys: Mutex<HashMap<String, String>>,
 }
 
 struct Running {
@@ -138,6 +144,7 @@ impl Default for Server {
 pub struct Registration {
     inner: Weak<Inner>,
     token: String,
+    turn: Weak<Turn>,
     halted: CancellationToken,
 }
 
@@ -192,7 +199,14 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.turns.write().remove(&self.token);
+            let mut turns = inner.turns.write();
+            // A later turn on the same key keeps the URL.
+            if turns
+                .get(&self.token)
+                .is_some_and(|t| std::ptr::eq(Arc::as_ptr(t), self.turn.as_ptr()))
+            {
+                turns.remove(&self.token);
+            }
         }
     }
 }
@@ -270,29 +284,73 @@ impl Server {
         allowed_tools: Option<Vec<String>>,
         asker: Option<Arc<dyn PermissionAsker>>,
     ) -> (HostMcp, Registration) {
-        let token = new_token();
+        self.register_at(new_token(), name, host, allowed_tools, asker)
+    }
+
+    /// [`Server::register`] at a URL that stays the same for every turn
+    /// registered under `key` (a chat's id) while this server runs, for
+    /// harnesses that keep a session's MCP servers from its first turn. The
+    /// URL answers 404 between turns; registering a key again while a turn
+    /// holds it hands the URL to the new turn.
+    ///
+    /// Anything still holding the URL from an earlier turn on `key` reaches
+    /// the current turn's tools, so do not share a key between chats.
+    pub fn register_keyed(
+        &self,
+        key: &str,
+        name: &str,
+        host: Arc<dyn ToolHost>,
+        allowed_tools: Option<Vec<String>>,
+        asker: Option<Arc<dyn PermissionAsker>>,
+    ) -> (HostMcp, Registration) {
+        let token = self
+            .inner
+            .keys
+            .lock()
+            .entry(key.to_owned())
+            .or_insert_with(new_token)
+            .clone();
+        self.register_at(token, name, host, allowed_tools, asker)
+    }
+
+    fn register_at(
+        &self,
+        token: String,
+        name: &str,
+        host: Arc<dyn ToolHost>,
+        allowed_tools: Option<Vec<String>>,
+        asker: Option<Arc<dyn PermissionAsker>>,
+    ) -> (HostMcp, Registration) {
         let halted = CancellationToken::new();
-        let turn = Turn {
+        let prefix = format!("mcp__{name}__");
+        let mcp = HostMcp {
             name: name.into(),
+            url: format!("http://127.0.0.1:{}/{token}/mcp", self.port()),
+            titles: host
+                .tools(None)
+                .into_iter()
+                .filter(|t| !t.title.is_empty())
+                .map(|t| {
+                    let bare = t.name.strip_prefix(&prefix).unwrap_or(&t.name);
+                    (bare.to_owned(), t.title)
+                })
+                .collect(),
+        };
+        let turn = Arc::new(Turn {
+            mcp: mcp.clone(),
             host,
             allowed: server_tools(name, allowed_tools.as_deref()),
             allowed_tools,
             asker,
             halted: halted.clone(),
-        };
-        self.inner
-            .turns
-            .write()
-            .insert(token.clone(), Arc::new(turn));
-        let mcp = HostMcp {
-            name: name.into(),
-            url: format!("http://127.0.0.1:{}/{token}/mcp", self.port()),
-        };
+        });
         let reg = Registration {
             inner: Arc::downgrade(&self.inner),
-            token,
+            token: token.clone(),
+            turn: Arc::downgrade(&turn),
             halted,
         };
+        self.inner.turns.write().insert(token, turn);
         (mcp, reg)
     }
 
@@ -623,9 +681,10 @@ fn on_initialize(req: &RpcRequest, t: &Turn) -> RpcResponse {
                 }),
             },
             server_info: Implementation {
-                name: t.name.clone(),
+                name: t.mcp.name.clone(),
                 version: SERVER_VERSION.into(),
             },
+            instructions: t.host.instructions().filter(|s| !s.trim().is_empty()),
         }),
     )
 }
@@ -637,6 +696,7 @@ fn entry(name: &str, spec: &ToolSpec) -> ToolEntry {
     };
     ToolEntry {
         name: name.into(),
+        title: spec.title.clone(),
         description: spec.description.clone(),
         input_schema,
     }
@@ -655,6 +715,7 @@ fn on_list_tools(req: &RpcRequest, t: &Turn) -> RpcResponse {
     if t.asker.is_some() {
         tools.push(ToolEntry {
             name: PROMPT_TOOL_NAME.into(),
+            title: String::new(),
             description: PROMPT_TOOL_DESCRIPTION.into(),
             input_schema: compact(PROMPT_TOOL_SCHEMA).unwrap_or_default(),
         });
@@ -671,7 +732,7 @@ async fn on_call_tool(cancel: &CancellationToken, req: &RpcRequest, t: &Turn) ->
     if name == PROMPT_TOOL_NAME
         && let Some(asker) = &t.asker
     {
-        let out = request_permission(cancel, asker.as_ref(), args).await;
+        let out = request_permission(cancel, asker.as_ref(), &t.mcp, args).await;
         return new_result(&req.id, RpcResult::CallTool(out));
     }
     let Some(spec) = t
@@ -737,6 +798,7 @@ static PERMISSION_REQUEST_IN: Shape = Shape::anon(&[
 async fn request_permission(
     cancel: &CancellationToken,
     asker: &dyn PermissionAsker,
+    mcp: &HostMcp,
     args: &str,
 ) -> CallToolResult {
     // Not strict: the payload comes from the CLI, not the model, so a field
@@ -757,7 +819,7 @@ async fn request_permission(
         id: a.str("tool_use_id").into(),
         tool: tool.into(),
         input: input.into(),
-        summary: summary(tool, input),
+        summary: summary_labeled(&mcp.tool_label(tool), input),
     });
     let decision = tokio::select! {
         d = ask => d,

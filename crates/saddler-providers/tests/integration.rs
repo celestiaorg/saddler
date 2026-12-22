@@ -10,6 +10,9 @@
 //!   SSE endpoint; it runs the tool in-process and rebuilds its input from
 //!   the store every turn, including on a fork.
 //!
+//! - Coding tools: `CodingTools` run by `CompatibleHarness`, which asks before
+//!   a change.
+//!
 //! The fakes use `curl` for the MCP call, as a harness's MCP client would.
 //! A halting tool ends a Claude turn through `Registration::halted`.
 
@@ -17,9 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::Connection;
+use saddler_coding_tools::CodingTools;
 use saddler_core::{
-    AgentEvent, ContentBlock, ErrorKind, EventSink, HistoryMode, Message, PermissionMode, Provider,
-    Role, SessionId, StreamStatus, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, ToolTransport,
+    AgentEvent, ContentBlock, ErrorKind, EventSink, HistoryMode, Message, PermissionAbandoned,
+    PermissionAsker, PermissionDecision, PermissionMode, PermissionRequest, Provider, Role,
+    SessionId, StreamStatus, ToolCallMeta, ToolHost, ToolOutcome, ToolSpec, ToolTransport,
     TurnContext, TurnRequest, TurnResult,
 };
 use saddler_mcp::Server;
@@ -64,6 +69,7 @@ impl ToolHost for Lookup {
             description: "Counts the rows of a table.".into(),
             schema: json!({"type": "object", "properties": {"table": {"type": "string"}},
                 "required": ["table"]}),
+            ..Default::default()
         }]
     }
 
@@ -512,4 +518,79 @@ async fn compatible_rebuilds_history_from_the_store_and_forks() {
     // the fork shares rows instead of copying them (4 + 2 + 2).
     assert_eq!(app.count("SELECT COUNT(*) FROM agent_message"), 8);
     assert_eq!(app.count("SELECT COUNT(*) FROM note"), 0);
+}
+
+/// The app's asker: allows everything but Bash.
+struct NoBash;
+
+#[async_trait::async_trait]
+impl PermissionAsker for NoBash {
+    async fn ask(&self, req: PermissionRequest) -> Result<PermissionDecision, PermissionAbandoned> {
+        Ok(PermissionDecision {
+            allow: req.tool != "Bash",
+            reason: "no shell".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn compatible_runs_the_coding_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    std::fs::write(dir.path().join("dot.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+    let edit = json!({"file_path": "a.txt", "old_string": "one", "new_string": "two"});
+    let rounds = [
+        ("Read", json!({"file_path": "a.txt"})),
+        ("Edit", edit),
+        ("Bash", json!({"command": "touch ran"})),
+        ("Read", json!({"file_path": "dot.png"})),
+        ("Grep", json!({"pattern": "two"})),
+    ];
+    let (base, seen) = http::serve(move |n, _| {
+        let message = match rounds.get(n) {
+            Some((name, args)) => json!({"tool_calls": [{"id": format!("c{n}"), "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}}]}),
+            None => json!({"content": "Done."}),
+        };
+        let body = json!({"choices": [{"message": message, "finish_reason": "stop"}]});
+        (200, "application/json", body.to_string())
+    })
+    .await;
+    let compatible = CompatibleHarness::new(CompatibleConfig {
+        provider: CompatibleProvider {
+            id: "local".into(),
+            base_url: base,
+            api: CompatibleApi::ChatCompletions,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let tools =
+        CodingTools::new(dir.path()).with_permissions(PermissionMode::Ask, Some(Arc::new(NoBash)));
+    let mut cx = TurnContext::new(CancellationToken::new(), Arc::new(|_| {}));
+    cx.tools = Some(Arc::new(tools));
+    let req = TurnRequest {
+        model: "m".into(),
+        prompt: "Change one to two.".into(),
+        ..Default::default()
+    };
+    let result = compatible.run_turn(req, cx).await.unwrap();
+    assert_eq!(result.text, "Done.");
+    let last = chat_messages(&seen.lock().last().unwrap().body);
+    let outputs: Vec<&str> = last
+        .iter()
+        .filter_map(|m| m.strip_prefix("tool: "))
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            "1\tone\n",
+            "edited a.txt",
+            "permission denied: no shell",
+            "dot.png (image/png)\n<images cannot be shown here>",
+            "a.txt:1:two",
+        ]
+    );
+    assert!(!dir.path().join("ran").exists());
 }

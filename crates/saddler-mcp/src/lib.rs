@@ -38,6 +38,7 @@
 //!             name: "echo".into(),
 //!             description: "Returns its input.".into(),
 //!             schema: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+//!             ..Default::default()
 //!         }]
 //!     }
 //!

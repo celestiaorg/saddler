@@ -351,6 +351,7 @@ async fn scrubs_env() {
     r.host_mcp = Some(HostMcp {
         name: "app".into(),
         url: "http://127.0.0.1:1/t/mcp".into(),
+        ..Default::default()
     });
     run(&p, r, cx, Duration::from_secs(3)).await.unwrap();
     let env = std::fs::read_to_string(&dump).unwrap();

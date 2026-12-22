@@ -5,7 +5,8 @@
 //!
 //! [`CompatibleHarness::with_chatgpt`] switches to the ChatGPT Codex route
 //! (`{base_url}/responses`, stateless streaming, per-request OAuth from an
-//! [`Authorize`]); the app owns sign-in and the account.
+//! [`Authorize`]). The app owns sign-in and the account, or leaves them to
+//! `chatgpt::ChatGptLogin` (feature `chatgpt`).
 
 mod catalog;
 mod chat;
@@ -15,22 +16,28 @@ mod config;
 mod flags;
 mod harness;
 mod history;
+#[cfg(feature = "remote-auth")]
+mod remote_auth;
 mod sse;
 mod types;
+#[cfg(feature = "usage")]
+mod usage;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use saddler_core::{
-    Availability, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute, Provider,
-    ProviderCaps, ProviderError, ProviderStatus, SteerSupport, ToolDisplay, ToolTransport,
-    TurnContext, TurnRequest, TurnResult,
+    Availability, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute, Problem,
+    Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
+    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
 
 #[cfg(test)]
 use catalog::compatible_catalog_models;
+#[cfg(feature = "chatgpt")]
+pub(crate) use client::err_chain;
 pub use client::{Authorize, Client, ClientError};
 pub use config::{
     CompatibleApi, CompatibleError, CompatibleFlagDim, CompatibleFlagOption, CompatibleModel,
@@ -41,6 +48,10 @@ pub use config::{
 use harness::{
     HARNESS_PARALLEL_LIMIT, responses_fresh_input, terminal_response_error, tool_allowed_on_turn,
 };
+#[cfg(feature = "remote-auth")]
+pub use remote_auth::stand_in_key;
+#[cfg(feature = "usage")]
+pub use usage::chatgpt_usage_probe;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -63,6 +74,7 @@ const HARNESS_CAPS: ProviderCaps = ProviderCaps {
     },
     structured_output: true,
     mcp_call_hold: None,
+    read_only: ReadOnlySupport::Tools,
 };
 
 /// One compatible provider's setup.
@@ -77,11 +89,11 @@ pub struct CompatibleConfig {
     pub omit_environment: bool,
 }
 
-/// One endpoint, registered under its own slug. Rebuild it to change the
-/// config.
+/// One endpoint, registered under its own slug.
 pub struct CompatibleHarness {
+    id: String,
     label: String,
-    cfg: CompatibleConfig,
+    cfg: RwLock<Arc<CompatibleConfig>>,
     http: reqwest::Client,
     /// The last good `/v1/models` list, used when the config lists none.
     listed: Mutex<Vec<CompatibleModel>>,
@@ -99,8 +111,9 @@ impl CompatibleHarness {
             } else {
                 p.name.clone()
             },
+            id: p.id.clone(),
             http: client::default_http(),
-            cfg,
+            cfg: RwLock::new(Arc::new(cfg)),
             listed: Mutex::default(),
             chatgpt: None,
         }
@@ -124,27 +137,106 @@ impl CompatibleHarness {
         self
     }
 
-    /// The endpoint config.
-    pub fn config(&self) -> &CompatibleProvider {
-        &self.cfg.provider
+    /// Replaces the config: running turns keep the old one, everything
+    /// started from now on uses `cfg`. The listed models are kept while the
+    /// base URL stays the same. The id and label stay as built.
+    pub fn reconfigure(&self, mut cfg: CompatibleConfig) {
+        cfg.provider.id.clone_from(&self.id);
+        let mut cur = self.cfg.write();
+        if cur.provider.base_url != cfg.provider.base_url {
+            self.listed.lock().clear();
+        }
+        *cur = Arc::new(cfg);
     }
 
-    fn client(&self) -> Client {
-        self.client_for(&self.cfg.provider)
+    /// The endpoint's key and extra headers, for a harness that runs in a
+    /// sandbox behind the app's proxy. It runs in the app's own process there,
+    /// so there are no stand-in files: give it [`stand_in_key`] as `api_key`
+    /// and no `extra_headers`. Only an `https` endpoint on the default port
+    /// has routes, and none on the ChatGPT route
+    /// ([`CompatibleHarness::with_chatgpt`]).
+    #[cfg(feature = "remote-auth")]
+    pub fn remote_auth(self: &Arc<Self>) -> Arc<dyn crate::remote_auth::RemoteAuth> {
+        Arc::new(remote_auth::Login(Arc::clone(self)))
+    }
+
+    fn cfg(&self) -> Arc<CompatibleConfig> {
+        self.cfg.read().clone()
+    }
+
+    /// The endpoint config.
+    pub fn config(&self) -> CompatibleProvider {
+        self.cfg().provider.clone()
+    }
+
+    /// The status `draft` would have (a base URL or key the user is typing),
+    /// without saving it or the models it lists.
+    pub async fn test_credentials(&self, draft: &CompatibleProvider) -> ProviderStatus {
+        self.probe(draft).await.0
+    }
+
+    /// Pings the selected API with the first model (the server's first when
+    /// `p` lists none); also returns the models the server listed.
+    async fn probe(&self, p: &CompatibleProvider) -> (ProviderStatus, Vec<CompatibleModel>) {
+        let mut st = ProviderStatus {
+            installed: p.configured(),
+            provider: self.label.clone(),
+            ..Default::default()
+        };
+        let mut listed = Vec::new();
+        let np = match normalize_compatible_provider(p.clone(), &HashSet::new()) {
+            Ok(np) => np,
+            Err(e) => {
+                st.error = e.to_string();
+                st.problem = Some(Problem::NotConfigured);
+                return (st, listed);
+            }
+        };
+        let c = self.client_for(&np);
+        let check = async {
+            if p.models.is_empty() {
+                listed = c.list_models().await?;
+            }
+            let models = if p.models.is_empty() {
+                &listed
+            } else {
+                &p.models
+            };
+            st.model_count = i64::try_from(models.len()).unwrap_or(0);
+            let model = models.first().map(|m| m.id.clone()).unwrap_or_default();
+            c.ping(&model).await
+        };
+        let failed = match tokio::time::timeout(TEST_TIMEOUT, check).await {
+            Err(_) => Some((
+                Problem::Other,
+                format!("Post {:?}: context deadline exceeded", c.endpoint()),
+            )),
+            Ok(Err(e @ ClientError::Unauthorized(_))) => {
+                Some((Problem::NotSignedIn, e.to_string()))
+            }
+            Ok(Err(e)) => Some((Problem::Other, e.to_string())),
+            Ok(Ok(())) => None,
+        };
+        st.authenticated = failed.is_none();
+        if let Some((problem, e)) = failed {
+            st.problem = Some(problem);
+            st.error = e;
+        }
+        (st, listed)
     }
 
     fn client_for(&self, p: &CompatibleProvider) -> Client {
         let c = Client::new(p).with_http(self.http.clone());
         match &self.chatgpt {
-            Some(auth) => c.with_chatgpt(Arc::clone(auth)),
+            Some(auth) => c.with_chatgpt(auth.for_turn().unwrap_or_else(|| Arc::clone(auth))),
             None => c,
         }
     }
 
-    /// The config with its models, or the last server list when it has
+    /// `cfg`'s endpoint with its models, or the last server list when it has
     /// none.
-    fn effective(&self) -> CompatibleProvider {
-        let mut p = self.cfg.provider.clone();
+    fn effective(&self, cfg: &CompatibleConfig) -> CompatibleProvider {
+        let mut p = cfg.provider.clone();
         if p.models.is_empty() {
             p.models = self.listed.lock().clone();
         }
@@ -153,20 +245,28 @@ impl CompatibleHarness {
 
     /// The configured models, else a fresh `/v1/models` list (kept for
     /// [`Provider::cached_models`]).
-    async fn fetch_models(&self, c: &Client) -> Result<Vec<CompatibleModel>, String> {
-        if !self.cfg.provider.models.is_empty() {
-            return Ok(self.cfg.provider.models.clone());
+    async fn fetch_models(&self) -> Result<(), ClientError> {
+        let p = self.config();
+        if p.models.is_empty() {
+            let listed = self.client_for(&p).list_models().await?;
+            self.remember(&p, listed);
         }
-        let models = c.list_models().await.map_err(|e| e.to_string())?;
-        *self.listed.lock() = models.clone();
-        Ok(models)
+        Ok(())
+    }
+
+    /// Keeps the models `p` listed, unless the endpoint changed meanwhile.
+    fn remember(&self, p: &CompatibleProvider, listed: Vec<CompatibleModel>) {
+        let cur = self.cfg.read();
+        if !listed.is_empty() && cur.provider.base_url == p.base_url {
+            *self.listed.lock() = listed;
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl Provider for CompatibleHarness {
     fn id(&self) -> &str {
-        &self.cfg.provider.id
+        &self.id
     }
 
     fn label(&self) -> &str {
@@ -178,7 +278,7 @@ impl Provider for CompatibleHarness {
     }
 
     fn availability(&self) -> Availability {
-        if self.cfg.provider.configured() {
+        if self.cfg().provider.configured() {
             return Availability::Ready;
         }
         Availability::Unavailable(format!(
@@ -191,54 +291,30 @@ impl Provider for CompatibleHarness {
     /// the config lists none): `authenticated` when the endpoint answers
     /// like that API.
     async fn status(&self) -> ProviderStatus {
-        let p = &self.cfg.provider;
-        let mut st = ProviderStatus {
-            installed: p.configured(),
-            provider: self.label.clone(),
-            ..Default::default()
-        };
-        let np = match normalize_compatible_provider(p.clone(), &HashSet::new()) {
-            Ok(np) => np,
-            Err(e) => {
-                st.error = e.to_string();
-                return st;
-            }
-        };
-        let c = self.client_for(&np);
-        let check = async {
-            let models = self.fetch_models(&c).await?;
-            st.model_count = i64::try_from(models.len()).unwrap_or(0);
-            let model = models.first().map(|m| m.id.clone()).unwrap_or_default();
-            c.ping(&model).await.map_err(|e| e.to_string())
-        };
-        match tokio::time::timeout(TEST_TIMEOUT, check).await {
-            Err(_) => st.error = format!("Post {:?}: context deadline exceeded", c.endpoint()),
-            Ok(Err(e)) => st.error = e,
-            Ok(Ok(())) => st.authenticated = true,
-        }
+        let p = self.config();
+        let (st, listed) = self.probe(&p).await;
+        self.remember(&p, listed);
         st
     }
 
     /// The configured models, else the server's `/v1/models` list.
     async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
-        self.fetch_models(&self.client())
-            .await
-            .map_err(ProviderError::failed)?;
+        self.fetch_models().await?;
         Ok(self.cached_models())
     }
 
     fn cached_models(&self) -> Vec<ModelChoice> {
-        catalog::compatible_catalog_models(&self.effective())
+        catalog::compatible_catalog_models(&self.effective(&self.cfg()))
     }
 
     fn context_window(&self, model: &str, _flags: &Flags) -> i64 {
-        self.effective()
+        self.effective(&self.cfg())
             .model_by_id(model)
             .map_or(0, |m| m.context_window)
     }
 
     fn model_label(&self, model: &str) -> String {
-        match self.effective().model_by_id(model) {
+        match self.effective(&self.cfg()).model_by_id(model) {
             Some(m) if !m.label.is_empty() => m.label.clone(),
             _ => model.to_owned(),
         }
@@ -249,11 +325,12 @@ impl Provider for CompatibleHarness {
         req: TurnRequest,
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
+        let cfg = self.cfg();
         harness::Harness {
-            provider: &self.effective(),
-            client: &self.client(),
+            provider: &self.effective(&cfg),
+            client: &self.client_for(&cfg.provider),
             data_root: cx.history.as_ref().and_then(|h| h.image_root()),
-            omit_environment: self.cfg.omit_environment,
+            omit_environment: cfg.omit_environment,
         }
         .run(req, cx)
         .await
@@ -278,4 +355,4 @@ mod chat_tests;
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -22,6 +22,10 @@
 //!   [`SKILL_BUILTIN`], [`SUBAGENT_BUILTINS`] and [`TODO_BUILTINS`] when the
 //!   app serves skills, delegation or todos itself.
 //!
+//! `read_only` denies the edit builtins and `EnterWorktree` whatever the
+//! allowlist says, and the shell too unless the allowlist names commands
+//! (`Bash(git diff:*)`) and the permission mode holds Claude to them.
+//!
 //! `tools = Some("")` disables the whole toolbox, so no deny list is passed.
 //! The permission prompt tool is exempt from `--allowedTools`; Claude calls it
 //! itself.
@@ -127,13 +131,39 @@ pub fn disallowed_tools(allowed: Option<&[String]>, extra: &[String]) -> Vec<Str
     out
 }
 
+/// The allowlist and extra denials of a [`TurnRequest::read_only`] turn.
+fn read_only_tools(req: &TurnRequest) -> (Option<Vec<String>>, Vec<String>) {
+    let names = |t: &str, tool: &str| {
+        t.strip_prefix(tool)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('('))
+    };
+    // Bypass runs every command that is not denied outright.
+    let scoped_shell = |t: &str| {
+        req.permission_mode != PermissionMode::Bypass
+            && t.starts_with("Bash(")
+            && !matches!(t, "Bash()" | "Bash(*)" | "Bash(:*)")
+    };
+    let allowed = req.allowed_tools.as_ref().map(|a| {
+        a.iter()
+            .filter(|t| !EDIT_BUILTINS.iter().any(|e| names(t, e)))
+            .filter(|t| !names(t, "Bash") || scoped_shell(t))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let mut deny: Vec<String> = EDIT_BUILTINS.map(String::from).into();
+    deny.push("EnterWorktree".into());
+    if !allowed.iter().flatten().any(|t| scoped_shell(t)) {
+        deny.push("Bash".into());
+    }
+    (allowed, deny)
+}
+
 /// The permission flags:
 ///
 /// - `Bypass` skips every check; no prompt tool.
 /// - `Ask` routes anything outside `--allowedTools` to the human through
-///   [`prompt_tool`] on the turn's host MCP server. Without one there is
-///   nowhere to ask, so the turn falls back to `dontAsk`: hanging on an
-///   unanswerable prompt is worse than denying.
+///   [`prompt_tool`] on the turn's host MCP server. The provider refuses
+///   the turn without one; here it is `dontAsk`.
 /// - `Deny` is `dontAsk`.
 pub fn permission_args(mode: PermissionMode, host: Option<&HostMcp>) -> Vec<String> {
     let host = host.filter(|h| !h.url.is_empty() && !h.name.is_empty());
@@ -272,14 +302,20 @@ pub fn build(
     if !append.is_empty() {
         args.extend(["--append-system-prompt".into(), append]);
     }
-    let allowed = req.allowed_tools.as_deref();
+    let (allowed, mut deny) = if req.read_only {
+        read_only_tools(req)
+    } else {
+        (req.allowed_tools.clone(), Vec::new())
+    };
+    deny.extend(deny_builtins.iter().cloned());
+    let allowed = allowed.as_deref();
     if let Some(allowed) = allowed.filter(|a| !a.is_empty()) {
         args.extend(["--allowedTools".into(), allowed.join(",")]);
     }
     if req.tools.as_deref() != Some("") {
         args.extend([
             "--disallowedTools".into(),
-            disallowed_tools(allowed, deny_builtins).join(","),
+            disallowed_tools(allowed, &deny).join(","),
         ]);
     }
     if let Some(tools) = &req.tools {
@@ -399,6 +435,7 @@ mod tests {
         Some(HostMcp {
             name: "app".into(),
             url: url.into(),
+            ..Default::default()
         })
     }
 
@@ -695,6 +732,7 @@ mod tests {
             host_mcp: Some(HostMcp {
                 name: " ".into(),
                 url: "http://127.0.0.1:9/tok/mcp".into(),
+                ..Default::default()
             }),
             ..Default::default()
         };

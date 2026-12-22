@@ -54,6 +54,11 @@ pub struct TurnRequest {
     /// Claude `--tools`: the complete built-in toolbox. `Some("")` disables
     /// all tools where [`crate::ProviderCaps::can_disable_tools`].
     pub tools: Option<String>,
+    /// The turn must not change files, whatever `allowed_tools`, `tools` and
+    /// `permission_mode` (even `Bypass`) allow.
+    /// [`crate::ProviderCaps::read_only`] says how strictly the harness holds
+    /// to it. The app's own tools stay as `allowed_tools` grants them.
+    pub read_only: bool,
     /// What happens to a tool call outside `allowed_tools`. The default,
     /// `Deny`, refuses it; `Ask` routes it to a [`PermissionAsker`].
     pub permission_mode: PermissionMode,
@@ -65,7 +70,8 @@ pub struct TurnRequest {
     /// The durable id of this turn's user row, when the app stored one
     /// before the turn. [`crate::HistoryMode::App`] providers skip that row
     /// when they rebuild input (they append `prompt` themselves), so set it
-    /// or the prompt is sent twice.
+    /// or the prompt is sent twice. Empty keeps every row, for a turn that
+    /// continues the conversation with a prompt no row holds.
     pub user_message_id: MessageId,
     /// Pasted images, in marker order ([`crate::attach`]).
     pub images: Vec<UserImage>,
@@ -165,6 +171,20 @@ pub struct HostMcp {
     pub name: String,
     /// `http://127.0.0.1:<port>/<token>/mcp`.
     pub url: String,
+    /// Bare tool name → [`ToolSpec::title`], for the tools that set one.
+    pub titles: std::collections::BTreeMap<String, String>,
+}
+
+impl HostMcp {
+    /// The human name of `tool`: its title when it is one of this server's
+    /// tools and has one, else [`crate::permission::tool_label`].
+    pub fn tool_label(&self, tool: &str) -> String {
+        tool.trim()
+            .strip_prefix(&format!("mcp__{}__", self.name))
+            .and_then(|bare| self.titles.get(bare))
+            .cloned()
+            .unwrap_or_else(|| crate::permission::tool_label(tool))
+    }
 }
 
 /// One extra MCP server for a turn (`name` is the mcp config key). Set `url`
@@ -293,7 +313,8 @@ impl SteerInbox {
 /// One steer. `display` set means a "plain" steer (a chat follow-up): the
 /// text goes to the model as is, shows as a user row, and is acked only once
 /// really delivered. `None` is an orchestrator steer: it gets the
-/// [`format_steer_user_message`] prefix and is acked on receipt.
+/// [`STEER_PREFIX`] (or its own [`Steer::with_prefix`]) and is acked on
+/// receipt.
 #[derive(Debug)]
 pub struct Steer {
     /// The text the model receives.
@@ -303,6 +324,9 @@ pub struct Steer {
     /// `true` = delivered into the running turn. Dropping the steer unacked
     /// answers `false` and the app falls back to a new turn.
     pub ack: oneshot::Sender<bool>,
+    /// The line put above an orchestrator steer's text; `None` =
+    /// [`STEER_PREFIX`], empty = none. Ignored on plain steers.
+    pub prefix: Option<String>,
 }
 
 impl Steer {
@@ -317,9 +341,17 @@ impl Steer {
                 prompt: prompt.into(),
                 display,
                 ack,
+                prefix: None,
             },
             rx,
         )
+    }
+
+    /// Sets [`Steer::prefix`].
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
     }
 
     /// Whether `display` is set (a chat follow-up rather than an
@@ -350,7 +382,14 @@ impl Steer {
         if msg.is_empty() {
             return String::new();
         }
-        format_steer_user_message(msg)
+        self.prefixed(msg)
+    }
+
+    fn prefixed(&self, text: &str) -> String {
+        match self.prefix.as_deref().unwrap_or(STEER_PREFIX) {
+            "" => text.to_owned(),
+            p => format!("{p}\n{text}"),
+        }
     }
 
     /// The user row for a delivered plain steer; `None` for orchestrator steers
@@ -382,15 +421,18 @@ impl Steer {
     }
 }
 
+/// The default line above an orchestrator steer.
+pub const STEER_PREFIX: &str = "Steer (follow this; it supersedes earlier plan guidance):";
+
 /// The canonical steer text, used as a new agent's prompt suffix and as an
 /// in-flight user message.
 pub fn format_steer_user_message(summary: &str) -> String {
-    format!("Steer (follow this; it supersedes earlier plan guidance):\n{summary}")
+    format!("{STEER_PREFIX}\n{summary}")
 }
 
 /// One follow-up user message for a batch of steers (for providers that must
 /// cancel and send once). Plain steers join their prompts; orchestrator
-/// steers share one prefix.
+/// steers share one prefix, the first one's.
 pub fn follow_up_text(steers: &[Steer]) -> String {
     let parts: Vec<String> = if steers.iter().all(Steer::is_plain) {
         steers.iter().map(|s| s.plain_parts().0).collect()
@@ -402,10 +444,10 @@ pub fn follow_up_text(steers: &[Steer]) -> String {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    if joined.is_empty() || steers.iter().all(Steer::is_plain) {
-        return joined;
+    match steers.iter().find(|s| !s.is_plain()) {
+        Some(s) if !joined.is_empty() => s.prefixed(&joined),
+        _ => joined,
     }
-    format_steer_user_message(&joined)
 }
 
 /// Asks the human about a tool call. Returns promptly when the turn is
@@ -447,14 +489,24 @@ pub trait ToolHost: Send + Sync {
     /// Runs one call. Unknown and disallowed tools come back as error
     /// outcomes with fixed wording.
     async fn call(&self, name: &str, args: &str, meta: ToolCallMeta) -> ToolOutcome;
+    /// How the model should use these tools together, sent as the MCP
+    /// server's `instructions` when a client connects. In-process providers
+    /// do not send it: put it in the system prompt there.
+    fn instructions(&self) -> Option<String> {
+        None
+    }
 }
 
 /// One advertised tool.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolSpec {
     /// The bare tool name (`[A-Za-z0-9_-]`); MCP harnesses see it as
     /// `mcp__<server>__<name>`.
     pub name: String,
+    /// The human label, used in permission prompts
+    /// ([`HostMcp::tool_label`]) and sent as the MCP tool `title`; empty =
+    /// derived from the name.
+    pub title: String,
     /// What the tool does, for the model.
     pub description: String,
     /// The JSON schema of the arguments.
@@ -478,7 +530,8 @@ pub struct ToolOutcome {
     /// The output the model sees.
     pub text: String,
     /// Images the model sees after `text`. The MCP server sends them as
-    /// image content; the compatible provider drops them.
+    /// image content; the compatible provider replaces them
+    /// with a note.
     pub images: Vec<ToolImage>,
     /// Report the call as failed (the model sees an error result).
     pub is_error: bool,
@@ -511,11 +564,16 @@ mod tests {
             host_mcp: Some(HostMcp {
                 name: "app".into(),
                 url: "http://127.0.0.1:1/t/mcp".into(),
+                titles: [("ask".to_owned(), "Ask the human".to_owned())].into(),
             }),
             ..Default::default()
         };
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(serde_json::from_str::<TurnRequest>(&json).unwrap(), req);
+        let host = req.host_mcp.unwrap();
+        assert_eq!(host.tool_label("mcp__app__ask"), "Ask the human");
+        assert_eq!(host.tool_label("mcp__app__list_all"), "List all");
+        assert_eq!(host.tool_label("mcp__other__ask"), "Ask");
         let sparse: TurnRequest = serde_json::from_str(r#"{"prompt":"hi"}"#).unwrap();
         assert_eq!(sparse.prompt, "hi");
         let ev = AgentEvent::Step(crate::event::ToolStep {
@@ -597,6 +655,12 @@ mod tests {
             format_steer_user_message("a\n\nc")
         );
         assert_eq!(follow_up_text(&[]), "");
+        let (own, _) = Steer::new("go", None);
+        let own = own.with_prefix("From the conductor:");
+        assert_eq!(own.stdin_text(), "From the conductor:\ngo");
+        assert_eq!(follow_up_text(&[own]), "From the conductor:\ngo");
+        let (bare, _) = Steer::new("go", None);
+        assert_eq!(bare.with_prefix("").stdin_text(), "go");
     }
 
     #[tokio::test]

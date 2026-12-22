@@ -9,6 +9,7 @@ use base64::Engine as _;
 use saddler_core::attach::MAX_CHAT_ATTACHMENT_BYTES;
 use saddler_core::message::{
     BLOCK_IMAGE, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ImagePayload,
+    blank_input, late_tool_inputs,
 };
 use saddler_core::{Message, Role, StreamStatus, TurnRequest, UserImage};
 
@@ -122,6 +123,7 @@ pub fn harness_history(
     }
     let mut out = Vec::new();
     let mut call_ids: HashMap<String, String> = HashMap::new();
+    let late = late_tool_inputs(msgs);
     for m in &msgs[start..] {
         if !req.user_message_id.is_empty() && m.id == req.user_message_id {
             continue;
@@ -132,13 +134,30 @@ pub fn harness_history(
         ) {
             continue;
         }
-        out.extend(items_from_message(m, &mut call_ids, data_root));
+        out.extend(items_from_message(m, &mut call_ids, &late, data_root));
     }
+    answer_open_calls(&mut out);
     out.push(current_user_item(
         &req.with_turn_context(&req.prompt),
         &req.images,
     ));
     cap_history(out)
+}
+
+/// Answers calls whose turn stopped first: the API rejects a call without an
+/// output.
+fn answer_open_calls(items: &mut Vec<InputItem>) {
+    let answered: HashSet<String> = items
+        .iter()
+        .filter(|i| i.r#type == "function_call_output")
+        .map(|i| i.call_id.clone())
+        .collect();
+    for i in (0..items.len()).rev() {
+        if items[i].r#type == "function_call" && !answered.contains(&items[i].call_id) {
+            let output = function_output_item(&items[i].call_id, "interrupted");
+            items.insert(i + 1, output);
+        }
+    }
 }
 
 fn image_item(mime: &str, data: &str) -> InputContent {
@@ -153,6 +172,7 @@ fn image_item(mime: &str, data: &str) -> InputContent {
 fn items_from_message(
     m: &Message,
     call_ids: &mut HashMap<String, String>,
+    late: &HashMap<String, String>,
     data_root: Option<&Path>,
 ) -> Vec<InputItem> {
     let mut out = Vec::new();
@@ -204,7 +224,11 @@ fn items_from_message(
                     p.provider_tool_use_id.clone()
                 };
                 call_ids.insert(p.id.clone(), call_id.clone());
-                out.push(function_call_item(&call_id, &p.name, &p.input));
+                let input = late
+                    .get(&p.id)
+                    .filter(|_| blank_input(&p.input))
+                    .unwrap_or(&p.input);
+                out.push(function_call_item(&call_id, &p.name, input));
             }
             BLOCK_TOOL_RESULT => {
                 flush(&mut text, &mut out);

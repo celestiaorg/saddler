@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use saddler_core::ProviderStatus;
+use saddler_core::{Problem, ProviderStatus};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -48,7 +48,11 @@ pub async fn probe(cfg: &ClaudeConfig) -> ProviderStatus {
 
 /// stdout and whether the command exited 0. The child is killed if the
 /// caller's timeout drops this future.
-async fn output(cfg: &ClaudeConfig, bin: &str, args: &[&str]) -> std::io::Result<(Vec<u8>, bool)> {
+pub async fn output(
+    cfg: &ClaudeConfig,
+    bin: &str,
+    args: &[&str],
+) -> std::io::Result<(Vec<u8>, bool)> {
     let out = cfg
         .command(bin)
         .args(args)
@@ -154,6 +158,7 @@ pub fn classify(
     if path.is_empty() && version.is_empty() && binary_missing {
         return ProviderStatus {
             error: "Claude Code not detected".into(),
+            problem: Some(Problem::NotInstalled),
             ..Default::default()
         };
     }
@@ -167,6 +172,11 @@ pub fn classify(
             "Not logged in"
         }
         .into(),
+        problem: Some(if timed_out {
+            Problem::Other
+        } else {
+            Problem::NotSignedIn
+        }),
         ..Default::default()
     }
 }

@@ -110,6 +110,7 @@ impl ToolHost for Notes {
                 "properties": {"text": {"type": "string"}},
                 "required": ["text"],
             }),
+            ..Default::default()
         }]
     }
 

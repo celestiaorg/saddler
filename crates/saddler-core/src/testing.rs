@@ -9,7 +9,7 @@ use crate::error::ProviderError;
 use crate::event::{AgentEvent, ContextUsageTracker, TurnResult};
 use crate::provider::{
     Availability, Flags, HistoryMode, McpTransports, PermissionRoute, Provider, ProviderCaps,
-    ProviderStatus, SteerSupport, ToolDisplay, ToolTransport,
+    ProviderStatus, ReadOnlySupport, SteerSupport, ToolDisplay, ToolTransport,
 };
 use crate::turn::{TurnContext, TurnRequest};
 
@@ -66,6 +66,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     },
     structured_output: false,
     mcp_call_hold: None,
+    read_only: ReadOnlySupport::Tools,
 };
 
 impl ScriptedProvider {

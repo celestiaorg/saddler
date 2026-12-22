@@ -75,8 +75,8 @@ use std::sync::Arc;
 
 use saddler_core::attach::user_content_blocks;
 use saddler_core::{
-    AgentEvent, EventSink, HistoryMode, Message, MessageId, Provider, ProviderError, Role,
-    SessionId, StreamStatus, TurnContext, TurnRequest, TurnResult,
+    AgentEvent, EventSink, HistoryMode, HistorySource, Message, MessageId, Provider, ProviderError,
+    Role, SessionId, StreamStatus, TurnContext, TurnRequest, TurnResult,
 };
 use saddler_store::{NewMessage, NewSession, Session, SessionStore, StoreError, StoreHistory};
 use serde::Deserialize;
@@ -116,6 +116,33 @@ impl State {
     }
 }
 
+/// Where a turn's user message comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TurnInput {
+    /// A new user message, stored under `req.user_message_id` when set.
+    #[default]
+    New,
+    /// The user message already stored under this id: everything after it is
+    /// dropped.
+    Retry(MessageId),
+    /// The conversation as it stands (a turn that was cut off): `req.prompt`
+    /// tells the agent to go on, no row is added and none is dropped.
+    Continue,
+}
+
+/// A turn [`Sessions::prepare`] readied.
+#[non_exhaustive]
+pub struct PreparedTurn {
+    /// The request to run; [`std::mem::take`] it to pass it on.
+    pub req: TurnRequest,
+    /// For [`TurnContext::history`]; set for [`HistoryMode::App`] providers.
+    pub history: Option<Arc<dyn HistorySource>>,
+    session: SessionId,
+    provider: String,
+    /// The handle the session held before the turn.
+    held: String,
+}
+
 /// Runs turns on stored sessions, carrying the conversation across
 /// providers, forks and rewinds. Run one turn per session at a time.
 #[derive(Clone)]
@@ -148,19 +175,15 @@ impl Sessions {
         &self.store
     }
 
-    /// Runs one turn on `session_id`.
+    /// Runs one turn on `session_id`: [`Sessions::prepare`], the provider's
+    /// turn recorded through a [`saddler_store::Recorder`], then
+    /// [`Sessions::complete`]. An app that records or drives turns itself
+    /// calls those two.
     ///
-    /// Writes the user row (`prompt`, `display_text` and `images` through
-    /// [`user_content_blocks`]) unless `req.user_message_id` names a message
-    /// already in the session: then that row is reused, everything after it
-    /// is dropped, and the turn is a retry of it. Sets `req.session_id`,
-    /// `user_message_id`, `resume_session` and `fork_session`; when it
-    /// injects, prepends the preamble to `prompt` and sets `prompt_on_stdin`
-    /// (`display_text` defaults to the bare prompt). When it resumes, it sets
-    /// `resume_fallback_prompt` to that same preamble + prompt, so a harness
-    /// that lost the session still gets the conversation. Events go to `cx.sink`
-    /// and the store. The new provider handle is stored as the session's
-    /// `provider_ref`, owned by `provider`.
+    /// A `req.user_message_id` that names a message already in the session
+    /// makes it a [`TurnInput::Retry`], anything else a [`TurnInput::New`];
+    /// [`Sessions::run_turn_as`] takes the input explicitly. Events go to
+    /// `cx.sink` and the store.
     ///
     /// # Errors
     ///
@@ -172,44 +195,48 @@ impl Sessions {
         &self,
         session_id: &SessionId,
         provider: &dyn Provider,
-        mut req: TurnRequest,
+        req: TurnRequest,
+        cx: TurnContext,
+    ) -> Result<TurnResult, ProviderError> {
+        let id = &req.user_message_id;
+        let known = !id.is_empty()
+            && self
+                .store
+                .transcript(session_id)
+                .await
+                .map_err(store_err)?
+                .iter()
+                .any(|m| m.id == *id);
+        let input = if known {
+            TurnInput::Retry(id.clone())
+        } else {
+            TurnInput::New
+        };
+        self.run_turn_as(session_id, provider, input, req, cx).await
+    }
+
+    /// [`Sessions::run_turn`] with an explicit [`TurnInput`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Sessions::run_turn`]; also when a [`TurnInput::Retry`] names a
+    /// message that is not in the session.
+    pub async fn run_turn_as(
+        &self,
+        session_id: &SessionId,
+        provider: &dyn Provider,
+        input: TurnInput,
+        req: TurnRequest,
         mut cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
-        let store = &self.store;
-        let s = store
-            .get_session(session_id)
+        let mut turn = self
+            .prepare(session_id, provider, input, req)
             .await
-            .map_err(store_err)?
-            .ok_or_else(|| store_err(StoreError::NotFound("session", session_id.to_string())))?;
-        let st = State::of(&s);
-        let msgs = store.transcript(session_id).await.map_err(store_err)?;
-        let prior = self.user_row(session_id, provider, &mut req, &msgs).await?;
-
-        let held = s.provider_ref.clone().unwrap_or_default();
-        let owned =
-            !held.is_empty() && st.owner(&s) == provider.id() && provider.resume_handle_fits(&held);
-        let native_fork =
-            owned && st.fork && provider.caps().native_fork && self.parent_at_fork(&s).await;
-        let resume = owned && (!st.fork || native_fork);
-        req.session_id = session_id.clone();
-        req.resume_session = if resume { held.clone() } else { String::new() };
-        req.fork_session = native_fork;
-        match provider.caps().history {
-            HistoryMode::App => {
-                if cx.history.is_none() {
-                    let mut h = StoreHistory::new(store.clone());
-                    if let Some(root) = &self.image_root {
-                        h = h.with_image_root(root);
-                    }
-                    cx.history = Some(Arc::new(h));
-                }
-            }
-            _ if !resume => self.inject(&mut req, prior),
-            _ => req.resume_fallback_prompt = self.with_preamble(&req.prompt, prior),
-        }
-
+            .map_err(store_err)?;
+        cx.history = cx.history.or(turn.history.take());
+        let req = std::mem::take(&mut turn.req);
         let rec = Arc::new(saddler_store::Recorder::new(
-            store.clone(),
+            self.store.clone(),
             session_id,
             provider.id(),
             &req.model,
@@ -228,7 +255,7 @@ impl Sessions {
             Ok(r) => r,
             Err(e) => &e.partial,
         };
-        let kept = self.keep_ref(session_id, provider, &held, r).await;
+        let kept = self.complete(&turn, r).await;
         match out {
             Ok(r) => match recorded.and(kept) {
                 Ok(()) => Ok(r),
@@ -238,26 +265,95 @@ impl Sessions {
         }
     }
 
-    /// Writes (or, on a retry, reuses) the turn's user row; returns the
-    /// messages before it.
+    /// Readies a turn for [`Provider::run_turn`] without running it.
+    ///
+    /// Writes the user row (`prompt`, `display_text` and `images` through
+    /// [`user_content_blocks`]) as `input` says. Sets `req.session_id`,
+    /// `user_message_id`, `resume_session` and `fork_session`; when it
+    /// injects, prepends the preamble to `prompt` and sets `prompt_on_stdin`
+    /// (`display_text` defaults to the bare prompt). When it resumes, it sets
+    /// `resume_fallback_prompt` to that same preamble + prompt, so a harness
+    /// that lost the session still gets the conversation.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for an unknown session or retried message,
+    /// else the store's own failure.
+    pub async fn prepare(
+        &self,
+        session_id: &SessionId,
+        provider: &dyn Provider,
+        input: TurnInput,
+        mut req: TurnRequest,
+    ) -> saddler_store::Result<PreparedTurn> {
+        let store = &self.store;
+        let s = store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("session", session_id.to_string()))?;
+        let st = State::of(&s);
+        let msgs = store.transcript(session_id).await?;
+        let prior = self
+            .user_row(session_id, provider, input, &mut req, &msgs)
+            .await?;
+
+        let held = s.provider_ref.clone().unwrap_or_default();
+        let owned =
+            !held.is_empty() && st.owner(&s) == provider.id() && provider.resume_handle_fits(&held);
+        let native_fork =
+            owned && st.fork && provider.caps().native_fork && self.parent_at_fork(&s).await;
+        let resume = owned && (!st.fork || native_fork);
+        req.session_id = session_id.clone();
+        req.resume_session = if resume { held.clone() } else { String::new() };
+        req.fork_session = native_fork;
+        let mut history: Option<Arc<dyn HistorySource>> = None;
+        match provider.caps().history {
+            HistoryMode::App => {
+                let mut h = StoreHistory::new(store.clone());
+                if let Some(root) = &self.image_root {
+                    h = h.with_image_root(root);
+                }
+                history = Some(Arc::new(h));
+            }
+            _ if !resume => self.inject(&mut req, prior),
+            _ => req.resume_fallback_prompt = self.with_preamble(&req.prompt, prior),
+        }
+        Ok(PreparedTurn {
+            req,
+            history,
+            session: session_id.clone(),
+            provider: provider.id().to_owned(),
+            held,
+        })
+    }
+
+    /// Writes (or reuses) the turn's user row; returns the messages before
+    /// the prompt.
     async fn user_row<'a>(
         &self,
         session_id: &SessionId,
         provider: &dyn Provider,
+        input: TurnInput,
         req: &mut TurnRequest,
         msgs: &'a [Message],
-    ) -> Result<&'a [Message], ProviderError> {
-        let reuse = (!req.user_message_id.is_empty())
-            .then(|| msgs.iter().position(|m| m.id == req.user_message_id))
-            .flatten();
-        if let Some(i) = reuse {
-            if i + 1 < msgs.len() {
-                self.store
-                    .truncate_after(session_id, &msgs[i].id)
-                    .await
-                    .map_err(store_err)?;
+    ) -> saddler_store::Result<&'a [Message]> {
+        match input {
+            TurnInput::New => {}
+            TurnInput::Retry(id) => {
+                let i = msgs
+                    .iter()
+                    .position(|m| m.id == id)
+                    .ok_or_else(|| StoreError::NotFound("message", id.to_string()))?;
+                if i + 1 < msgs.len() {
+                    self.store.truncate_after(session_id, &id).await?;
+                }
+                req.user_message_id = id;
+                return Ok(&msgs[..i]);
             }
-            return Ok(&msgs[..i]);
+            TurnInput::Continue => {
+                req.user_message_id = MessageId::default();
+                return Ok(msgs);
+            }
         }
         let row = self
             .store
@@ -272,8 +368,7 @@ impl Sessions {
                     ..Default::default()
                 },
             )
-            .await
-            .map_err(store_err)?;
+            .await?;
         req.user_message_id = row.id;
         Ok(msgs)
     }
@@ -329,38 +424,73 @@ impl Sessions {
             .unwrap_or(false)
     }
 
-    /// Stores a new handle from the turn and marks `provider` as its owner.
-    async fn keep_ref(
+    /// Ends a prepared turn: stores the provider handle `result` brought
+    /// back as the session's `provider_ref`, owned by the turn's provider.
+    /// After a failed turn pass [`ProviderError::partial`].
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    pub async fn complete(
         &self,
-        session_id: &SessionId,
-        provider: &dyn Provider,
-        held: &str,
-        r: &TurnResult,
+        turn: &PreparedTurn,
+        result: &TurnResult,
     ) -> saddler_store::Result<()> {
         let stored = self
             .store
-            .get_session(session_id)
+            .get_session(&turn.session)
             .await?
             .and_then(|s| s.provider_ref)
             .unwrap_or_default();
-        let latest = if r.session_id.is_empty() {
-            stored.clone()
+        let latest = if result.session_id.is_empty() {
+            &stored
         } else {
-            r.session_id.clone()
+            &result.session_id
         };
-        if latest.is_empty() || latest == held {
+        if latest.is_empty() || *latest == turn.held {
             return Ok(());
         }
-        if latest != stored {
-            self.store
-                .set_provider_ref(session_id, Some(&latest))
-                .await?;
-        }
+        self.adopt_handle(&turn.session, &turn.provider, latest)
+            .await
+    }
+
+    /// Makes `handle`, a provider session `provider_id` already holds for
+    /// this conversation, the one its next turn resumes: for chats an app
+    /// ran before it used [`Sessions`]. The transcript and the session's
+    /// own `provider` stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for an unknown session, else the store's own
+    /// failure.
+    pub async fn adopt_handle(
+        &self,
+        session_id: &SessionId,
+        provider_id: &str,
+        handle: &str,
+    ) -> saddler_store::Result<()> {
+        self.store
+            .set_provider_ref(session_id, Some(handle))
+            .await?;
         self.store
             .patch_config(
                 session_id,
-                &json!({CONFIG_KEY: {"provider": provider.id(), "fork": null}}),
+                &json!({CONFIG_KEY: {"provider": provider_id, "fork": null}}),
             )
+            .await
+    }
+
+    /// Drops the provider handle, so the next turn starts a fresh provider
+    /// session from the stored transcript.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for an unknown session, else the store's own
+    /// failure.
+    pub async fn invalidate_handle(&self, session_id: &SessionId) -> saddler_store::Result<()> {
+        self.store.set_provider_ref(session_id, None).await?;
+        self.store
+            .patch_config(session_id, &json!({CONFIG_KEY: {"fork": null}}))
             .await
     }
 
@@ -435,10 +565,7 @@ impl Sessions {
         to_message: &MessageId,
     ) -> saddler_store::Result<()> {
         self.store.truncate_after(session_id, to_message).await?;
-        self.store.set_provider_ref(session_id, None).await?;
-        self.store
-            .patch_config(session_id, &json!({CONFIG_KEY: {"fork": null}}))
-            .await
+        self.invalidate_handle(session_id).await
     }
 }
 

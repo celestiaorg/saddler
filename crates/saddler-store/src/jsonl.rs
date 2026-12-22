@@ -2,7 +2,8 @@
 //!
 //! `<dir>/<session id>.jsonl` holds one record per line. The first line is the
 //! session header; every later write appends a record (message, block,
-//! completion, provider ref, status, config patch, truncate tombstone) and
+//! block update, completion, provider ref, status, config patch, truncate or
+//! remove tombstone) and
 //! reads replay the log. Nothing is rewritten in place.
 //!
 //! - **Forks** write a new log: the header (with the parent and fork message)
@@ -59,6 +60,10 @@ enum Record {
         message: String,
         block: ContentBlock,
     },
+    UpdateBlock {
+        message: String,
+        block: ContentBlock,
+    },
     Complete {
         message: String,
         status: StreamStatus,
@@ -81,6 +86,9 @@ enum Record {
     },
     Truncate {
         after: String,
+    },
+    Remove {
+        messages: Vec<MessageId>,
     },
 }
 
@@ -106,6 +114,17 @@ impl Log {
                     m.content.push(block);
                 }
             }
+            Record::UpdateBlock { message, block } => {
+                if let Some(old) = self
+                    .message(&message)
+                    .and_then(|m| m.content.iter_mut().find(|b| b.id == block.id))
+                {
+                    *old = ContentBlock {
+                        created_at: old.created_at,
+                        ..block
+                    };
+                }
+            }
             Record::Complete {
                 message,
                 status,
@@ -126,6 +145,9 @@ impl Log {
                 if let Some(i) = self.messages.iter().position(|m| m.id.as_str() == after) {
                     self.messages.truncate(i + 1);
                 }
+            }
+            Record::Remove { messages } => {
+                self.messages.retain(|m| !messages.contains(&m.id));
             }
             r => apply_session(&mut self.session, r),
         }
@@ -491,6 +513,26 @@ impl SessionStore for JsonlStore {
             .await
     }
 
+    async fn update_block(&self, message: &MessageId, block: ContentBlock) -> Result<()> {
+        let message = message.to_string();
+        self.call(move |ix| {
+            let holders = ix.holders(&message)?;
+            let path = ix.path(&holders[0]);
+            let known = replay(&path, &fs::read(&path)?)?
+                .message(&message)
+                .is_some_and(|m| m.content.iter().any(|b| b.id == block.id));
+            if !known {
+                return Err(StoreError::NotFound("block", block.id));
+            }
+            ix.fan_out(
+                &message.clone(),
+                Record::UpdateBlock { message, block },
+                false,
+            )
+        })
+        .await
+    }
+
     async fn complete_message(&self, message: &MessageId, c: Completion) -> Result<()> {
         let message = message.to_string();
         self.call(move |ix| {
@@ -523,6 +565,25 @@ impl SessionStore for JsonlStore {
             let at = ix.position(&session, &message)?;
             ix.append(&session, &Record::Truncate { after: message }, false)?;
             let dropped = ix.entry(&session)?.messages.split_off(at + 1);
+            ix.release(&session, dropped);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn remove_messages(&self, session: &SessionId, messages: &[MessageId]) -> Result<()> {
+        let (session, messages) = (session.to_string(), messages.to_vec());
+        self.call(move |ix| {
+            let ids = &ix.entry(&session)?.messages;
+            let (dropped, kept): (Vec<String>, Vec<String>) = ids
+                .iter()
+                .cloned()
+                .partition(|id| messages.iter().any(|m| m == id.as_str()));
+            if dropped.is_empty() {
+                return Ok(());
+            }
+            ix.append(&session, &Record::Remove { messages }, false)?;
+            ix.entry(&session)?.messages = kept;
             ix.release(&session, dropped);
             Ok(())
         })
@@ -659,6 +720,19 @@ mod tests {
             )
             .await
             .unwrap();
+        let gone = say(&store, &s.id, "gone").await;
+        store.remove_messages(&s.id, &[gone.id]).await.unwrap();
+        let widget = store.transcript(&s.id).await.unwrap()[0].content[1].clone();
+        store
+            .update_block(
+                &m.id,
+                ContentBlock {
+                    content_json: r#"{"z":"ü"}"#.into(),
+                    ..widget
+                },
+            )
+            .await
+            .unwrap();
         store.set_provider_ref(&s.id, Some("r1")).await.unwrap();
         store
             .set_status(&s.id, SessionStatus::Streaming)
@@ -684,7 +758,8 @@ mod tests {
         assert_eq!(got.provider_ref.as_deref(), Some("r1"));
         assert_eq!(got.config, json!({"title": "x"}));
         assert_eq!(after.1[0].duration_ms, 7);
-        assert_eq!(after.1[0].content[1].content_json, r#"{"z":"é"}"#);
+        assert_eq!(after.1.len(), 1);
+        assert_eq!(after.1[0].content[1].content_json, r#"{"z":"ü"}"#);
     }
 
     #[tokio::test]

@@ -331,6 +331,23 @@ async fn close_clears_pidfile() {
 }
 
 #[tokio::test]
+async fn a_replaced_bridge_leaves_the_new_pidfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = write_fake_bridge(dir.path());
+    let log_dir = dir.path().join("logs");
+    let start = async || {
+        Bridge::start(cfg(&bin, &log_dir), &CancellationToken::new())
+            .await
+            .unwrap()
+    };
+    let (old, new) = (start().await, start().await);
+    old.close().await;
+    assert_eq!(reap::read_bridge_pidfile(&log_dir), Some(new.pid()));
+    new.close().await;
+    assert_eq!(reap::read_bridge_pidfile(&log_dir), None);
+}
+
+#[tokio::test]
 async fn cwd_bridge_creates_project_dirs() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();

@@ -150,6 +150,8 @@ pub struct ProviderCaps {
     /// harness may fail the call on its own, so the app should answer before
     /// (e.g. end the call and ask again later).
     pub mcp_call_hold: Option<Duration>,
+    /// How strictly it enforces [`TurnRequest::read_only`].
+    pub read_only: ReadOnlySupport,
 }
 
 /// [`ProviderCaps::mcp_call_hold`] of a harness on the MCP SDK's 60 second
@@ -187,6 +189,7 @@ impl ProviderCaps {
         },
         structured_output: false,
         mcp_call_hold: None,
+        read_only: ReadOnlySupport::None,
     };
 
     /// Fails a request that needs a capability `label` lacks, so it is not
@@ -200,6 +203,12 @@ impl ProviderCaps {
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
                 format!("{label} does not support structured output (output_schema)"),
+            ));
+        }
+        if req.read_only && self.read_only == ReadOnlySupport::None {
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                format!("{label} does not support read-only turns (read_only)"),
             ));
         }
         Ok(())
@@ -241,6 +250,26 @@ pub enum SteerSupport {
     /// Live when the backend allows, else cancel-and-follow-up inside the
     /// same `run_turn`.
     LiveOrRestart,
+}
+
+/// What holds a [`TurnRequest::read_only`] turn back from writing. The app's
+/// own tools are never part of it: allow only read-only ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadOnlySupport {
+    /// Not enforced: [`ProviderCaps::check`] fails the turn.
+    None,
+    /// The harness's own plan mode, which the model follows and the harness
+    /// may not enforce for every command (Cursor).
+    Mode,
+    /// The harness's edit tools are refused, and so is its shell except for
+    /// commands the allowlist names (Claude `Bash(git diff:*)`) or a human
+    /// approves under [`crate::PermissionMode::Ask`] (Claude, ACP). The
+    /// compatible harness has no tools of its own.
+    Tools,
+    /// An OS sandbox blocks writes; read-only shell commands still run
+    /// (Codex).
+    Sandbox,
 }
 
 /// Who keeps the conversation between turns.
@@ -315,6 +344,24 @@ pub struct ProviderStatus {
     pub login_hint: String,
     /// A user-facing reason when not ready.
     pub error: String,
+    /// What `error` is about, for apps with their own wording; `None` when
+    /// ready.
+    pub problem: Option<Problem>,
+}
+
+/// Why a provider is not ready ([`ProviderStatus::problem`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Problem {
+    /// The CLI or bridge is missing.
+    NotInstalled,
+    /// The provider's config lacks something (a base URL).
+    NotConfigured,
+    /// No login or key, or it was refused.
+    NotSignedIn,
+    /// Anything else: a probe timed out or failed, the endpoint is down.
+    Other,
 }
 
 #[cfg(test)]
@@ -341,5 +388,15 @@ mod tests {
             ..caps
         };
         assert!(on.check(&schema, "X").is_ok());
+        let ro = TurnRequest {
+            read_only: true,
+            ..Default::default()
+        };
+        assert!(caps.check(&ro, "X").is_err());
+        let on = ProviderCaps {
+            read_only: ReadOnlySupport::Tools,
+            ..caps
+        };
+        assert!(on.check(&ro, "X").is_ok());
     }
 }

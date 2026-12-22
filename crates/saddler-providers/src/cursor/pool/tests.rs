@@ -41,7 +41,7 @@ fn bare_pool() -> Pool {
 }
 
 async fn ensure(f: &Fixture, wt: &Path) -> Result<Reservation, PoolError> {
-    ensure_key(f, wt, &f.pool.cfg.api_key.clone()).await
+    ensure_key(f, wt, &f.pool.cfg().api_key.clone()).await
 }
 
 async fn ensure_key(f: &Fixture, wt: &Path, key: &str) -> Result<Reservation, PoolError> {
@@ -63,6 +63,7 @@ fn entry(r: Arc<CursorRunner>, age: u64) -> Entry {
         bridge: None,
         runner: Some(r),
         last_used: Instant::now() + Duration::from_secs(age),
+        cfg: Arc::default(),
     }
 }
 
@@ -429,4 +430,45 @@ async fn key_change_restarts_the_bridge() {
     assert_eq!(f.pool.state.lock().await.entries.len(), 1);
     drop(r2);
     f.pool.close().await;
+}
+
+/// A config change replaces a cwd's bridge on its next turn; a turn running
+/// on the old bridge finishes there. Attribution switches need no restart.
+#[tokio::test]
+async fn config_change_retires_the_bridge() {
+    let f = fixture(true);
+    let wt = tempfile::tempdir().unwrap();
+    let r1 = ensure(&f, wt.path()).await.unwrap();
+    let b1 = r1.runner.bridge.clone();
+    let with = |tweak: &dyn Fn(&mut CursorConfig)| {
+        let mut c = (*f.pool.cfg()).clone();
+        tweak(&mut c);
+        f.pool.set_cfg(c);
+    };
+
+    with(&|c| c.attribute_commits = true);
+    let same = ensure(&f, wt.path()).await.unwrap();
+    assert!(Arc::ptr_eq(&same.runner.bridge, &b1));
+    drop(same);
+
+    with(&|c| c.strict_config = true);
+    let r2 = ensure(&f, wt.path()).await.unwrap();
+    let b2 = r2.runner.bridge.clone();
+    assert!(!Arc::ptr_eq(&b2, &b1) && r2.runner.strict_config);
+    assert!(b1.alive(), "a running turn lost its bridge");
+    drop(r1);
+    wait_for(Duration::from_secs(5), "retired bridge closed", || {
+        !b1.alive()
+    })
+    .await;
+
+    f.pool.close_when_idle().await;
+    assert!(b2.alive(), "a running turn lost its bridge");
+    drop(r2);
+    wait_for(Duration::from_secs(5), "busy bridge closed", || !b2.alive()).await;
+    let r3 = ensure(&f, wt.path()).await.unwrap();
+    let b3 = r3.runner.bridge.clone();
+    drop(r3);
+    f.pool.close_when_idle().await;
+    assert!(!b3.alive(), "an idle bridge closes at once");
 }

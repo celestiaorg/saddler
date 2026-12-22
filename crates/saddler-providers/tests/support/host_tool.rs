@@ -40,11 +40,13 @@ impl ToolHost for Host {
                     "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
                     "required": ["a", "b"],
                 }),
+                ..Default::default()
             },
             ToolSpec {
                 name: "secret".into(),
                 description: "Returns the secret.".into(),
                 schema: json!({"type": "object", "properties": {}}),
+                ..Default::default()
             },
         ]
     }

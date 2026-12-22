@@ -559,6 +559,7 @@ async fn runner_end_to_end_smoke() {
     r.host_mcp = Some(HostMcp {
         name: "app".into(),
         url: mcp.url.clone(),
+        ..Default::default()
     });
     let (res, evs) = live_run(bin, &key, wt.path().to_path_buf(), r).await;
     assert!(

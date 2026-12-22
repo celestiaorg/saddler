@@ -150,7 +150,8 @@ pub struct ToolResultEvent {
     /// The tool name when the provider reports it (Claude does not).
     pub name: String,
     /// Full arguments when the provider only attaches them on completion
-    /// (Codex MCP); empty otherwise.
+    /// (Codex MCP); empty otherwise. Those also came as an
+    /// [`AgentEvent::ToolInput`] just before.
     pub input: String,
     /// The tool output as text, verbatim from the harness.
     pub text: String,
@@ -239,6 +240,16 @@ pub enum AgentEvent {
     /// The model called a tool. Its [`ToolResult`](AgentEvent::ToolResult)
     /// follows with the same `id`.
     Step(ToolStep),
+    /// The final arguments of an earlier `Step`, from a provider that only
+    /// has them once the call ends (Codex MCP calls). Comes before the
+    /// call's [`ToolResult`](AgentEvent::ToolResult); replace the arguments
+    /// shown so far. The recorder updates the stored `tool_use` block.
+    ToolInput {
+        /// The [`ToolStep::id`] this belongs to.
+        id: String,
+        /// The verbatim input JSON.
+        input: String,
+    },
     /// A tool finished.
     ToolResult(ToolResultEvent),
     /// Latest context footprint (live meter; not recorded).
@@ -314,6 +325,7 @@ impl AgentEvent {
             Self::ThinkingDelta { .. } => "thinking_delta",
             Self::ThinkingTokens { .. } => "thinking_tokens",
             Self::Step(_) => "step",
+            Self::ToolInput { .. } => "tool_input",
             Self::ToolResult(_) => "tool_result",
             Self::Usage(_) => "usage",
             Self::Notice { .. } => "notice",

@@ -2,6 +2,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest, Sha256};
+
 use super::*;
 use crate::cursor::testserver::{TestServer, serve};
 
@@ -55,11 +59,16 @@ fn endpoints(base: &str) -> AuthEndpoints {
     }
 }
 
+fn events() -> broadcast::Sender<CursorKeyEvent> {
+    broadcast::Sender::new(16)
+}
+
 fn auth(base: &str, dir: &tempfile::TempDir) -> Arc<Auth> {
     Arc::new(Auth::new(
         dir.path().join("cursor-usage-auth.json"),
         endpoints(base),
         "",
+        events(),
     ))
 }
 
@@ -80,7 +89,7 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 
 #[test]
 fn pkce_shape() {
-    let a = Auth::new(PathBuf::new(), AuthEndpoints::default(), "");
+    let a = Auth::new(PathBuf::new(), AuthEndpoints::default(), "", events());
     let (p, q) = (a.pkce().unwrap(), a.pkce().unwrap());
     assert!(
         p.url
@@ -245,7 +254,7 @@ async fn mint_body_and_expiry() {
     assert_eq!(body["name"], DEFAULT_KEY_NAME);
     assert_eq!(body["expiresAtMs"], exp);
 
-    let named = Auth::new(dir.path().join("f"), endpoints(&srv.url), "Desk");
+    let named = Auth::new(dir.path().join("f"), endpoints(&srv.url), "Desk", events());
     named.mint("sess").await.unwrap();
     assert!(seen.lock()[1].body.contains(r#""name":"Desk""#));
 }
@@ -490,7 +499,9 @@ async fn logout_revokes_and_removes_tokens() {
         },
     )
     .unwrap();
+    let mut events = a.events.subscribe();
     a.logout().await.unwrap();
+    assert_eq!(events.try_recv(), Ok(CursorKeyEvent::Revoked));
     assert_eq!(read_session(&a.path), None);
     let req = seen.lock()[0].clone();
     assert_eq!(
@@ -498,6 +509,7 @@ async fn logout_revokes_and_removes_tokens() {
         ("/revoke", "Bearer sess", r#"{"id":7}"#)
     );
     a.logout().await.unwrap();
+    assert!(events.try_recv().is_err(), "no key was left to revoke");
 }
 
 /// Opt-in: `SADDLER_LIVE=1 cargo test -p saddler-providers live_start_login

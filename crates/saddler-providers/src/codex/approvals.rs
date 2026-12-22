@@ -7,7 +7,7 @@
 //! legacy `execCommandApproval` / `applyPatchApproval`). They become the
 //! same permission cards as Claude's prompt tool. MCP elicitations always
 //! auto-accept so the app's own tools never double-prompt. `Deny` declines
-//! without asking.
+//! without asking, and so does `Ask` with nobody to ask.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,16 +30,6 @@ pub fn approval_policy(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Bypass | PermissionMode::Deny => "never",
         PermissionMode::Ask => "on-request",
-    }
-}
-
-/// Whether the turn installs the human approval handler: never under bypass
-/// (auto-accept stays), and only with someone to ask unless denying.
-pub fn routes_to_human(mode: PermissionMode, has_asker: bool) -> bool {
-    match mode {
-        PermissionMode::Bypass => false,
-        PermissionMode::Deny => true,
-        PermissionMode::Ask => has_asker,
     }
 }
 
@@ -94,11 +84,8 @@ pub async fn handle(
     let Some(tool) = approval_tool(method) else {
         return auto_approve(method, params).unwrap_or_default();
     };
-    if mode == PermissionMode::Deny {
+    let Some(asker) = asker.filter(|_| mode != PermissionMode::Deny) else {
         return approval_response(method, &PermissionDecision::default(), params);
-    }
-    let Some(asker) = asker else {
-        return auto_approve(method, params).unwrap_or_default();
     };
     let input = enrich_params(method, params, file_items);
     let ask = asker.ask(PermissionRequest {
@@ -214,14 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn policy_and_routing() {
+    fn policy() {
         assert_eq!(approval_policy(PermissionMode::Bypass), "never");
         assert_eq!(approval_policy(PermissionMode::Ask), "on-request");
         assert_eq!(approval_policy(PermissionMode::Deny), "never");
-        assert!(!routes_to_human(PermissionMode::Bypass, true));
-        assert!(routes_to_human(PermissionMode::Deny, false));
-        assert!(routes_to_human(PermissionMode::Ask, true));
-        assert!(!routes_to_human(PermissionMode::Ask, false));
     }
 
     #[test]
@@ -327,10 +310,7 @@ mod tests {
             &items,
         )
         .await;
-        assert_eq!(
-            got["decision"], "acceptForSession",
-            "nobody to ask auto-accepts"
-        );
+        assert_eq!(got["decision"], "decline", "nobody to ask");
     }
 
     #[tokio::test]

@@ -406,6 +406,25 @@ impl SessionStore for SqliteStore {
         .await
     }
 
+    async fn update_block(&self, message: &MessageId, b: ContentBlock) -> Result<()> {
+        let message = message.to_string();
+        self.call(move |c, p| {
+            let n = c.execute(
+                &q(
+                    p,
+                    "UPDATE {p}message_content SET type = ?3, content_json = ?4
+                     WHERE message_id = ?1 AND id = ?2",
+                ),
+                params![message, b.id, b.r#type, b.content_json],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound("block", b.id));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn complete_message(&self, message: &MessageId, done: Completion) -> Result<()> {
         let message = message.to_string();
         self.call(move |c, p| {
@@ -503,6 +522,24 @@ impl SessionStore for SqliteStore {
                 ),
                 params![session, at],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn remove_messages(&self, session: &SessionId, messages: &[MessageId]) -> Result<()> {
+        let (session, messages) = (session.to_string(), messages.to_vec());
+        self.call(move |c, p| {
+            if get_session(c, p, &session)?.is_none() {
+                return Err(StoreError::NotFound("session", session));
+            }
+            let mut st = c.prepare(&q(
+                p,
+                "DELETE FROM {p}session_message WHERE session_id = ?1 AND message_id = ?2",
+            ))?;
+            for m in &messages {
+                st.execute([session.as_str(), m.as_str()])?;
+            }
             Ok(())
         })
         .await

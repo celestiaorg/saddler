@@ -14,7 +14,8 @@
 //! | `ephemeral` | `ephemeral` thread (not persisted) |
 //! | steers | `turn/steer` (30 s each) |
 //! | cancel | `turn/interrupt` + process-group kill |
-//! | read-only allowlist, `tools = Some("")` | `read-only` sandbox with network (`gh pr view`) |
+//! | `read_only`, read-only allowlist, `tools = Some("")` | `read-only` sandbox with network (`gh pr view`); exceptions are declined without a human |
+//! | `read_only` | file changes and wider permissions are declined even with a human |
 //! | `PermissionMode::Bypass` | `danger-full-access`, approvals `never` |
 //! | in an external sandbox ([`RunConfig::external_sandbox`]) | `danger-full-access`; a read-only turn gets approvals `untrusted`, declined without a human |
 //!
@@ -31,11 +32,13 @@
 //! allowed tools; the host server refuses the rest too. MCP tools are
 //! auto-approved through each server's `default_tools_approval_mode`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use saddler_core::attach::images_in_marker_order;
+use saddler_core::message::blank_input;
 use saddler_core::permission::server_tools;
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, Flags, McpServerStatus, PermissionMode,
@@ -45,12 +48,13 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::codex::approvals::{self, FileItems, approval_policy, routes_to_human};
+use crate::codex::approvals::{self, FileItems, approval_policy, approval_tool};
 use crate::codex::client::Client;
 use crate::codex::items::{TurnState, item_completed, item_started, turn_usage};
 use crate::codex::mcp::{McpServer, config_overrides};
 use crate::codex::rpc::{BoxFuture, Ctx, NotifyFn};
-use crate::codex::server::{CLIENT_NAME, Server, ServerConfig};
+use crate::ClientInfo;
+use crate::codex::server::{Server, ServerConfig};
 use crate::codex::types::{
     SandboxPolicy, ThreadStartParams, TurnStartParams, TurnSteerParams, UserInput,
 };
@@ -87,6 +91,8 @@ pub struct RunConfig {
     /// Runs inside a sandbox of the app's, which stands in for Codex's own
     /// ([`full_access`], [`approval_for`]).
     pub external_sandbox: bool,
+    /// Sent in the handshake; its name is the thread's `serviceName`.
+    pub client: ClientInfo,
 }
 
 /// Runs one turn on a fresh app-server (see the module docs for the request
@@ -124,6 +130,7 @@ pub async fn run(
         api_key,
         config_overrides: overrides,
         env_scrub,
+        client: rc.client.clone(),
     };
     let ctx = Ctx::new(cx.cancel.clone());
     let srv = Server::start(&cfg, &ctx)
@@ -153,19 +160,25 @@ async fn drive(
 ) -> Result<TurnResult, ProviderError> {
     let client = Client::new(srv.conn().clone());
     let file_items = FileItems::default();
-    let has_asker = cx.permissions.is_some();
     let mut mode = req.permission_mode;
-    // Without Codex's sandbox, only approvals keep a read-only turn read-only.
-    if rc.external_sandbox && read_only(req) && !routes_to_human(mode, has_asker) {
+    // An approved exception runs outside the read-only sandbox, and an external
+    // sandbox has none: only a human may approve one.
+    if read_only(req) && mode == PermissionMode::Bypass {
         mode = PermissionMode::Deny;
     }
-    if routes_to_human(mode, has_asker) {
+    if mode != PermissionMode::Bypass {
         let asker = cx.permissions.clone();
         let cancel = cx.cancel.clone();
         let items = file_items.clone();
+        let no_edits = req.read_only;
         srv.conn()
             .on_server_request(Some(Arc::new(move |method: String, params: String| {
                 let (asker, cancel, items) = (asker.clone(), cancel.clone(), items.clone());
+                let edits = matches!(approval_tool(&method), Some("Edit" | "Permissions"));
+                let mode = match no_edits && edits {
+                    true => PermissionMode::Deny,
+                    false => mode,
+                };
                 Box::pin(async move {
                     Ok(
                         approvals::handle(&method, &params, mode, asker.as_ref(), &cancel, &items)
@@ -186,7 +199,7 @@ async fn drive(
         approval_policy: approval.into(),
         sandbox: sandbox.into(),
         developer_instructions: req.system_prompt.clone(),
-        service_name: CLIENT_NAME.into(),
+        service_name: rc.client.name.clone(),
         ephemeral: req.ephemeral.then_some(true),
         ..Default::default()
     };
@@ -340,6 +353,8 @@ async fn consume_turn(
     let partials = req.include_partials;
     let handler: NotifyFn = {
         let (state, emitter) = (Arc::clone(&state), Arc::clone(&emitter));
+        // Calls whose step came without arguments.
+        let argless = Mutex::new(HashSet::new());
         Arc::new(move |method: &str, params: &str| {
             let v = || serde_json::from_str::<Value>(params).unwrap_or_default();
             let text_of = |v: &Value, k: &str| {
@@ -400,6 +415,20 @@ async fn consume_turn(
                 "thread/tokenUsage/updated" => Some(state.lock().observe_usage(params)),
                 _ => None,
             };
+            match &ev {
+                Some(AgentEvent::Step(s)) if blank_input(&s.input) => {
+                    argless.lock().insert(s.id.clone());
+                }
+                Some(AgentEvent::ToolResult(r))
+                    if argless.lock().remove(&r.id) && !blank_input(&r.input) =>
+                {
+                    emitter.emit(AgentEvent::ToolInput {
+                        id: r.id.clone(),
+                        input: r.input.clone(),
+                    });
+                }
+                _ => {}
+            }
             if let Some(ev) = ev {
                 emitter.emit(ev);
             }
@@ -676,9 +705,10 @@ pub fn full_access() -> (&'static str, SandboxPolicy) {
     )
 }
 
-/// A read-only allowlist or `tools = Some("")`.
+/// [`TurnRequest::read_only`], a read-only allowlist or `tools = Some("")`.
 fn read_only(req: &TurnRequest) -> bool {
-    req.tools.as_deref() == Some("") || read_only_allowlist(req.allowed_tools.as_deref())
+    req.read_only
+        || req.tools.as_deref() == Some("") || read_only_allowlist(req.allowed_tools.as_deref())
 }
 
 /// The approval policy. A read-only turn in an external sandbox, which has
@@ -1024,6 +1054,7 @@ mod tests {
             host_mcp: Some(saddler_core::HostMcp {
                 name: "app".into(),
                 url: "http://127.0.0.1:1/t/mcp".into(),
+                ..Default::default()
             }),
             mcp_servers: vec![
                 saddler_core::McpAttach {

@@ -267,7 +267,7 @@ impl Harness<'_> {
     #[allow(clippy::too_many_arguments)]
     fn round_error(
         &self,
-        e: RoundError,
+        e: ClientError,
         req: &TurnRequest,
         start: Instant,
         text: &str,
@@ -276,8 +276,8 @@ impl Harness<'_> {
         resp_id: &str,
     ) -> ProviderError {
         match e {
-            RoundError::Canceled => self.canceled(req, start, text, usage, total, resp_id),
-            RoundError::Failed(msg) => ProviderError::failed(msg)
+            ClientError::Canceled => self.canceled(req, start, text, usage, total, resp_id),
+            e => ProviderError::from(e)
                 .with_partial(self.result(req, start, text, usage, total, resp_id)),
         }
     }
@@ -314,7 +314,7 @@ impl Harness<'_> {
         input: &[InputItem],
         tools: &[Tool],
         emitter: &TurnEmitter,
-    ) -> Result<Round, RoundError> {
+    ) -> Result<Round, ClientError> {
         let api = self.client.api;
         let mut body = match api {
             CompatibleApi::Responses => serde_json::to_value(Request {
@@ -328,7 +328,7 @@ impl Harness<'_> {
                 parallel_tool_calls: true,
                 ..Default::default()
             })
-            .map_err(|e| RoundError::Failed(e.to_string()))?,
+            .map_err(|e| ClientError::Failed(e.to_string()))?,
             CompatibleApi::ChatCompletions => chat_body(model, instructions, input, tools),
         };
         if let Some(schema) = &req.output_schema
@@ -338,7 +338,7 @@ impl Harness<'_> {
         }
         if let (Some(m), Value::Object(map)) = (self.provider.model_by_id(model), &mut body) {
             apply_flags(map, api, &m.flags, &req.flags)
-                .map_err(|e| RoundError::Failed(e.to_string()))?;
+                .map_err(|e| ClientError::Failed(e.to_string()))?;
         }
         let payload = body.to_string();
 
@@ -355,20 +355,16 @@ impl Harness<'_> {
             .await;
         let (text, think) = st.flush_items();
         if let Some(fail) = st.fail {
-            return Err(RoundError::Failed(fail));
+            return Err(ClientError::Failed(fail));
         }
-        match streamed {
-            Err(ClientError::Canceled) => return Err(RoundError::Canceled),
-            Err(ClientError::Failed(e)) => return Err(RoundError::Failed(e)),
-            Ok(()) => {}
-        }
+        streamed?;
         terminal_error(
             st.label,
             &st.status,
             &st.incomplete_reason,
             st.saw_completed,
         )
-        .map_err(RoundError::Failed)?;
+        .map_err(ClientError::Failed)?;
         if !think.is_empty() {
             emitter.emit(AgentEvent::Thinking {
                 text: think,
@@ -539,11 +535,6 @@ fn set_output_schema(body: &mut Value, api: CompatibleApi, schema: &OutputSchema
                 "name": name, "schema": schema.schema, "strict": true}});
         }
     }
-}
-
-enum RoundError {
-    Canceled,
-    Failed(String),
 }
 
 struct Round {
@@ -812,6 +803,8 @@ pub(crate) async fn exec_calls(
     out
 }
 
+/// Tells the model, which would otherwise answer as if it saw them.
+const IMAGES_DROPPED: &str = "\n<images cannot be shown here>";
 const SKIPPED_AFTER_HALT: &str = "Not run: an earlier tool call ended the turn.";
 
 fn call_args(call: &FunctionCall) -> &str {
@@ -862,15 +855,18 @@ async fn exec_one(
             ..Default::default()
         })
     };
-    let outcome = outcome.unwrap_or_else(|| ToolOutcome {
+    let mut outcome = outcome.unwrap_or_else(|| ToolOutcome {
         text: format!("tool not allowed: {name}"),
         is_error: true,
         ..Default::default()
     });
-    // simplify: outcome.images are dropped. Chat Completions `tool` messages
+    // simplify: outcome.images become a note. Chat Completions `tool` messages
     // carry text only, and the Responses `output` here is a string; sending
     // them means a follow-up user message with the images (and storing them
     // for history replay).
+    if !outcome.images.is_empty() {
+        outcome.text.push_str(IMAGES_DROPPED);
+    }
     emit_result(emitter, call, &outcome.text, outcome.is_error);
     CallResult {
         text: outcome.text,

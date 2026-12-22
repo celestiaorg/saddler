@@ -32,11 +32,15 @@ mod login;
 mod pool;
 mod projectdirs;
 mod provider;
+#[cfg(feature = "remote-auth")]
+mod remote_auth;
 mod runner;
 mod status;
 mod steer;
 mod tools;
 mod turn;
+#[cfg(feature = "usage")]
+mod usage;
 mod wire;
 
 #[cfg(test)]
@@ -48,7 +52,7 @@ mod testserver;
 
 pub use client::DISALLOWED_BUILTINS;
 pub use install::{InstallPhase, InstallProgress, PINNED_SDK_VERSION, install_error_payload};
-pub use login::{AuthEndpoints, CursorLogin};
+pub use login::{AuthEndpoints, CursorKeyEvent, CursorLogin, CursorSession};
 pub use provider::{CursorConfig, CursorProvider, LOGIN_HINT};
 #[cfg(feature = "testing")]
 #[doc(hidden)]

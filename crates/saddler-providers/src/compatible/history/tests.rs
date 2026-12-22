@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use saddler_core::ContentBlock;
 
+use saddler_core::message::ToolResultPayload;
+
 use super::*;
 
 fn msg(id: &str, role: &str, blocks: Vec<ContentBlock>) -> Message {
@@ -122,6 +124,47 @@ fn history_keeps_original_on_continuation() {
         None,
     ));
     assert!(s.contains(orig) && s.contains("left off"), "{s}");
+}
+
+/// Arguments stored on the result are sent on the call, and a call the turn
+/// never answered gets an output.
+#[test]
+fn history_completes_tool_calls() {
+    let late = ContentBlock::from_payload(
+        BLOCK_TOOL_RESULT,
+        &ToolResultPayload {
+            tool_use_id: "i1".into(),
+            result: "found".into(),
+            input: r#"{"q":1}"#.into(),
+            ..Default::default()
+        },
+    );
+    let msgs = vec![
+        msg(
+            "a1",
+            "assistant",
+            vec![
+                ContentBlock::tool_use("i1", "c1", "find", "{}"),
+                ContentBlock::tool_use("i2", "c2", "Bash", r#"{"command":"ls"}"#),
+            ],
+        ),
+        msg("r1", "user", vec![late]),
+    ];
+    let items = harness_history(&msgs, &TurnRequest::default(), None);
+    assert_eq!(items[0].arguments, r#"{"q":1}"#);
+    let shape: Vec<_> = items[..4]
+        .iter()
+        .map(|i| (i.r#type.as_str(), i.call_id.as_str()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("function_call", "c1"),
+            ("function_call", "c2"),
+            ("function_call_output", "c2"),
+            ("function_call_output", "c1"),
+        ]
+    );
 }
 
 #[test]

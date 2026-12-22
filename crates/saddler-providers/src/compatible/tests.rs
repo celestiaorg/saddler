@@ -87,6 +87,7 @@ pub(crate) fn specs(names: &[&str]) -> Vec<ToolSpec> {
             name: (*n).into(),
             description: format!("{n} tool"),
             schema: json!({"type": "object"}),
+            ..Default::default()
         })
         .collect()
 }
@@ -250,7 +251,7 @@ struct Fixed(AtomicUsize);
 
 #[async_trait::async_trait]
 impl Authorize for Fixed {
-    async fn authorize(&self, h: &mut reqwest::header::HeaderMap) -> Result<(), String> {
+    async fn authorize(&self, h: &mut reqwest::header::HeaderMap) -> Result<(), ProviderError> {
         let n = self.0.fetch_add(1, Ordering::SeqCst);
         h.insert(
             "Authorization",
@@ -436,6 +437,36 @@ async fn run_one(
     };
     let (cx, _, _) = context(Some(tools.clone()));
     (p.run_turn(req, cx).await, tools)
+}
+
+/// A refused key and a failed sign-in both tell the app to sign in again; an
+/// authorizer that is merely offline tells it to retry.
+#[tokio::test]
+async fn refused_credentials_are_auth_errors() {
+    let (res, _) = run_one((401, "text/plain", "bad key".into()), &[]).await;
+    assert_eq!(res.unwrap_err().kind, ErrorKind::Auth);
+
+    struct Fails(ErrorKind);
+    #[async_trait::async_trait]
+    impl Authorize for Fails {
+        async fn authorize(&self, _: &mut reqwest::header::HeaderMap) -> Result<(), ProviderError> {
+            Err(ProviderError::new(self.0, "no token"))
+        }
+    }
+    for (kind, want) in [
+        (ErrorKind::Auth, ErrorKind::Auth),
+        (ErrorKind::Transient, ErrorKind::Transient),
+        (ErrorKind::Failed, ErrorKind::Failed),
+    ] {
+        let p = harness(test_config("http://127.0.0.1:1")).with_chatgpt(Arc::new(Fails(kind)));
+        let (cx, _, _) = context(None);
+        let e = p.run_turn(TurnRequest::default(), cx).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (want, "no token"));
+        let mut cfg = test_config("http://127.0.0.1:1");
+        cfg.models.clear();
+        let p = harness(cfg).with_chatgpt(Arc::new(Fails(kind)));
+        assert_eq!(p.models().await.unwrap_err().kind, want);
+    }
 }
 
 #[tokio::test]
@@ -1095,4 +1126,34 @@ async fn status_without_models_pings_the_first_listed() {
     let st = harness(cfg).status().await;
     assert!(!st.authenticated);
     assert_eq!(st.error, "404 Not Found: no models here");
+}
+
+/// A draft is tested without touching the provider; a new config applies to
+/// the next call and keeps the id.
+#[tokio::test]
+async fn drafts_and_reconfigure() {
+    let (base, _) = serve(|_, req| match req.path.as_str() {
+        "/v1/models" => (200, JSON, json!({"data": [{"id": "a"}]}).to_string()),
+        _ => (401, "text/plain", "bad key".into()),
+    })
+    .await;
+    let h = harness(CompatibleProvider {
+        base_url: "http://127.0.0.1:1".into(),
+        ..test_config("")
+    });
+    let mut draft = test_config(&base);
+    draft.models.clear();
+    let st = h.test_credentials(&draft).await;
+    assert_eq!(st.problem, Some(Problem::NotSignedIn), "{st:?}");
+    assert_eq!(h.config().base_url, "http://127.0.0.1:1");
+    assert!(h.listed.lock().is_empty());
+
+    let id = h.id().to_owned();
+    draft.id = "other".into();
+    h.reconfigure(CompatibleConfig {
+        provider: draft,
+        ..Default::default()
+    });
+    assert_eq!(h.models().await.unwrap().len(), 1);
+    assert_eq!((h.id(), h.config().base_url), (id.as_str(), base));
 }

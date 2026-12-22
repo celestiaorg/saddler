@@ -34,6 +34,7 @@
 //!             name: "now".into(),
 //!             description: "The current unix time in seconds.".into(),
 //!             schema: serde_json::json!({"type": "object", "properties": {}}),
+//!             ..Default::default()
 //!         }]
 //!     }
 //!
@@ -91,17 +92,18 @@ pub mod turn;
 
 pub use attach::UserImage;
 pub use catalog::{FlagDimension, FlagOption, ModelChoice, ModelGroup, ModelRef, parse_model_ref};
-pub use error::{ErrorKind, ProviderError};
+pub use error::{ErrorKind, Failure, ProviderError};
 pub use event::{
     AgentEvent, ContextUsageTracker, McpServerStatus, TokenUsage, ToolResultEvent, ToolStep,
     TurnResult,
 };
 pub use id::{MessageId, SessionId};
-pub use message::{ContentBlock, Message, Role, StreamStatus};
+pub use message::{ContentBlock, Message, Role, StreamStatus, ToolCall};
 pub use permission::{PermissionDecision, PermissionMode, PermissionRequest};
 pub use provider::{
-    Availability, Flags, HistoryMode, McpTransports, PermissionRoute, Provider, ProviderCaps,
-    ProviderStatus, SHORT_CALL_HOLD, SteerSupport, ToolDisplay, ToolTransport,
+    Availability, Flags, HistoryMode, McpTransports, PermissionRoute, Problem, Provider,
+    ProviderCaps, ProviderStatus, ReadOnlySupport, SHORT_CALL_HOLD, SteerSupport, ToolDisplay,
+    ToolTransport,
 };
 pub use turn::{
     EventSink, HistorySource, HostMcp, McpAttach, OutputSchema, PermissionAbandoned,

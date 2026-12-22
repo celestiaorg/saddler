@@ -726,6 +726,7 @@ impl ToolHost for ReadTool {
             name: "Read".into(),
             description: "Reads a file.".into(),
             schema: json!({"type": "object"}),
+            ..Default::default()
         }]
     }
 

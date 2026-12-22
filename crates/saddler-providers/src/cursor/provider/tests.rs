@@ -52,7 +52,7 @@ fn signed_in(key: &str, base: &str) -> Fixture {
 }
 
 fn auth_file(f: &Fixture) -> PathBuf {
-    f.p.cfg.auth_file.clone().unwrap()
+    f.p.cfg().auth_file.clone().unwrap()
 }
 
 fn save_key(f: &Fixture, key: &str) {
@@ -519,4 +519,32 @@ async fn browser_login_end_to_end() {
         NO_AUTH_FILE
     );
     assert_eq!(none.p.logout().await.unwrap_err().message, NO_AUTH_FILE);
+}
+
+#[test]
+fn bridge_needs_no_key() {
+    let f = fixture(true, "");
+    let b = f.p.bridge();
+    assert!(b.bridge_installed && !b.bridge_path.is_empty());
+    assert_eq!(b.pinned_version, crate::cursor::PINNED_SDK_VERSION);
+    assert_eq!((b.problem, b.error.as_str()), (None, ""));
+    let b = fixture(false, "").p.bridge();
+    assert_eq!(b.problem, Some(Problem::NotInstalled));
+}
+
+#[test]
+fn reconfigure_applies_attribution_and_keeps_models() {
+    let f = fixture(true, "crsr_k");
+    f.p.catalog.lock().replace(vec![Model::default()]);
+    let mut cfg = (*f.p.cfg()).clone();
+    cfg.attribute_commits = true;
+    cfg.auth_file = Some(f.data.path().join("auth.json"));
+    f.p.reconfigure(cfg);
+    let attr = std::fs::read_to_string(f.data.path().join("cursor-attribution.json")).unwrap();
+    assert!(
+        attr.contains(r#""attributeCommitsToAgent": true"#),
+        "{attr}"
+    );
+    assert!(f.p.catalog.lock().is_some());
+    assert!(f.p.auth().is_some(), "the new sign-in file is not in use");
 }

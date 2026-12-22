@@ -886,10 +886,14 @@ fn params_from_flags(flags: &saddler_core::Flags) -> Vec<ModelParameterValue> {
         .collect()
 }
 
-/// An allowlist without a file-edit tool runs in plan mode. Bare Bash
+/// [`TurnRequest::read_only`] or an allowlist without a file-edit tool runs
+/// in plan mode. Bare Bash
 /// (lint/test) does not count: a review turn must stay in plan mode. No
 /// allowlist means unscoped, not read-only.
 pub fn read_only_allowlist(req: &TurnRequest) -> bool {
+    if req.read_only {
+        return true;
+    }
     match req.allowed_tools.as_deref() {
         None | Some([]) => false,
         Some(tools) => !tools

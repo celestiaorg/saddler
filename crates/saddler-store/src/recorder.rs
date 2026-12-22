@@ -15,12 +15,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use saddler_core::event::COMPACT_DONE;
-use saddler_core::message::{BLOCK_TOOL_RESULT, ToolResultPayload};
+use saddler_core::message::blank_input;
 use saddler_core::{
     AgentEvent, ContentBlock, EventSink, HistorySource, Message, MessageId, Role, SessionId,
     StreamStatus,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::{Completion, NewMessage, Result, SessionStatus, SessionStore, StoreError};
@@ -28,11 +29,13 @@ use crate::{Completion, NewMessage, Result, SessionStatus, SessionStore, StoreEr
 enum Op {
     Open(NewMessage),
     Block(MessageId, ContentBlock),
+    Update(MessageId, ContentBlock),
     Complete(MessageId, Completion),
     Ref(String),
     Status(SessionStatus),
     /// Drop these messages (provider fallback retraction).
     Retract(Vec<MessageId>),
+    Flush(oneshot::Sender<()>),
 }
 
 /// An [`EventSink`] that records one turn into a session.
@@ -44,7 +47,8 @@ enum Op {
 /// Must be created inside a Tokio runtime. Create one per turn.
 ///
 /// What is stored: complete text, thinking, tool_use and tool_result
-/// blocks, finished compactions, delivered steers and model fallbacks, the
+/// blocks (a call's arguments are updated in place when they arrive late),
+/// finished compactions, delivered steers and model fallbacks, the
 /// provider's resume handle (as `provider_ref`), and the turn's usage on the
 /// message that ends it. `Usage`, `Notice` and `PlanProposal` are live
 /// only. A complete `Text` replaces the parent-turn `TextDelta`s before it,
@@ -72,13 +76,18 @@ struct State {
     /// The latest tool_use with a blank provider id, answered by the next
     /// blank-id result.
     blank_tool: String,
-    /// Provider tool-use ids whose step carried no arguments.
-    argless: HashSet<String>,
+    /// Provider tool-use id → the running call's message and block, for
+    /// arguments that arrive late.
+    open_tools: HashMap<String, (MessageId, ContentBlock)>,
+    /// Stamped on messages and blocks; 0 = the write time.
+    created_at: i64,
     /// The running redacted-thinking estimate per parent ("" = parent turn).
     think_tokens: HashMap<String, i64>,
     /// The provider frame that last raised the parent-turn estimate.
     think_token_uuid: String,
     last_fallback_to: String,
+    /// The last fallback block while it lacks the declining model.
+    unnamed_fallback: Option<(MessageId, ContentBlock)>,
     /// Provider frame uuid → messages written under it.
     uuid_msgs: HashMap<String, Vec<MessageId>>,
     /// The latest top-level assistant text.
@@ -112,6 +121,23 @@ impl Recorder {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until every event emitted so far is written, so the transcript
+    /// can be read mid-turn. Streamed text without its complete `Text` is not
+    /// written yet, and a failed write surfaces from [`Recorder::finish`].
+    /// Returns at once after `finish`.
+    pub async fn flush(&self) {
+        let (done, wait) = oneshot::channel();
+        self.state().send(Op::Flush(done));
+        let _ = wait.await;
+    }
+
+    /// Stamps messages and blocks recorded from now on with `unix_ms`
+    /// instead of the time they are written, for importing an old
+    /// conversation event by event. 0 goes back to the write time.
+    pub fn set_created_at(&self, unix_ms: i64) {
+        self.state().created_at = unix_ms;
     }
 
     /// Completes the open message, sets the session idle and waits for every
@@ -184,22 +210,41 @@ async fn apply(store: &dyn SessionStore, session: &SessionId, op: Op) -> Result<
     match op {
         Op::Open(m) => store.append_message(session, m).await.map(drop),
         Op::Block(m, b) => store.append_block(&m, b).await,
+        Op::Update(m, b) => store.update_block(&m, b).await,
         Op::Complete(m, c) => store.complete_message(&m, c).await,
         Op::Ref(r) => store.set_provider_ref(session, Some(&r)).await,
         Op::Status(s) => store.set_status(session, s).await,
         Op::Retract(ids) => {
-            // simplify: truncates from the earliest retracted message, so it
-            // can't drop a session's first message and also drops anything
-            // after it. Fallback retraction only ever targets the turn's tail,
-            // which follows the user prompt. Needs a delete-messages store
-            // call to do better.
             let t = store.transcript(session).await?;
-            match t.iter().position(|m| ids.contains(&m.id)) {
-                Some(i) if i > 0 => store.truncate_after(session, &t[i - 1].id).await,
-                _ => Ok(()),
-            }
+            store
+                .remove_messages(session, &with_their_results(&t, ids))
+                .await
+        }
+        Op::Flush(done) => {
+            let _ = done.send(());
+            Ok(())
         }
     }
+}
+
+/// `ids` plus the messages holding nothing but results of their tool calls,
+/// which would answer nothing.
+fn with_their_results(t: &[Message], mut ids: Vec<MessageId>) -> Vec<MessageId> {
+    let calls: HashSet<String> = t
+        .iter()
+        .filter(|m| ids.contains(&m.id))
+        .flat_map(|m| &m.content)
+        .filter_map(|b| b.as_tool_use().map(|u| u.id))
+        .collect();
+    let orphaned = |m: &&Message| {
+        !m.content.is_empty()
+            && m.content.iter().all(|b| {
+                b.as_tool_result()
+                    .is_some_and(|r| calls.contains(&r.tool_use_id))
+            })
+    };
+    ids.extend(t.iter().filter(orphaned).map(|m| m.id.clone()));
+    ids
 }
 
 impl EventSink for Recorder {
@@ -280,15 +325,24 @@ impl State {
                     self.blank_tool.clone_from(&internal);
                 } else {
                     self.tool_ids.insert(st.id.clone(), internal.clone());
-                    if matches!(st.input.trim(), "" | "{}") {
-                        self.argless.insert(st.id.clone());
-                    }
                 }
-                self.append(ContentBlock::tool_use_nested(
+                let block = self.append(ContentBlock::tool_use_nested(
                     &internal, &st.id, &st.parent, &st.name, &st.input,
                 ));
+                if !st.id.is_empty() {
+                    self.open_tools.insert(st.id, (self.cur_msg.clone(), block));
+                }
             }
+            AgentEvent::ToolInput { id, input } => self.tool_input(&id, &input),
             AgentEvent::ToolResult(r) => {
+                let argless = self
+                    .open_tools
+                    .get(&r.id)
+                    .is_some_and(|(_, b)| b.as_tool_use().is_none_or(|u| blank_input(&u.input)));
+                if argless {
+                    self.tool_input(&r.id, &r.input);
+                }
+                self.open_tools.remove(&r.id);
                 self.ensure(Role::User);
                 self.note_uuid(&r.uuid);
                 let internal = if r.id.is_empty() {
@@ -300,17 +354,12 @@ impl State {
                         .cloned()
                         .unwrap_or_else(|| r.id.clone())
                 };
-                let late = self.argless.remove(&r.id) && !matches!(r.input.trim(), "" | "{}");
                 self.append(
-                    ContentBlock::from_payload(
-                        BLOCK_TOOL_RESULT,
-                        &ToolResultPayload {
-                            tool_use_id: internal,
-                            result: r.text,
-                            is_error: r.is_error,
-                            truncated: r.truncated,
-                            input: if late { r.input } else { String::new() },
-                        },
+                    ContentBlock::truncated_tool_result(
+                        &internal,
+                        &r.text,
+                        r.is_error,
+                        r.truncated,
                     )
                     .with_parent(&r.parent),
                 );
@@ -347,6 +396,7 @@ impl State {
                 // ids; a live delivered steer keeps outstanding tools running.
                 if !live_steer {
                     self.tool_ids.clear();
+                    self.open_tools.clear();
                     self.blank_tool.clear();
                 }
                 self.ensure(Role::User);
@@ -361,7 +411,19 @@ impl State {
                 self.pending_text.clear();
                 self.retract(&retracted_uuids);
                 let (from, to) = (from_model.trim(), to_model.trim());
-                if to.is_empty() || to == self.last_fallback_to {
+                if to.is_empty() {
+                    return;
+                }
+                if to == self.last_fallback_to {
+                    if !from.is_empty()
+                        && let Some((m, b)) = self.unnamed_fallback.take()
+                    {
+                        let b = ContentBlock {
+                            id: b.id,
+                            ..ContentBlock::fallback(from, to)
+                        };
+                        self.send(Op::Update(m, b));
+                    }
                     return;
                 }
                 self.last_fallback_to = to.to_owned();
@@ -371,7 +433,8 @@ impl State {
                 }
                 self.ensure(Role::Assistant);
                 self.note_uuid(&uuid);
-                self.append(ContentBlock::fallback(from, to));
+                let block = self.append(ContentBlock::fallback(from, to));
+                self.unnamed_fallback = from.is_empty().then(|| (self.cur_msg.clone(), block));
             }
             AgentEvent::TurnEnd(r) => {
                 self.set_ref(r.session_id);
@@ -417,8 +480,24 @@ impl State {
         }
     }
 
-    fn append(&self, b: ContentBlock) {
-        self.send(Op::Block(self.cur_msg.clone(), b));
+    /// Queues `b` for the open message; returns it with its id.
+    fn append(&self, mut b: ContentBlock) -> ContentBlock {
+        b.id = uuid::Uuid::now_v7().to_string();
+        b.created_at = self.created_at;
+        self.send(Op::Block(self.cur_msg.clone(), b.clone()));
+        b
+    }
+
+    /// Replaces the arguments of the running call `id`.
+    fn tool_input(&mut self, id: &str, input: &str) {
+        if blank_input(input) {
+            return;
+        }
+        if let Some((m, b)) = self.open_tools.get_mut(id) {
+            *b = b.clone().with_tool_input(input);
+            let op = Op::Update(m.clone(), b.clone());
+            self.send(op);
+        }
     }
 
     fn ensure(&mut self, role: Role) {
@@ -445,6 +524,7 @@ impl State {
             },
             provider: self.provider.clone(),
             stream_status: StreamStatus::Streaming,
+            created_at: self.created_at,
             ..Default::default()
         }));
         if !self.streaming {
@@ -493,7 +573,15 @@ impl State {
         if seen.contains(&self.cur_msg) {
             self.cur_msg = MessageId::default();
             self.cur_role = None;
+        } else if self.cur_role == Some(Role::User) {
+            // It may hold only results of retracted calls and go with them.
+            self.close(Completion::complete());
         }
+        self.open_tools.retain(|_, (m, _)| !seen.contains(m));
+        self.unnamed_fallback = self
+            .unnamed_fallback
+            .take()
+            .filter(|(m, _)| !seen.contains(m));
         self.send(Op::Retract(ids));
         self.uuid_msgs.retain(|_, mids| {
             mids.retain(|m| !seen.contains(m));
@@ -799,7 +887,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_tool_args_ride_on_the_result() {
+    async fn late_tool_args_land_on_the_call() {
         let (store, s) = setup().await;
         let step = |id: &str, input: &str| {
             AgentEvent::Step(ToolStep {
@@ -823,20 +911,64 @@ mod tests {
             vec![
                 step("a", "{}"),
                 done("a"),
-                step("b", r#"{"q":1}"#),
+                step("b", r#"{"q":2}"#),
                 done("b"),
+                step("c", ""),
+                AgentEvent::ToolInput {
+                    id: "c".into(),
+                    input: r#"{"q":3}"#.into(),
+                },
+                AgentEvent::ToolInput {
+                    id: "unknown".into(),
+                    input: r#"{"q":4}"#.into(),
+                },
+                done("c"),
             ],
         )
         .await
         .unwrap();
         let t = store.transcript(&s.id).await.unwrap();
-        let results: Vec<_> = t
-            .iter()
-            .flat_map(|m| &m.content)
-            .filter_map(|b| b.as_tool_result())
-            .map(|r| r.input)
-            .collect();
-        assert_eq!(results, [r#"{"q":1}"#, ""]);
+        let calls = saddler_core::message::tool_calls(&t);
+        let inputs: Vec<_> = calls.iter().map(|c| c.call.input.as_str()).collect();
+        assert_eq!(inputs, [r#"{"q":1}"#, r#"{"q":2}"#, r#"{"q":3}"#]);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.result.as_ref().unwrap().result == "ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_shows_the_turn_so_far() {
+        let (store, s) = setup().await;
+        let rec = Recorder::new(store.clone(), &s.id, "scripted", "m1");
+        rec.emit(text("one", ""));
+        rec.flush().await;
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(texts(&t), ["go", "one"]);
+        assert_eq!(t[1].stream_status, StreamStatus::Streaming);
+        rec.emit(text("two", ""));
+        rec.finish().await.unwrap();
+        rec.flush().await;
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!(texts(&t), ["go", "one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn imported_events_keep_their_time() {
+        let (store, s) = setup().await;
+        let rec = Recorder::new(store.clone(), &s.id, "scripted", "m1");
+        rec.set_created_at(1000);
+        rec.emit(step("t1"));
+        rec.set_created_at(2000);
+        rec.emit(result("t1"));
+        rec.set_created_at(0);
+        rec.emit(text("now", ""));
+        rec.finish().await.unwrap();
+        let t = store.transcript(&s.id).await.unwrap();
+        assert_eq!((t[1].created_at, t[1].content[0].created_at), (1000, 1000));
+        assert_eq!((t[2].created_at, t[2].content[0].created_at), (2000, 2000));
+        assert!(t[3].created_at > 2000);
     }
 
     #[tokio::test]
@@ -1006,6 +1138,74 @@ mod tests {
             ]
         );
         assert_eq!(t[1].model, "m2");
+    }
+
+    /// A steer delivered between refused frames survives, and a result
+    /// message still open when its call is retracted goes with it.
+    #[tokio::test]
+    async fn retraction_keeps_unrelated_messages() {
+        let retract = |uuids: &[&str]| AgentEvent::Fallback {
+            from_model: "m1".into(),
+            to_model: "m2".into(),
+            retracted_uuids: uuids.iter().map(|u| u.to_string()).collect(),
+            uuid: String::new(),
+        };
+        let nested = |id: &str, uuid: &str| {
+            AgentEvent::Step(ToolStep {
+                id: id.into(),
+                uuid: uuid.into(),
+                name: "Bash".into(),
+                ..Default::default()
+            })
+        };
+        let (_, _, t) = emit_then(
+            vec![
+                text("refused", "u1"),
+                AgentEvent::User {
+                    text: "steer".into(),
+                    display: String::new(),
+                    live_steer: true,
+                },
+                text("kept", "u2"),
+                nested("t1", "u3"),
+                result("t1"),
+                nested("t2", "u4"),
+                result("t2"),
+                retract(&["u1", "u4"]),
+                text("answer", "u5"),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(texts(&t), ["go", "steer", "kept", "answer"]);
+        assert_eq!(
+            shape(&t),
+            [
+                (Role::User, vec!["text"]),
+                (Role::User, vec!["text"]),
+                (Role::Assistant, vec!["text", "tool_use"]),
+                (Role::User, vec!["tool_result"]),
+                (Role::Assistant, vec!["fallback", "text"]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_fallback_fills_in_the_model() {
+        let fallback = |from: &str| AgentEvent::Fallback {
+            from_model: from.into(),
+            to_model: "m2".into(),
+            retracted_uuids: vec![],
+            uuid: String::new(),
+        };
+        let (_, _, t) = emit_then(
+            vec![fallback(""), text("a", ""), fallback("m1"), fallback("m0")],
+            false,
+        )
+        .await;
+        assert_eq!(shape(&t)[1], (Role::Assistant, vec!["fallback", "text"]));
+        let f = t[1].content[0].as_fallback().unwrap();
+        assert_eq!((f.from.as_str(), f.to.as_str()), ("m1", "m2"));
     }
 
     #[tokio::test]

@@ -8,18 +8,24 @@
 
 mod agent;
 mod launch;
+#[cfg(feature = "remote-auth")]
+mod remote_auth;
 mod rpc;
 mod turn;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use saddler_core::{
     Availability, ErrorKind, HistoryMode, McpTransports, ModelChoice, PermissionMode,
-    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, SteerSupport,
-    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
+    PermissionRoute, Problem, Provider, ProviderCaps, ProviderError, ProviderStatus,
+    ReadOnlySupport, SteerSupport, ToolDisplay, ToolTransport, TurnContext, TurnRequest,
+    TurnResult,
 };
+
+use crate::ClientInfo;
 
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -43,7 +49,8 @@ pub struct AcpAgent {
     pub args: Vec<String>,
     /// How to install the CLI, shown when the binary is missing.
     pub install_hint: String,
-    /// The command that signs in (`opencode auth login`).
+    /// The bare command that signs in (`opencode auth login`): saddler puts
+    /// it in "run `…` in a terminal".
     pub login_hint: String,
     /// The agent's own tools to switch off, each with the tool to use
     /// instead (empty: none), through [`AcpAgent::tool_block`].
@@ -168,13 +175,20 @@ pub struct AcpConfig {
     /// permission request waits on the user does not count. `None`: wait
     /// until cancelled.
     pub idle_timeout: Option<Duration>,
+    /// What agents are told about the app.
+    pub client: ClientInfo,
 }
 
 /// One ACP agent as a saddler provider.
 pub struct AcpProvider {
-    cfg: AcpConfig,
+    /// The agent the provider was built with: its identity and caps.
+    agent: AcpAgent,
+    cfg: RwLock<Arc<AcpConfig>>,
     /// The last good model probe and when it ran (offline fallback).
     last_models: Mutex<Option<(Instant, Vec<ModelChoice>)>>,
+    /// One login refresh at a time: refresh tokens are single-use.
+    #[cfg(feature = "remote-auth")]
+    refreshing: tokio::sync::Mutex<()>,
 }
 
 const CAPS: ProviderCaps = ProviderCaps {
@@ -193,6 +207,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     },
     structured_output: false,
     mcp_call_hold: None,
+    read_only: ReadOnlySupport::Tools,
 };
 
 /// Agents whose limit on an MCP call is not known.
@@ -207,14 +222,32 @@ impl AcpProvider {
     /// A provider for `cfg`. Spawns nothing until a turn or probe runs.
     pub fn new(cfg: AcpConfig) -> Self {
         Self {
-            cfg,
+            agent: cfg.agent.clone(),
+            cfg: RwLock::new(Arc::new(cfg)),
             last_models: Mutex::default(),
+            #[cfg(feature = "remote-auth")]
+            refreshing: tokio::sync::Mutex::default(),
         }
     }
 
-    /// The agent this provider runs.
+    /// The agent this provider was built with.
     pub fn agent(&self) -> &AcpAgent {
-        &self.cfg.agent
+        &self.agent
+    }
+
+    /// Replaces the config: running turns keep the old one, everything
+    /// started from now on uses `cfg`. The model list is kept. The agent's
+    /// `id`, `label` and `tool_block` are the provider's identity and
+    /// capabilities, so they stay as built.
+    pub fn reconfigure(&self, mut cfg: AcpConfig) {
+        cfg.agent.id.clone_from(&self.agent.id);
+        cfg.agent.label.clone_from(&self.agent.label);
+        cfg.agent.tool_block = self.agent.tool_block;
+        *self.cfg.write() = Arc::new(cfg);
+    }
+
+    fn cfg(&self) -> Arc<AcpConfig> {
+        self.cfg.read().clone()
     }
 
     /// [`AcpConfig::bin`], else `agent.bin` via [`find_binary`].
@@ -224,8 +257,51 @@ impl AcpProvider {
     /// [`ErrorKind::Unavailable`] when the binary is missing or not
     /// executable; the message carries the agent's install hint.
     pub fn locate(&self) -> Result<PathBuf, ProviderError> {
-        let a = &self.cfg.agent;
-        let found = match &self.cfg.bin {
+        self.cfg().locate()
+    }
+
+    /// The agent's own login, for an agent that runs in a sandbox behind the
+    /// app's proxy; `None` for an agent other than OpenCode and Antigravity.
+    ///
+    /// - **OpenCode** lends its OpenCode Zen key. `chatgpt` is the app's
+    ///   ChatGPT login (`CodexProvider::remote_auth` or `ChatGptLogin::remote_auth`), if OpenCode's OpenAI
+    ///   models should use it: the proxy signs those requests with that login,
+    ///   so it must serve its routes too.
+    /// - **Antigravity** ignores `chatgpt`. Its stand-in is for `agy`'s default
+    ///   gemini dir. saddler runs `agy` on `<cache_dir>/acp-home/antigravity`,
+    ///   so when a provider runs in the sandbox, write the file there as well
+    ///   (`antigravity-cli/antigravity-oauth-token`).
+    #[cfg(feature = "remote-auth")]
+    pub fn remote_auth(
+        self: &Arc<Self>,
+        chatgpt: Option<Arc<dyn crate::remote_auth::RemoteAuth>>,
+    ) -> Option<Arc<dyn crate::remote_auth::RemoteAuth>> {
+        let provider = Arc::clone(self);
+        match self.agent.id.as_str() {
+            PROVIDER_OPENCODE => Some(Arc::new(remote_auth::OpenCode { provider, chatgpt })),
+            PROVIDER_ANTIGRAVITY => Some(Arc::new(remote_auth::Antigravity(provider))),
+            _ => None,
+        }
+    }
+
+    async fn probe(&self, cfg: &AcpConfig, bin: &Path) -> Result<agent::Probe, String> {
+        let dir = cfg.cache_dir();
+        let a = &cfg.agent;
+        let mut launch =
+            launch::Launch::new(a, bin, &dir, cfg.scrub(&[]), PermissionMode::Ask, "")?;
+        launch.client = cfg.client.clone();
+        let p = agent::probe(a, &launch, &dir).await?;
+        if let Ok(info) = &p.session {
+            *self.last_models.lock() = Some((Instant::now(), info.choices(a)));
+        }
+        Ok(p)
+    }
+}
+
+impl AcpConfig {
+    fn locate(&self) -> Result<PathBuf, ProviderError> {
+        let a = &self.agent;
+        let found = match &self.bin {
             Some(p) if crate::discover::executable(p) => Ok(p.clone()),
             Some(p) => Err(format!("{} is not an executable", p.display())),
             None => find_binary(&a.bin)
@@ -235,42 +311,30 @@ impl AcpProvider {
     }
 
     fn scrub(&self, extra: &[String]) -> Vec<String> {
-        let mut v = self.cfg.env_scrub.clone();
+        let mut v = self.env_scrub.clone();
         v.extend(extra.iter().cloned());
         v
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.cfg
-            .cache_dir
+        self.cache_dir
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("saddler"))
-    }
-
-    async fn probe(&self, bin: &Path) -> Result<agent::Probe, String> {
-        let dir = self.cache_dir();
-        let a = &self.cfg.agent;
-        let launch = launch::Launch::new(a, bin, &dir, self.scrub(&[]), PermissionMode::Ask, "")?;
-        let p = agent::probe(a, &launch, &dir).await?;
-        if let Ok(info) = &p.session {
-            *self.last_models.lock() = Some((Instant::now(), info.choices(a)));
-        }
-        Ok(p)
     }
 }
 
 #[async_trait::async_trait]
 impl Provider for AcpProvider {
     fn id(&self) -> &str {
-        &self.cfg.agent.id
+        &self.agent.id
     }
 
     fn label(&self) -> &str {
-        &self.cfg.agent.label
+        &self.agent.label
     }
 
     fn caps(&self) -> &ProviderCaps {
-        match self.cfg.agent.tool_block {
+        match self.agent.tool_block {
             AcpToolBlock::OpenCodeConfig => &CAPS,
             _ => &SHORT_HOLD_CAPS,
         }
@@ -284,23 +348,28 @@ impl Provider for AcpProvider {
     /// `agentInfo`, `authenticated` when a probe session opens, `model_count`
     /// from its models, `error` the install or sign-in reason.
     async fn status(&self) -> ProviderStatus {
+        let cfg = self.cfg();
         let mut st = ProviderStatus {
-            login_hint: self.cfg.agent.login_hint.clone(),
+            login_hint: cfg.agent.login_hint.clone(),
             ..Default::default()
         };
-        let bin = match self.locate() {
+        let bin = match cfg.locate() {
             Ok(b) => b,
             Err(e) => {
                 return ProviderStatus {
                     error: e.message,
+                    problem: Some(Problem::NotInstalled),
                     ..st
                 };
             }
         };
         st.installed = true;
         st.path = bin.to_string_lossy().into_owned();
-        match self.probe(&bin).await {
-            Err(e) => st.error = e,
+        match self.probe(&cfg, &bin).await {
+            Err(e) => {
+                st.error = e;
+                st.problem = Some(Problem::Other);
+            }
             Ok(p) => {
                 st.version = p.version;
                 match p.session {
@@ -309,7 +378,10 @@ impl Provider for AcpProvider {
                         st.login_hint.clear();
                         st.model_count = i64::try_from(info.model_options().len()).unwrap_or(0);
                     }
-                    Err(e) => st.error = e,
+                    Err((problem, e)) => {
+                        st.error = e;
+                        st.problem = Some(problem);
+                    }
                 }
             }
         }
@@ -324,11 +396,12 @@ impl Provider for AcpProvider {
             return Ok(m.clone());
         }
         let unavailable = |e: String| ProviderError::new(ErrorKind::Unavailable, e);
-        let bin = self.locate()?;
-        let p = self.probe(&bin).await.map_err(unavailable)?;
+        let cfg = self.cfg();
+        let bin = cfg.locate()?;
+        let p = self.probe(&cfg, &bin).await.map_err(unavailable)?;
         p.session
-            .map(|info| info.choices(&self.cfg.agent))
-            .map_err(unavailable)
+            .map(|info| info.choices(&cfg.agent))
+            .map_err(|(_, e)| unavailable(e))
     }
 
     fn cached_models(&self) -> Vec<ModelChoice> {
@@ -340,7 +413,7 @@ impl Provider for AcpProvider {
     }
 
     fn model_label(&self, model: &str) -> String {
-        let want = format!("{}/{model}", self.cfg.agent.id);
+        let want = format!("{}/{model}", self.agent.id);
         self.last_models
             .lock()
             .as_ref()
@@ -354,26 +427,33 @@ impl Provider for AcpProvider {
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
         CAPS.check(&req, self.label())?;
-        let a = &self.cfg.agent;
+        let cfg = self.cfg();
+        let a = &cfg.agent;
         let unavailable = |e: String| ProviderError::new(ErrorKind::Unavailable, e);
-        let bin = self.locate()?;
-        let launch = launch::Launch::new(
+        let bin = cfg.locate()?;
+        // A read-only turn needs every edit and command to reach the gate.
+        let mode = match req.permission_mode {
+            PermissionMode::Bypass if req.read_only => PermissionMode::Deny,
+            m => m,
+        };
+        let mut launch = launch::Launch::new(
             a,
             &bin,
-            &self.cache_dir(),
-            self.scrub(&req.env_scrub),
-            req.permission_mode,
+            &cfg.cache_dir(),
+            cfg.scrub(&req.env_scrub),
+            mode,
             &req.model,
         )
         .map_err(unavailable)?;
-        turn::run(a, &launch, self.cfg.idle_timeout, req, cx).await
+        launch.client = cfg.client.clone();
+        turn::run(a, &launch, cfg.idle_timeout, req, cx).await
     }
 
     /// Handles are stored as `<agent id>:<ACP session id>`.
     fn resume_handle_fits(&self, handle: &str) -> bool {
         let h = handle.trim();
         h.is_empty()
-            || h.strip_prefix(self.cfg.agent.id.as_str())
+            || h.strip_prefix(self.agent.id.as_str())
                 .is_some_and(|rest| rest.starts_with(':'))
     }
 
@@ -401,5 +481,27 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), builtin_agents().len());
+    }
+
+    #[tokio::test]
+    async fn reconfigure_keeps_the_identity() {
+        let agent = builtin_agent("opencode").unwrap();
+        let p = AcpProvider::new(AcpConfig {
+            agent: agent.clone(),
+            ..Default::default()
+        });
+        p.reconfigure(AcpConfig {
+            agent: AcpAgent {
+                id: "other".into(),
+                login_hint: "oc login".into(),
+                ..agent
+            },
+            bin: Some("/no/such/opencode".into()),
+            ..Default::default()
+        });
+        assert_eq!((p.id(), p.label()), ("opencode", "OpenCode"));
+        let st = p.status().await;
+        assert_eq!(st.problem, Some(Problem::NotInstalled));
+        assert_eq!(st.login_hint, "oc login");
     }
 }

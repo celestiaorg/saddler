@@ -133,6 +133,21 @@ impl SessionStore for MemoryStore {
         Ok(())
     }
 
+    async fn update_block(&self, message: &MessageId, b: ContentBlock) -> Result<()> {
+        let mut g = self.lock();
+        let old = g
+            .message(message)?
+            .content
+            .iter_mut()
+            .find(|c| c.id == b.id)
+            .ok_or_else(|| StoreError::NotFound("block", b.id.clone()))?;
+        *old = ContentBlock {
+            created_at: old.created_at,
+            ..b
+        };
+        Ok(())
+    }
+
     async fn complete_message(&self, message: &MessageId, c: Completion) -> Result<()> {
         let mut g = self.lock();
         let m = g.message(message)?;
@@ -162,6 +177,16 @@ impl SessionStore for MemoryStore {
         if let Some(ids) = g.order.get_mut(session) {
             ids.truncate(at + 1);
         }
+        g.gc();
+        Ok(())
+    }
+
+    async fn remove_messages(&self, session: &SessionId, messages: &[MessageId]) -> Result<()> {
+        let mut g = self.lock();
+        g.order
+            .get_mut(session)
+            .ok_or_else(|| StoreError::NotFound("session", session.to_string()))?
+            .retain(|id| !messages.contains(id));
         g.gc();
         Ok(())
     }

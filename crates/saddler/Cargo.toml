@@ -17,13 +17,19 @@ codex = ["saddler-providers/codex"]
 cursor = ["saddler-providers/cursor"]
 acp = ["saddler-providers/acp"]
 compatible = ["saddler-providers/compatible"]
+chatgpt = ["compatible", "saddler-providers/chatgpt"]
+usage = ["saddler-providers/usage"]
+remote-auth = ["saddler-providers/remote-auth"]
+coding-tools = ["dep:saddler-coding-tools"]
+pdf = ["coding-tools", "saddler-coding-tools/pdf"]
 sqlite = ["saddler-store/sqlite"]
 jsonl = ["saddler-store/jsonl"]
 memory = ["saddler-store/memory"]
 conformance = ["saddler-store/conformance"]
-testing = ["saddler-core/testing"]
+testing = ["saddler-core/testing", "saddler-providers/testing"]
 
 [dependencies]
+saddler-coding-tools = { workspace = true, optional = true }
 saddler-core.workspace = true
 saddler-mcp.workspace = true
 saddler-providers = { workspace = true, default-features = false }
@@ -31,7 +37,7 @@ saddler-session.workspace = true
 saddler-store = { workspace = true, default-features = false }
 
 [dev-dependencies]
-saddler = { path = ".", features = ["memory", "jsonl", "conformance", "testing"] }
+saddler = { path = ".", features = ["chatgpt", "coding-tools", "memory", "jsonl", "conformance", "remote-auth", "testing"] }
 async-trait.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }

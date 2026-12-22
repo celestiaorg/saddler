@@ -114,7 +114,13 @@ fn humanize_snake(s: &str) -> String {
 /// One line per tool call: the label plus the field that tells the human
 /// what will happen, so the yes/no is informed without expanding anything.
 pub fn summary(tool: &str, input: &str) -> String {
-    let label = tool_label(tool);
+    summary_labeled(&tool_label(tool), input)
+}
+
+/// [`summary`] under the app's own label for the tool
+/// ([`crate::HostMcp::tool_label`]).
+pub fn summary_labeled(label: &str, input: &str) -> String {
+    let label = label.to_owned();
     let fields = match serde_json::from_str::<Value>(input) {
         Ok(Value::Object(m)) if !m.is_empty() => m,
         _ => return label,

@@ -52,6 +52,7 @@ fn host(url: &str) -> Option<HostMcp> {
     Some(HostMcp {
         name: "app".into(),
         url: url.into(),
+        ..Default::default()
     })
 }
 
@@ -310,49 +311,53 @@ while next; do :; done
     assert!(answered(&log, "903", "once"), "allowed tools pre-approved");
 }
 
-/// `Deny` rejects what is not pre-approved; a shell call named like a host
-/// tool is not one.
+/// `Deny`, and `Ask` with nobody to ask, reject what is not pre-approved; a
+/// shell call named like a host tool is not one.
 #[tokio::test]
 async fn deny_mode_and_spoofed_host_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    let body = format!(
-        r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+    for mode in [PermissionMode::Deny, PermissionMode::Ask] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
 next; p=$(id_of "$line")
 {}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
 while next; do :; done
 "#,
-        ask(
-            900,
-            r#"{"toolCallId":"t1","name":"mcp_app_report_finding","kind":"execute","rawInput":{"command":"rm -rf /"}}"#
-        ),
-        ask(
-            901,
-            r#"{"toolCallId":"t2","title":"app_report_finding","kind":"other","rawInput":{}}"#
-        ),
-        ask(
-            902,
-            r#"{"toolCallId":"t3","title":"curl","kind":"fetch","rawInput":{"url":"https://x"}}"#
-        ),
-    );
-    let p = fake(dir.path(), CAPS, &body);
-    let rec = EventRecorder::default();
-    let mut cx = cx(&rec);
-    let approver = Arc::new(Approver::default());
-    cx.permissions = Some(approver.clone());
-    let req = TurnRequest {
-        prompt: "x".into(),
-        host_mcp: host("http://127.0.0.1:1/t/mcp"),
-        allowed_tools: Some(vec!["mcp__app__report_finding".into()]),
-        permission_mode: PermissionMode::Deny,
-        cwd: dir.path().into(),
-        ..Default::default()
-    };
-    run(&p, req, cx).await.unwrap();
-    assert!(approver.asked.lock().unwrap().is_empty());
-    let log = logged(dir.path());
-    assert!(answered(&log, "900", "no"), "spoofed host tool");
-    assert!(answered(&log, "901", "once"), "real host tool");
-    assert!(answered(&log, "902", "no"), "deny mode");
+            ask(
+                900,
+                r#"{"toolCallId":"t1","name":"mcp_app_report_finding","kind":"execute","rawInput":{"command":"rm -rf /"}}"#
+            ),
+            ask(
+                901,
+                r#"{"toolCallId":"t2","title":"app_report_finding","kind":"other","rawInput":{}}"#
+            ),
+            ask(
+                902,
+                r#"{"toolCallId":"t3","title":"curl","kind":"fetch","rawInput":{"url":"https://x"}}"#
+            ),
+        );
+        let p = fake(dir.path(), CAPS, &body);
+        let rec = EventRecorder::default();
+        let mut cx = cx(&rec);
+        let approver = Arc::new(Approver::default());
+        if mode == PermissionMode::Deny {
+            cx.permissions = Some(approver.clone());
+        }
+        let req = TurnRequest {
+            prompt: "x".into(),
+            host_mcp: host("http://127.0.0.1:1/t/mcp"),
+            allowed_tools: Some(vec!["mcp__app__report_finding".into()]),
+            permission_mode: mode,
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        run(&p, req, cx).await.unwrap();
+        assert!(approver.asked.lock().unwrap().is_empty());
+        let log = logged(dir.path());
+        assert!(answered(&log, "900", "no"), "{mode:?}: spoofed host tool");
+        assert!(answered(&log, "901", "once"), "{mode:?}: real host tool");
+        assert!(answered(&log, "902", "no"), "{mode:?}");
+    }
 }
 
 /// Antigravity shapes: string request ids echoed as is, only allow_once and

@@ -11,6 +11,10 @@ mod display;
 mod locate;
 mod login;
 mod proc;
+#[cfg(feature = "remote-auth")]
+mod remote_auth;
+#[cfg(feature = "usage")]
+mod usage;
 internal_mods!(
     approvals, catalog, items, mcp, rpc, runner, server, status, types
 );
@@ -20,14 +24,18 @@ pub use mcp::{NO_SKILLS, NO_SUBAGENTS};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use saddler_core::catalog::PROVIDER_CODEX;
 use saddler_core::{
     Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute,
-    Provider, ProviderCaps, ProviderError, ProviderStatus, SteerSupport, ToolDisplay,
-    ToolTransport, TurnContext, TurnRequest, TurnResult,
+    Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
+    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
+
+use crate::ClientInfo;
+use crate::session_files::{files_below, plain_id};
 
 /// The command that logs Codex in.
 pub const LOGIN_HINT: &str = "codex login";
@@ -70,6 +78,11 @@ pub struct CodexConfig {
     /// `untrusted` instead, so anything but a known-safe read goes to the
     /// human, or is declined when there is none. `false` = Codex's sandbox.
     pub external_sandbox: bool,
+    /// Where status, model and sign-in app-servers run; `None` = the system
+    /// temp dir.
+    pub probe_dir: Option<PathBuf>,
+    /// What app-server and usage requests are told about the app.
+    pub client: ClientInfo,
 }
 
 impl CodexConfig {
@@ -84,20 +97,21 @@ impl CodexConfig {
     fn probe_env(&self) -> status::ProbeEnv {
         status::ProbeEnv {
             home: self.home(),
-            cwd: std::env::temp_dir(),
+            cwd: self.probe_dir.clone().unwrap_or_else(std::env::temp_dir),
             env: self.env.clone(),
             env_scrub: self.env_scrub.clone(),
             seed_auth_from: self
                 .seed_auth_from
                 .clone()
                 .or_else(server::default_seed_auth_path),
+            client: self.client.clone(),
         }
     }
 }
 
 /// The production Codex provider.
 pub struct CodexProvider {
-    cfg: CodexConfig,
+    cfg: RwLock<Arc<CodexConfig>>,
     /// The last good `model/list` (offline fallback for slot remaps).
     last_models: Mutex<Option<Vec<types::Model>>>,
     logins: login::Logins,
@@ -122,6 +136,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     },
     structured_output: true,
     mcp_call_hold: None,
+    read_only: ReadOnlySupport::Sandbox,
 };
 
 impl CodexProvider {
@@ -129,11 +144,44 @@ impl CodexProvider {
     /// runs.
     pub fn new(cfg: CodexConfig) -> Self {
         Self {
-            cfg,
+            cfg: RwLock::new(Arc::new(cfg)),
             last_models: Mutex::default(),
             logins: login::Logins::default(),
             refreshing: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// Replaces the config: running turns and pending sign-ins keep the old
+    /// one, everything started from now on uses `cfg`. The model list is
+    /// kept.
+    pub fn reconfigure(&self, cfg: CodexConfig) {
+        *self.cfg.write() = Arc::new(cfg);
+    }
+
+    fn cfg(&self) -> Arc<CodexConfig> {
+        self.cfg.read().clone()
+    }
+
+    /// The status `draft` would have (an API key the user is typing),
+    /// without saving it: the provider's config and model list stay as they
+    /// are.
+    pub async fn test_credentials(&self, draft: &CodexConfig) -> ProviderStatus {
+        let bin = locate::locate(&draft.bin);
+        status::status(bin, &draft.api_key, &draft.probe_env())
+            .await
+            .0
+    }
+
+    /// Fills [`Provider::cached_models`] from the `data` array of a
+    /// `model/list` answer, for tests that must not spawn Codex.
+    ///
+    /// # Errors
+    ///
+    /// When `data` is not a list of Codex models.
+    #[cfg(feature = "testing")]
+    pub fn seed_models(&self, data: serde_json::Value) -> serde_json::Result<()> {
+        self.remember(Some(serde_json::from_value(data)?));
+        Ok(())
     }
 
     /// The ChatGPT login in the provider's `CODEX_HOME` (`auth.json`), after
@@ -143,7 +191,7 @@ impl CodexProvider {
     ///
     /// [`ErrorKind::Auth`] when there is no login to read.
     pub async fn auth_json(&self) -> Result<Vec<u8>, ProviderError> {
-        let env = self.cfg.probe_env();
+        let env = self.cfg().probe_env();
         let to = env.home.join("auth.json");
         let read = move || {
             let synced = match &env.seed_auth_from {
@@ -172,12 +220,51 @@ impl CodexProvider {
     /// [`ErrorKind::Unavailable`] when the Codex binary is not found,
     /// [`ErrorKind::Auth`] when the refresh fails.
     pub async fn refresh_login(&self) -> Result<(), ProviderError> {
-        let bin = locate::locate(&self.cfg.bin)
-            .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
         let _one = self.refreshing.lock().await;
-        status::refresh(&self.cfg.probe_env(), &bin)
+        self.refresh_now().await
+    }
+
+    /// [`Self::refresh_login`] for a caller that holds `refreshing`.
+    async fn refresh_now(&self) -> Result<(), ProviderError> {
+        let cfg = self.cfg();
+        let bin =
+            locate::locate(&cfg.bin).map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
+        status::refresh(&cfg.probe_env(), &bin)
             .await
             .map_err(|e| ProviderError::new(ErrorKind::Auth, e))
+    }
+
+    /// What makes thread `handle` resumable on another host: the root
+    /// (`sessions` in the provider's `CODEX_HOME`) and the absolute paths of the
+    /// thread's files below it (its rollout,
+    /// `<yyyy>/<mm>/<dd>/rollout-…-<id>.jsonl`). Copy them to the same places
+    /// under the other host's root. An empty or unknown handle has no files.
+    /// `None` when `handle` is not a thread id.
+    pub fn session_files(&self, handle: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
+        if !plain_id(handle) {
+            return None;
+        }
+        let root = self.cfg().home().join("sessions");
+        let mut files = Vec::new();
+        if !handle.is_empty() {
+            let suffix = format!("-{handle}.jsonl");
+            files = files_below(&root);
+            files.retain(|f| {
+                f.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+            });
+        }
+        Some((root, files))
+    }
+
+    /// Codex's ChatGPT login, for a `codex` that runs in a sandbox behind the
+    /// app's proxy. It is the login turns use ([`CodexProvider::auth_json`]),
+    /// refreshed as [`CodexProvider::refresh_login`] does; an
+    /// [`CodexConfig::api_key`] is not lent. The stand-in holds the account id
+    /// and plan.
+    #[cfg(feature = "remote-auth")]
+    pub fn remote_auth(self: &Arc<Self>) -> Arc<dyn crate::remote_auth::RemoteAuth> {
+        Arc::new(remote_auth::Login(Arc::clone(self)))
     }
 
     /// Starts a ChatGPT browser sign-in. Credentials land in the provider's
@@ -188,9 +275,10 @@ impl CodexProvider {
     /// [`ErrorKind::Unavailable`] when the Codex binary is not found,
     /// [`ErrorKind::Auth`] when the sign-in cannot start.
     pub async fn start_login(&self) -> Result<CodexLogin, ProviderError> {
-        let bin = locate::locate(&self.cfg.bin)
-            .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
-        let env = self.cfg.probe_env();
+        let cfg = self.cfg();
+        let bin =
+            locate::locate(&cfg.bin).map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
+        let env = cfg.probe_env();
         self.logins
             .start(server::ServerConfig {
                 bin,
@@ -200,6 +288,7 @@ impl CodexProvider {
                 // Persist in this CODEX_HOME, independent of any global keyring config.
                 config_overrides: vec![r#"cli_auth_credentials_store="file""#.into()],
                 env_scrub: env.env_scrub,
+                client: env.client,
                 // Without a machine login the sign-in starts from nothing
                 // instead of failing the seed.
                 seed_auth_from: env
@@ -254,23 +343,25 @@ impl Provider for CodexProvider {
     }
 
     fn availability(&self) -> Availability {
-        match locate::locate(&self.cfg.bin) {
+        match locate::locate(&self.cfg().bin) {
             Ok(_) => Availability::Ready,
             Err(e) => Availability::Unavailable(e),
         }
     }
 
     async fn status(&self) -> ProviderStatus {
-        let bin = locate::locate(&self.cfg.bin);
-        let (st, models) = status::status(bin, &self.cfg.api_key, &self.cfg.probe_env()).await;
+        let cfg = self.cfg();
+        let bin = locate::locate(&cfg.bin);
+        let (st, models) = status::status(bin, &cfg.api_key, &cfg.probe_env()).await;
         self.remember(models);
         st
     }
 
     /// The live list; a failed probe is an error (keep the cache).
     async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
-        let listed = match locate::locate(&self.cfg.bin) {
-            Ok(bin) => status::list_models(&bin, &self.cfg.api_key, &self.cfg.probe_env()).await,
+        let cfg = self.cfg();
+        let listed = match locate::locate(&cfg.bin) {
+            Ok(bin) => status::list_models(&bin, &cfg.api_key, &cfg.probe_env()).await,
             Err(e) => Err(e),
         };
         match listed {
@@ -315,19 +406,21 @@ impl Provider for CodexProvider {
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
         CAPS.check(&req, self.label())?;
-        let bin = locate::locate(&self.cfg.bin)
-            .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
-        let env = self.cfg.probe_env();
+        let cfg = self.cfg();
+        let bin =
+            locate::locate(&cfg.bin).map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
+        let env = cfg.probe_env();
         let rc = runner::RunConfig {
             bin,
-            api_key: self.cfg.api_key.trim().to_owned(),
+            api_key: cfg.api_key.trim().to_owned(),
             home: env.home,
-            network_access: self.cfg.network_access,
+            network_access: cfg.network_access,
             env: env.env,
             env_scrub: env.env_scrub,
             seed_auth_from: env.seed_auth_from,
-            config_overrides: self.cfg.config_overrides.clone(),
-            external_sandbox: self.cfg.external_sandbox,
+            config_overrides: cfg.config_overrides.clone(),
+            external_sandbox: cfg.external_sandbox,
+            client: env.client,
         };
         runner::run(rc, req, cx).await
     }
@@ -336,7 +429,7 @@ impl Provider for CodexProvider {
     /// thread whose rollout is gone from `home` no longer fits either.
     fn resume_handle_fits(&self, handle: &str) -> bool {
         let h = handle.trim();
-        h.is_empty() || (!h.starts_with("agent-") && rollout_kept(&self.cfg.home(), h))
+        h.is_empty() || (!h.starts_with("agent-") && rollout_kept(&self.cfg().home(), h))
     }
 
     fn display_tool(&self, name: &str, input: &str) -> ToolDisplay {
@@ -400,6 +493,22 @@ mod tests {
         assert!(p.cached_models().is_empty());
     }
 
+    #[test]
+    fn reconfigure_keeps_state() {
+        let p = CodexProvider::new(CodexConfig::default());
+        p.remember(Some(vec![types::Model {
+            id: "gpt-6-sol".into(),
+            model: "gpt-6-sol".into(),
+            ..Default::default()
+        }]));
+        p.reconfigure(CodexConfig {
+            bin: "/no/such/codex".into(),
+            ..Default::default()
+        });
+        assert_eq!(p.cfg().bin, "/no/such/codex");
+        assert_eq!(p.cached_models().len(), 1);
+    }
+
     #[tokio::test]
     async fn auth_json_reads_the_synced_login() {
         let tmp = tempfile::tempdir().unwrap();
@@ -432,5 +541,34 @@ mod tests {
         std::fs::write(day.join("rollout-2026-12-09T10-00-00-019a-kept.jsonl"), "").unwrap();
         assert!(p.resume_handle_fits("019a-kept") && p.resume_handle_fits(""));
         assert!(!p.resume_handle_fits("019a-gone"));
+    }
+
+    #[test]
+    fn session_files_stay_below_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("home/sessions");
+        let day = root.join("2026/12/09");
+        std::fs::create_dir_all(&day).unwrap();
+        let outside = tmp.path().join("rollout-x-019a-out.jsonl");
+        let kept = day.join("rollout-2026-12-09T10-00-00-019a-kept.jsonl");
+        for f in [&outside, &kept] {
+            std::fs::write(f, "").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, day.join("rollout-x-019a-out.jsonl")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("2027")).unwrap();
+        let p = CodexProvider::new(CodexConfig {
+            home: tmp.path().join("home"),
+            ..Default::default()
+        });
+        assert_eq!(
+            p.session_files("019a-kept"),
+            Some((root.clone(), vec![kept]))
+        );
+        for h in ["", "019a-gone", "019a-out"] {
+            assert_eq!(p.session_files(h), Some((root.clone(), vec![])), "{h}");
+        }
+        for h in ["..", "../x", "a\\b", "/etc/passwd", "x.jsonl"] {
+            assert_eq!(p.session_files(h), None, "{h}");
+        }
     }
 }

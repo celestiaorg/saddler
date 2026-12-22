@@ -2,7 +2,10 @@
 //! `TurnRequest`, `AgentEvent`, `ToolHost`, ...) sit at the root; the other
 //! SDK crates are modules. Features pick the harnesses (`claude`, `codex`,
 //! `cursor`, `acp`, `compatible`) and store engines (`sqlite`, `jsonl`,
-//! `memory`); the defaults are every harness and SQLite.
+//! `memory`); the defaults are every harness and SQLite. `chatgpt` adds
+//! ChatGPT sign-in for the `compatible` harness, `usage` subscription quota
+//! readings, `remote-auth` the providers' logins for sandboxed agents and
+//! `coding-tools` file, search and shell tools for the `compatible` harness.
 //!
 //! ```no_run
 //! use saddler::providers::claude::{ClaudeConfig, ClaudeProvider};
@@ -16,6 +19,10 @@
 //! # let _ = (provider.id(), req);
 //! ```
 
+/// Read, Edit, Write, Glob, Grep and Bash as a [`ToolHost`]
+/// ([`saddler_coding_tools`]).
+#[cfg(feature = "coding-tools")]
+pub use saddler_coding_tools as coding_tools;
 pub use saddler_core::*;
 /// MCP server for the app's tools ([`saddler_mcp`]).
 pub use saddler_mcp as mcp;

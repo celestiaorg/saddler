@@ -15,12 +15,13 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::ClientInfo;
 use crate::codex::mcp::config_args;
 use crate::codex::proc::{self, Reaped, kill_group, wait_reaped};
 use crate::codex::rpc::{BoxFuture, Conn, Ctx};
 
-/// The `clientInfo.name` and thread `serviceName` saddler reports.
-pub const CLIENT_NAME: &str = "saddler";
+/// Leads the error for a turn with neither an API key nor a login.
+pub const NO_LOGIN: &str = "codex ChatGPT auth";
 
 /// The initialize handshake budget.
 pub const START_BUDGET: Duration = Duration::from_secs(45);
@@ -46,6 +47,8 @@ pub struct ServerConfig {
     pub seed_auth_from: Option<PathBuf>,
     /// Environment variables the process must not inherit (tracker secrets).
     pub env_scrub: Vec<String>,
+    /// Sent in the handshake.
+    pub client: ClientInfo,
 }
 
 /// A live app-server and its connection. Call [`Server::close`] when done.
@@ -156,15 +159,17 @@ impl Server {
             stderr: ring,
             closed: AtomicBool::new(false),
         };
-        if let Err(e) = srv.handshake(&ctx.with_timeout(START_BUDGET)).await {
+        if let Err(e) = srv
+            .handshake(&ctx.with_timeout(START_BUDGET), &cfg.client)
+            .await {
             srv.close().await;
             return Err(e);
         }
         Ok(srv)
     }
 
-    async fn handshake(&self, ctx: &Ctx) -> Result<(), String> {
-        let params = json!({"clientInfo": {"name": CLIENT_NAME, "title": "saddler", "version": env!("CARGO_PKG_VERSION")}});
+    async fn handshake(&self, ctx: &Ctx, client: &ClientInfo) -> Result<(), String> {
+        let params = json!({"clientInfo": {"name": client.name, "title": client.title, "version": client.version}});
         ctx.run(self.conn.call::<_, Value>("initialize", &params))
             .await
             .map_err(|e| format!("codex initialize: {e}"))?;
@@ -263,7 +268,7 @@ pub fn seed_auth(from: &Path, to: &Path) -> Result<Option<Vec<u8>>, String> {
                 return Ok(Some(private.raw));
             }
             return Err(format!(
-                "codex ChatGPT auth: run `codex login` or set an API key ({} not found)",
+                "{NO_LOGIN}: run `codex login` or set an API key ({} not found)",
                 from.display()
             ));
         }
@@ -568,7 +573,7 @@ mod tests {
         assert_eq!(
             seed_auth(&missing, &dir.path().join("fresh/auth.json")).unwrap_err(),
             format!(
-                "codex ChatGPT auth: run `codex login` or set an API key ({} not found)",
+                "{NO_LOGIN}: run `codex login` or set an API key ({} not found)",
                 missing.display()
             )
         );

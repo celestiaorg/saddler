@@ -20,6 +20,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - run: |
+          for f in claude codex cursor acp compatible chatgpt; do
+            cargo check -p saddler-providers --no-default-features --features $f
+            cargo check -p saddler-providers --no-default-features --features $f,usage
+            cargo check -p saddler-providers --no-default-features --features $f,remote-auth
+          done
+      - run: cargo clippy -p saddler-coding-tools --all-targets -- -D warnings
       - run: cargo clippy -p saddler-store --all-targets --no-default-features --features jsonl -- -D warnings
       - run: cargo doc --workspace --all-features --no-deps
         env:

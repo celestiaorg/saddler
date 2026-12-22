@@ -58,7 +58,7 @@ pub(crate) fn reap_stale_bridges(bin: &Path, log_dir: &Path, except_pid: i32, no
         // Drop a stale claim. A live non-orphan keeps it; the next ready
         // refreshes the owner.
         if !ours || orphan {
-            clear_bridge_pidfile(log_dir);
+            clear_bridge_pidfile(log_dir, pgid);
         }
     }
 
@@ -114,11 +114,12 @@ pub(crate) fn write_bridge_pidfile(log_dir: &Path, pid: i32) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{pid}\n").as_bytes()));
 }
 
-pub(crate) fn clear_bridge_pidfile(log_dir: &Path) {
-    if log_dir.as_os_str().is_empty() {
-        return;
+/// Drops `pid`'s claim; a replacement started on the same log dir keeps its
+/// own.
+pub(crate) fn clear_bridge_pidfile(log_dir: &Path, pid: i32) {
+    if !log_dir.as_os_str().is_empty() && read_bridge_pidfile(log_dir) == Some(pid) {
+        let _ = std::fs::remove_file(pid_path(log_dir));
     }
-    let _ = std::fs::remove_file(pid_path(log_dir));
 }
 
 pub(crate) fn read_bridge_pidfile(log_dir: &Path) -> Option<i32> {

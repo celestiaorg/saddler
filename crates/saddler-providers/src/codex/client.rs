@@ -91,14 +91,7 @@ impl Client {
     }
 
     /// `thread/start`: a new thread.
-    pub async fn thread_start(
-        &self,
-        ctx: &Ctx,
-        mut p: ThreadStartParams,
-    ) -> Result<Thread, RpcError> {
-        if p.service_name.is_empty() {
-            p.service_name = crate::codex::server::CLIENT_NAME.into();
-        }
+    pub async fn thread_start(&self, ctx: &Ctx, p: ThreadStartParams) -> Result<Thread, RpcError> {
         let out: ThreadOut = ctx.run(self.conn.call("thread/start", &p)).await?;
         Ok(out.thread)
     }

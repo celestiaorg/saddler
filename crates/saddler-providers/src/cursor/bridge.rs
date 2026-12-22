@@ -219,7 +219,7 @@ impl Bridge {
                 reaped.cancel();
                 // Exited: drop the pidfile so a later start does not signal a
                 // reused pid.
-                reap::clear_bridge_pidfile(&log_dir);
+                reap::clear_bridge_pidfile(&log_dir, pid);
             });
         }
         let proc = Proc { pid, reaped };
@@ -347,8 +347,8 @@ impl Bridge {
         }
         if let Some(p) = &self.proc {
             kill(p).await;
+            reap::clear_bridge_pidfile(&self.cfg.log_dir, p.pid);
         }
-        reap::clear_bridge_pidfile(&self.cfg.log_dir);
         self.log.close();
     }
 

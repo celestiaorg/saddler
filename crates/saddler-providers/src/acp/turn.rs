@@ -7,9 +7,10 @@
 //! | `host_mcp`, `mcp_servers` | session `mcpServers` (nothing written to `cwd`) |
 //! | `model`, flag `effort` | config options `model` / `thought_level` (else `session/set_model`) |
 //! | `allowed_tools` | pre-approved permission requests; a read-only list rejects edit/delete/move |
+//! | `read_only` | rejects edit/delete/move, and commands no human approves |
 //! | flags `mode` | the agent mode (`plan`, ...) when it offers one; never picked from the allowlist |
 //! | `allowed_tools` on the host server | host tools it grants are approved without asking, the rest rejected in every mode (the host server refuses them too) |
-//! | `permission_mode` | the rest: `Deny` rejects, `Bypass` approves, `Ask` goes to `cx.permissions` |
+//! | `permission_mode` | the rest: `Deny` rejects, `Bypass` approves, `Ask` goes to `cx.permissions` and rejects without it |
 //! | `system_prompt`, `append_system_prompt` | `<role-instructions>` prefix on a fresh session or a remount |
 //! | `turn_append_prompt` | user-text suffix every turn |
 //! | `images` | `image` content blocks, markers kept in the text |
@@ -26,11 +27,11 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use saddler_core::attach::images_in_marker_order;
 use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
-use saddler_core::permission::{server_tools, summary};
+use saddler_core::permission::{server_tools, summary_labeled};
 use saddler_core::{
-    AgentEvent, ContextUsageTracker, ErrorKind, EventSink, McpServerStatus, PermissionAsker,
-    PermissionMode, PermissionRequest, ProviderError, TokenUsage, ToolDisplay, ToolResultEvent,
-    ToolStep, TurnContext, TurnRequest, TurnResult, standing_in_user_prompt,
+    AgentEvent, ContextUsageTracker, ErrorKind, EventSink, HostMcp, McpServerStatus,
+    PermissionAsker, PermissionMode, PermissionRequest, ProviderError, TokenUsage, ToolDisplay,
+    ToolResultEvent, ToolStep, TurnContext, TurnRequest, TurnResult, standing_in_user_prompt,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -283,6 +284,7 @@ async fn drive(
             asker: permissions,
             cancel: cancel.clone(),
             read_only: read_only(req),
+            no_shell: req.read_only,
             mode: req.permission_mode,
             host: req.host_mcp.as_ref().map(|h| {
                 (
@@ -290,6 +292,7 @@ async fn drive(
                     server_tools(&h.name, req.allowed_tools.as_deref()),
                 )
             }),
+            labels: req.host_mcp.clone().unwrap_or_default(),
             allowed: req.allowed_tools.clone().unwrap_or_default(),
             own_dir: launch
                 .own_dir
@@ -573,14 +576,15 @@ fn pick_mode(want: &str, current: &str, ids: &[String]) -> Option<String> {
     (!want.is_empty() && want != current && ids.iter().any(|i| i == want)).then(|| want.into())
 }
 
-/// Same rule as Codex's read-only sandbox: a non-empty allowlist without edit
-/// tools.
+/// Same rule as Codex's read-only sandbox: [`TurnRequest::read_only`] or a
+/// non-empty allowlist without edit tools.
 pub fn read_only(req: &TurnRequest) -> bool {
     let allowed = req.allowed_tools.as_deref().unwrap_or_default();
-    !allowed.is_empty()
-        && !allowed
-            .iter()
-            .any(|t| matches!(t.as_str(), "Edit" | "Write" | "NotebookEdit"))
+    req.read_only
+        || !allowed.is_empty()
+            && !allowed
+                .iter()
+                .any(|t| matches!(t.as_str(), "Edit" | "Write" | "NotebookEdit"))
 }
 
 /// The host MCP server and the turn's extra servers in ACP shape.
@@ -978,10 +982,15 @@ struct Gate {
     asker: Option<Arc<dyn PermissionAsker>>,
     cancel: CancellationToken,
     read_only: bool,
+    /// [`TurnRequest::read_only`]: a command runs only when a human approves
+    /// it.
+    no_shell: bool,
     mode: PermissionMode,
     /// `mcp__<host>__` and the bare host tools the allowlist grants (`None`
     /// = all): those never prompt, the rest are rejected.
     host: Option<(String, Option<BTreeSet<String>>)>,
+    /// The host server's tool titles.
+    labels: HostMcp,
     /// Pre-approved tools, raw or display name.
     allowed: Vec<String>,
     /// [`crate::acp::launch::Launch::own_dir`], canonical. Reads and writes
@@ -1044,23 +1053,24 @@ impl Gate {
         if self.read_only && matches!(kind.as_str(), "edit" | "delete" | "move") {
             return pick(opts, false, false);
         }
-        if !host_named && self.allowed.iter().any(|t| *t == name || *t == d.name) {
-            return pick(opts, true, false);
-        }
-        if self.mode == PermissionMode::Deny {
+        let shell = self.no_shell && risky && kind == "execute";
+        if shell && (self.mode != PermissionMode::Ask || self.asker.is_none()) {
             return pick(opts, false, false);
         }
-        let Some(asker) = self
-            .asker
-            .as_ref()
-            .filter(|_| self.mode != PermissionMode::Bypass)
-        else {
+        if !shell && !host_named && self.allowed.iter().any(|t| *t == name || *t == d.name) {
+            return pick(opts, true, false);
+        }
+        if self.mode == PermissionMode::Bypass {
             return pick(opts, true, true);
+        }
+        let asker = self.asker.as_ref();
+        let Some(asker) = asker.filter(|_| self.mode == PermissionMode::Ask) else {
+            return pick(opts, false, false);
         };
         let ask = asker.ask(PermissionRequest {
             id: id.to_owned(),
             tool: d.name.clone(),
-            summary: summary(&d.name, &d.input),
+            summary: summary_labeled(&self.labels.tool_label(&d.name), &d.input),
             input,
         });
         tokio::select! {

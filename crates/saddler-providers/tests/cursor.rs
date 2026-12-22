@@ -112,8 +112,18 @@ async fn live_turn_calls_host_tool() {
         cwd: dir.path().into(),
         ..Default::default()
     };
-    let res = host_tool::check(&p, req).await;
+    let res = host_tool::check(&p, req.clone()).await;
     assert!(res.session_id.starts_with("agent-"), "{res:?}");
+    // Each check serves its tools on a new URL: a resumed agent must use it.
+    let again = TurnRequest {
+        resume_session: res.session_id.clone(),
+        ..req
+    };
+    let again = host_tool::check(&p, again).await;
+    assert_eq!(
+        again.session_id, res.session_id,
+        "the agent was not resumed"
+    );
     p.release_cwd(dir.path()).await.unwrap();
     p.shutdown().await;
 }

@@ -1,7 +1,7 @@
 //! The provider-neutral transcript: a session owns ordered [`Message`]s, each
 //! message owns typed [`ContentBlock`]s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -241,8 +241,10 @@ pub struct ToolResultPayload {
     /// The PROVIDER clipped this result for size.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "null_default")]
     pub truncated: bool,
-    /// Raw JSON arguments the provider only reported on completion (Codex
-    /// MCP calls), when the `tool_use` block has none. Empty is omitted.
+    /// Raw JSON arguments the provider only reported on completion, in
+    /// transcripts recorded before saddler wrote them to the `tool_use`
+    /// block. [`tool_calls`] and [`late_tool_inputs`] cover both. Empty is
+    /// omitted.
     #[serde(skip_serializing_if = "String::is_empty", with = "crate::json::raw")]
     pub input: String,
 }
@@ -517,24 +519,91 @@ impl ContentBlock {
     /// is re-encoded with sorted keys. Blank parents and payloads that are
     /// not JSON objects are left unchanged.
     #[must_use]
-    pub fn with_parent(mut self, parent: &str) -> Self {
+    pub fn with_parent(self, parent: &str) -> Self {
         let parent = parent.trim();
-        if parent.is_empty() || self.content_json.is_empty() {
+        if parent.is_empty() {
             return self;
         }
+        match serde_json::to_string(parent) {
+            Ok(p) => self.with_field("parent_tool_use_id", p),
+            Err(_) => self,
+        }
+    }
+
+    /// Replaces a `tool_use` block's arguments with `input` (raw JSON text),
+    /// re-encoding the payload with sorted keys. Other block types and
+    /// invalid JSON leave the block unchanged.
+    #[must_use]
+    pub fn with_tool_input(self, input: &str) -> Self {
+        if self.r#type != BLOCK_TOOL_USE {
+            return self;
+        }
+        self.with_field("input", input.to_owned())
+    }
+
+    fn with_field(mut self, key: &str, raw: String) -> Self {
         let Ok(mut m) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&self.content_json)
         else {
             return self;
         };
-        let Ok(p) = serde_json::to_string(parent).and_then(RawValue::from_string) else {
+        let Ok(v) = RawValue::from_string(raw) else {
             return self;
         };
-        m.insert("parent_tool_use_id".to_owned(), p);
+        m.insert(key.to_owned(), v);
         if let Ok(raw) = serde_json::to_string(&m) {
             self.content_json = raw;
         }
         self
     }
+}
+
+/// Whether raw tool arguments hold nothing (blank or `{}`).
+pub fn blank_input(input: &str) -> bool {
+    matches!(input.trim(), "" | "{}")
+}
+
+/// One tool call of a transcript with its result ([`tool_calls`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The `tool_use` payload, its `input` being the final arguments.
+    pub call: ToolUsePayload,
+    /// The answer; `None` while the call runs or when the turn stopped first.
+    pub result: Option<ToolResultPayload>,
+}
+
+/// Every tool call in `msgs`, in order, paired with its result and final
+/// arguments. A result sits in a later message than its call, so pass the
+/// whole transcript.
+pub fn tool_calls(msgs: &[Message]) -> Vec<ToolCall> {
+    let blocks = || msgs.iter().flat_map(|m| &m.content);
+    let mut results: HashMap<String, ToolResultPayload> = blocks()
+        .filter_map(ContentBlock::as_tool_result)
+        .map(|r| (r.tool_use_id.clone(), r))
+        .collect();
+    blocks()
+        .filter_map(ContentBlock::as_tool_use)
+        .map(|mut call| {
+            let result = results.remove(&call.id);
+            if let Some(r) = &result
+                && blank_input(&call.input)
+                && !blank_input(&r.input)
+            {
+                call.input.clone_from(&r.input);
+            }
+            ToolCall { call, result }
+        })
+        .collect()
+}
+
+/// Internal tool-use id → the arguments stored on the call's result
+/// ([`ToolResultPayload::input`]), for readers that walk blocks themselves.
+pub fn late_tool_inputs(msgs: &[Message]) -> HashMap<String, String> {
+    msgs.iter()
+        .flat_map(|m| &m.content)
+        .filter_map(ContentBlock::as_tool_result)
+        .filter(|r| !blank_input(&r.input))
+        .map(|r| (r.tool_use_id, r.input))
+        .collect()
 }
 
 /// Decodes a struct: a JSON `null` document decodes to the zero value instead
@@ -565,5 +634,47 @@ mod tests {
         assert_eq!((p.id.as_str(), p.name.as_str()), ("i1", "Bash"));
         assert_eq!(b.parent_tool_use_id(), "t0");
         assert_eq!(ContentBlock::text("hi").as_text().unwrap().text, "hi");
+    }
+
+    #[test]
+    fn tool_input_is_replaced_in_place() {
+        let b =
+            ContentBlock::tool_use_nested("i1", "p1", "t0", "q", "").with_tool_input("{\"a\":1}");
+        let p = b.as_tool_use().unwrap();
+        assert_eq!((p.id.as_str(), p.input.as_str()), ("i1", "{\"a\":1}"));
+        assert_eq!(p.parent_tool_use_id, "t0");
+        assert_eq!(b.clone().with_tool_input("not json"), b);
+        let text = ContentBlock::text("hi");
+        assert_eq!(text.clone().with_tool_input("{}"), text);
+    }
+
+    #[test]
+    fn calls_pair_with_results_and_late_arguments() {
+        let late = ContentBlock::from_payload(
+            BLOCK_TOOL_RESULT,
+            &ToolResultPayload {
+                tool_use_id: "a".into(),
+                result: "ok".into(),
+                input: r#"{"q":1}"#.into(),
+                ..Default::default()
+            },
+        );
+        let msg = |content| Message {
+            content,
+            ..Default::default()
+        };
+        let msgs = [
+            msg(vec![
+                ContentBlock::tool_use("a", "", "q", "{}"),
+                ContentBlock::tool_use("b", "", "Bash", r#"{"command":"ls"}"#),
+            ]),
+            msg(vec![late]),
+        ];
+        let calls = tool_calls(&msgs);
+        assert_eq!(calls[0].call.input, r#"{"q":1}"#);
+        assert_eq!(calls[0].result.as_ref().unwrap().result, "ok");
+        assert_eq!(calls[1].call.input, r#"{"command":"ls"}"#);
+        assert!(calls[1].result.is_none(), "still running");
+        assert_eq!(late_tool_inputs(&msgs)["a"], r#"{"q":1}"#);
     }
 }

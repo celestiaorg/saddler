@@ -2,6 +2,7 @@
 //!
 //! - [`SessionStore`]: the transcript-only storage contract. Writes follow the
 //!   event stream (open message → append blocks → complete); only
+//!   [`SessionStore::update_block`], [`SessionStore::remove_messages`],
 //!   [`SessionStore::truncate_after`] and [`SessionStore::patch_config`]
 //!   change existing data. Each call is atomic.
 //! - [`Recorder`]: an [`saddler_core::EventSink`] that writes a turn's
@@ -124,8 +125,8 @@ pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
-    /// The named thing (`"session"`, `"message"`) with this id does not
-    /// exist.
+    /// The named thing (`"session"`, `"message"`, `"block"`) with this id
+    /// does not exist.
     #[error("{0} not found: {1}")]
     NotFound(&'static str, String),
     /// The arguments break a rule (a non-object config, a bad id or
@@ -284,6 +285,10 @@ pub trait SessionStore: Send + Sync {
     /// Appends a block to the end of a message. An empty block id is minted;
     /// a zero `created_at` is the write time.
     async fn append_block(&self, message: &MessageId, b: ContentBlock) -> Result<()>;
+    /// Replaces the type and payload of the block of `message` with `b`'s id,
+    /// keeping its position and `created_at` (tool arguments that arrive
+    /// late). Sessions sharing the message see the change.
+    async fn update_block(&self, message: &MessageId, b: ContentBlock) -> Result<()>;
     /// Sets the final status, usage, turn totals, duration and
     /// `completed_at`.
     async fn complete_message(&self, message: &MessageId, c: Completion) -> Result<()>;
@@ -293,6 +298,10 @@ pub trait SessionStore: Send + Sync {
     /// Drops every message after `message` from the session. Messages still
     /// in another session (through a fork) are kept there.
     async fn truncate_after(&self, session: &SessionId, message: &MessageId) -> Result<()>;
+    /// Drops `messages` from the session, keeping the order of the rest. Ids
+    /// not in the session are ignored; messages still in another session are
+    /// kept there.
+    async fn remove_messages(&self, session: &SessionId, messages: &[MessageId]) -> Result<()>;
     /// A new session sharing `session`'s messages up to and including
     /// `at_message`.
     async fn fork(

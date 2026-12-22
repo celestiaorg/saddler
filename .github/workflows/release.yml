@@ -1,5 +1,5 @@
 name: Release
-# Pushing a tag vX.Y.Z publishes the five crates to crates.io and creates the
+# Pushing a tag vX.Y.Z publishes the crates to crates.io and creates the
 # GitHub release. Auth: crates.io trusted publishing (OIDC), or a
 # CARGO_REGISTRY_TOKEN secret when set (needed for a crate's first publish).
 on:

@@ -8,32 +8,55 @@ mod flags;
 #[cfg(test)]
 mod golden;
 mod proc;
+#[cfg(feature = "remote-auth")]
+mod remote_auth;
 mod runner;
 mod status;
 #[cfg(feature = "testing")]
 pub mod testing;
+#[cfg(feature = "usage")]
+mod usage;
 internal_mods!(args, input, stream);
 
 pub use args::{
     ALWAYS_DENIED, ASK_USER_BUILTIN, BACKGROUND_BUILTINS, CLOUD_BUILTINS, EDIT_BUILTINS,
     REPORT_FINDINGS_BUILTIN, SKILL_BUILTIN, SUBAGENT_BUILTINS, TODO_BUILTINS,
 };
+pub use stream::{ParseError, parse_line};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use saddler_core::catalog::PROVIDER_CLAUDE_CODE;
 use saddler_core::{
     Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionMode,
-    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, SteerSupport,
-    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
+    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport,
+    SteerSupport, ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
 
+use crate::ClientInfo;
 use crate::discover::find_binary;
 use crate::display::canonical_claude_tool;
+use crate::session_files::{files_below, plain_id};
 
 /// The command that logs Claude Code in.
 pub const LOGIN_HINT: &str = "claude auth login";
+
+/// The login with the later expiry (0 when unknown), so a leftover copy cannot
+/// shadow the live one; the Keychain's when neither says.
+#[cfg(any(feature = "remote-auth", feature = "usage"))]
+fn newer_login<T>(
+    keychain: Option<T>,
+    file: Option<T>,
+    expires_at: impl Fn(&T) -> i64,
+) -> Option<T> {
+    // The last of equals wins.
+    [file, keychain]
+        .into_iter()
+        .flatten()
+        .max_by_key(expires_at)
+}
 
 /// How the provider launches `claude`.
 #[derive(Debug, Clone, Default)]
@@ -65,9 +88,33 @@ pub struct ClaudeConfig {
     /// tools. Off: it is appended to Claude Code's prompt.
     /// `append_system_prompt` is appended either way.
     pub replace_system_prompt: bool,
+    /// The `User-Agent` of usage requests; Claude Code itself is not told.
+    pub client: ClientInfo,
 }
 
 impl ClaudeConfig {
+    /// `key` as a spawned `claude` sees it; `None` when blank.
+    #[cfg(any(feature = "remote-auth", feature = "usage"))]
+    fn var(&self, key: &str) -> Option<String> {
+        let own = self.env.get(key).cloned();
+        own.or_else(|| std::env::var(key).ok())
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// The Keychain item of Claude Code's login: one per custom config dir.
+    #[cfg(any(feature = "remote-auth", feature = "usage"))]
+    fn keychain_service(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        let default = "Claude Code-credentials";
+        self.var("CLAUDE_CONFIG_DIR").map_or_else(
+            || default.into(),
+            |dir| {
+                let hash = format!("{:x}", Sha256::digest(dir));
+                format!("{default}-{}", &hash[..8])
+            },
+        )
+    }
+
     /// A `Command` for `bin` with [`Self::env`] set and [`Self::env_scrub`]
     /// removed.
     pub(crate) fn command(&self, bin: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
@@ -99,10 +146,13 @@ impl ClaudeConfig {
 
 /// The production Claude Code provider.
 pub struct ClaudeProvider {
-    cfg: ClaudeConfig,
+    cfg: parking_lot::RwLock<Arc<ClaudeConfig>>,
     /// The catalog from the last probe that reported models, so
     /// account-only models do not flicker out when a probe fails.
     probed: parking_lot::Mutex<Option<Vec<ModelChoice>>>,
+    /// One login refresh at a time: refresh tokens are single-use.
+    #[cfg(feature = "remote-auth")]
+    refreshing: tokio::sync::Mutex<()>,
 }
 
 const CAPS: ProviderCaps = ProviderCaps {
@@ -121,6 +171,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     },
     structured_output: true,
     mcp_call_hold: None,
+    read_only: ReadOnlySupport::Tools,
 };
 
 impl ClaudeProvider {
@@ -128,9 +179,21 @@ impl ClaudeProvider {
     /// or probe runs.
     pub fn new(cfg: ClaudeConfig) -> Self {
         Self {
-            cfg,
+            cfg: parking_lot::RwLock::new(Arc::new(cfg)),
             probed: parking_lot::Mutex::default(),
+            #[cfg(feature = "remote-auth")]
+            refreshing: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// Replaces the config: running turns keep the old one, everything
+    /// started from now on uses `cfg`. The probed models are kept.
+    pub fn reconfigure(&self, cfg: ClaudeConfig) {
+        *self.cfg.write() = Arc::new(cfg);
+    }
+
+    fn cfg(&self) -> Arc<ClaudeConfig> {
+        self.cfg.read().clone()
     }
 
     /// The last good probed catalog, probing only until one succeeds.
@@ -145,7 +208,49 @@ impl ClaudeProvider {
     /// orphan keeps appending to the session transcript, and the next
     /// `--resume` follows its stale branch.
     pub async fn reap_stale_turns(&self) {
-        proc::reap_stale_turns(&self.cfg.turn_pid_dir).await;
+        proc::reap_stale_turns(&self.cfg().turn_pid_dir).await;
+    }
+
+    /// What makes session `handle` resumable on another host: the root
+    /// ([`ClaudeConfig::projects_dir`]) and the absolute paths of the
+    /// session's files below it, `<project>/<id>.jsonl` and `<project>/<id>/`.
+    /// Copy them to the same places under the other host's root; a turn moves
+    /// the session to the project of its `cwd`. An empty or unknown handle has
+    /// no files. `None` when `projects_dir` is unset or `handle` is not a
+    /// session id.
+    pub fn session_files(&self, handle: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let root = self.cfg().projects_dir.clone();
+        if root.as_os_str().is_empty() || !plain_id(handle) {
+            return None;
+        }
+        let mut files = Vec::new();
+        if handle.is_empty() {
+            return Some((root, files));
+        }
+        for p in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            if !p.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            // Symlinks could lead out of the root.
+            let real = |path: &PathBuf| std::fs::symlink_metadata(path).ok();
+            let file = p.path().join(format!("{handle}.jsonl"));
+            if real(&file).is_some_and(|m| m.is_file()) {
+                files.push(file);
+                let side = p.path().join(handle);
+                if real(&side).is_some_and(|m| m.is_dir()) {
+                    files.extend(files_below(&side));
+                }
+            }
+        }
+        Some((root, files))
+    }
+
+    /// Claude Code's own login, for a `claude` that runs in a sandbox behind
+    /// the app's proxy. Read from Claude Code's store for every request and
+    /// refreshed by Claude Code (`claude auth status`).
+    #[cfg(feature = "remote-auth")]
+    pub fn remote_auth(self: &Arc<Self>) -> Arc<dyn crate::remote_auth::RemoteAuth> {
+        Arc::new(remote_auth::Login(Arc::clone(self)))
     }
 }
 
@@ -164,7 +269,7 @@ impl Provider for ClaudeProvider {
     }
 
     fn availability(&self) -> Availability {
-        if find_binary(self.cfg.bin_name()).is_none() {
+        if find_binary(self.cfg().bin_name()).is_none() {
             return Availability::Unavailable(format!(
                 "Claude Code not found: install it, then run `{LOGIN_HINT}`"
             ));
@@ -173,13 +278,13 @@ impl Provider for ClaudeProvider {
     }
 
     async fn status(&self) -> ProviderStatus {
-        status::probe(&self.cfg).await
+        status::probe(&self.cfg()).await
     }
 
     /// The pinned list plus any extra models the local CLI reports for the
     /// account.
     async fn models(&self) -> Result<Vec<ModelChoice>, ProviderError> {
-        let probed = status::probe_models(&self.cfg).await;
+        let probed = status::probe_models(&self.cfg()).await;
         if probed.is_empty() {
             return Ok(self.cached_models());
         }
@@ -219,8 +324,9 @@ impl Provider for ClaudeProvider {
         cx: TurnContext,
     ) -> Result<TurnResult, ProviderError> {
         CAPS.check(&req, self.label())?;
-        drop_missing_resume(&self.cfg.projects_dir, &mut req);
-        move_transcript(&self.cfg.projects_dir, &req.cwd, &req.resume_session);
+        let cfg = self.cfg();
+        drop_missing_resume(&cfg.projects_dir, &mut req);
+        move_transcript(&cfg.projects_dir, &req.cwd, &req.resume_session);
         if req.permission_mode == PermissionMode::Ask
             && req
                 .host_mcp
@@ -233,7 +339,7 @@ impl Provider for ClaudeProvider {
                  TurnRequest.host_mcp, or use PermissionMode::Deny or Bypass",
             ));
         }
-        runner::run(&self.cfg, req, cx).await
+        runner::run(&cfg, req, cx).await
     }
 
     fn defers_prompt(&self) -> bool {
@@ -245,7 +351,7 @@ impl Provider for ClaudeProvider {
     /// any project fits (the turn moves it to its `cwd`).
     fn resume_handle_fits(&self, handle: &str) -> bool {
         let h = handle.trim();
-        h.is_empty() || (!h.starts_with("agent-") && transcript_kept(&self.cfg.projects_dir, h))
+        h.is_empty() || (!h.starts_with("agent-") && transcript_kept(&self.cfg().projects_dir, h))
     }
 
     /// Claude defined most of the common vocabulary; only `Agent` (renamed
@@ -419,6 +525,11 @@ mod tests {
             bin: "/no/such/claude".into(),
             ..Default::default()
         });
+        p.reconfigure(ClaudeConfig {
+            bin: "/no/such/claude".into(),
+            ..Default::default()
+        });
+        assert_eq!(p.availability(), missing.availability());
         assert_eq!(
             missing.availability(),
             Availability::Unavailable(
@@ -474,6 +585,56 @@ mod tests {
         drop_missing_resume(tmp.path(), &mut req);
         assert_eq!(req.prompt, "history hi");
         assert!(req.prompt_on_stdin && req.resume_session.is_empty() && !req.fork_session);
+    }
+
+    #[test]
+    fn session_files_stay_below_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        let proj = root.join("-Users-me-repo");
+        std::fs::create_dir_all(proj.join("s1/subagents")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        for f in [
+            proj.join("s1.jsonl"),
+            proj.join("s1/subagents/a.jsonl"),
+            proj.join("s2.jsonl"),
+            outside.join("s1.jsonl"),
+            outside.join("s3.jsonl"),
+        ] {
+            std::fs::write(f, "").unwrap();
+        }
+        for (to, from) in [
+            (outside.clone(), root.join("linked")),
+            (outside.join("s3.jsonl"), proj.join("s3.jsonl")),
+            (outside.clone(), proj.join("s2")),
+            (outside.join("s3.jsonl"), proj.join("s1/link.jsonl")),
+        ] {
+            std::os::unix::fs::symlink(to, from).unwrap();
+        }
+        let p = ClaudeProvider::new(ClaudeConfig {
+            projects_dir: root.clone(),
+            ..Default::default()
+        });
+        let files = |h: &str| p.session_files(h).map(|(r, f)| (r == root, f));
+        let s1 = vec![proj.join("s1.jsonl"), proj.join("s1/subagents/a.jsonl")];
+        assert_eq!(files("s1"), Some((true, s1)));
+        assert_eq!(files("s2"), Some((true, vec![proj.join("s2.jsonl")])));
+        for h in ["", "s3", "gone"] {
+            assert_eq!(files(h), Some((true, vec![])), "{h}");
+        }
+        let abs = outside.join("s1");
+        for h in [
+            "..",
+            "../outside/s1",
+            "s1/..",
+            "a\\b",
+            &abs.to_string_lossy(),
+        ] {
+            assert_eq!(files(h), None, "{h}");
+        }
+        let unset = ClaudeProvider::new(ClaudeConfig::default());
+        assert_eq!(unset.session_files("s1"), None);
     }
 
     #[test]

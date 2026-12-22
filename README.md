@@ -19,12 +19,13 @@ front page has a compiling example.
 
 | Crate | What it holds |
 |---|---|
-| `saddler` | All of the below in one dependency: core types at the root, the other crates as `providers`, `mcp`, `store` and `session`. Its features pass through to them. |
+| `saddler` | All of the below in one dependency: core types at the root, the other crates as `providers`, `mcp`, `store`, `session` and `coding_tools`. Its features pass through to them. |
 | `saddler-core` | Types and traits, no I/O: `Provider`, `TurnRequest`, `TurnContext`, `AgentEvent`, `EventSink`, `ToolHost`, `PermissionAsker`, `HistorySource`, `SteerInbox`, `ProviderError`, `Message`/`ContentBlock`. |
 | `saddler-providers` | The harnesses: `claude`, `codex`, `cursor`, `acp`, `compatible` (one feature each). Also binary discovery (`discover::find_binary`) and login hints. |
 | `saddler-mcp` | An MCP server on 127.0.0.1 that serves an app's `ToolHost` to harnesses, with an allowlist for each turn and permission routing. |
 | `saddler-store` | The `SessionStore` trait, the `Recorder` event sink, the `sqlite`, `jsonl` and `memory` engines, and a conformance suite. |
 | `saddler-session` | `Sessions`: turns on a stored session with resume, provider switching (the transcript carries over), fork and rewind. Also `transcript::transcript_xml`, the provider-neutral transcript replay. |
+| `saddler-coding-tools` | Optional. Read, Edit, Write, Glob, Grep and Bash as a `ToolHost`, for the compatible provider, which has no tools of its own. |
 
 Depend on `saddler` (defaults: every harness and SQLite; pick the ones you
 need), or on the individual crates:
@@ -108,6 +109,12 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
 
   Anything not on the list follows `permission_mode` (see
   [Permissions](#permissions)).
+- **Read-only turns.** `TurnRequest.read_only` holds every harness back from
+  writing, whatever the allowlist and `permission_mode` say. How strictly is
+  `caps().read_only`: `Sandbox` (Codex), `Tools` (Claude and ACP refuse edits
+  and the shell, except commands the list scopes, `Bash(git diff:*)`, or a
+  human approves), `Mode` (Cursor's plan mode, which the model follows). The
+  app's own tools are not covered: list only read-only ones.
 - **History.** Claude, Codex, Cursor and ACP keep the conversation
   themselves; `compatible` rebuilds input from the stored transcript.
   `saddler::session::Sessions` handles both, plus provider switches, forks
@@ -134,10 +141,22 @@ Capabilities at a glance (`ProviderCaps`):
 | `partials` | yes | yes | yes | yes | yes |
 | `user_mcp` (extra servers) | http, stdio | http, stdio | http, stdio | http, stdio | none |
 | `structured_output` | yes | yes | yes | no | yes |
+| `read_only` | `Tools` | `Sandbox` | `Mode` | `Tools` | `Tools` |
 
 Model dimensions (effort, context, fast, ...) differ per model: read them
 from `provider.models()` (`ModelChoice::flags`) and send the picks in
 `TurnRequest.flags`. `FlagDimension::default_value` gives each default.
+
+Every provider takes a new config at runtime: `reconfigure(config)`. Running
+turns and pending sign-ins keep the old one, new turns use the new one, and
+model lists, sign-ins and warm Cursor bridges stay. To check a key before
+saving it, call `test_credentials(&draft)` (Codex, compatible) or
+`test_key(key)` (Cursor).
+
+`status().problem` says why a provider is not ready (`NotInstalled`,
+`NotConfigured`, `NotSignedIn`, `Other`), for apps with their own wording.
+Codex and ACP agents see the app's name: set `client` (a `ClientInfo { name,
+title, version }`) on their configs; it defaults to saddler.
 
 ### Claude Code
 
@@ -170,7 +189,8 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   tools, `claude::CLOUD_BUILTINS`). Host MCP calls get Claude's longest
   timeout, since a tool may wait on a human. Permission prompts go through
   the MCP server's prompt tool, so `PermissionMode::Ask` needs `host_mcp`
-  registered with an asker; without `host_mcp`, `Ask` falls back to deny.
+  registered with an asker; without `host_mcp` the turn fails with
+  `Unavailable`.
   `defers_prompt()` is true: Claude boots while `cx.ready` (optional) is
   pending. `known_models()` keeps the last probed catalog so account-only
   models do not flicker. `reap_stale_turns()` sends SIGTERM, then SIGKILL
@@ -225,8 +245,8 @@ from `provider.models()` (`ModelChoice::flags`) and send the picks in
   developer instructions. Sandbox: read-only for a read-only allowlist
   (empty included) or `tools = Some("")` (the shell stays on),
   `workspace-write` otherwise, `danger-full-access` under `Bypass`.
-  Approvals reach `cx.permissions` under `Ask`; under `Deny` Codex never
-  asks. The host MCP server gets `tool_timeout_sec = 2147483` (24 days; the
+  Approvals reach `cx.permissions` under `Ask` and are declined when it is
+  not set; under `Deny` Codex never asks. The host MCP server gets `tool_timeout_sec = 2147483` (24 days; the
   default is 5 minutes), since a host tool may wait on a human. Images go to `turn/start` as `image` items (`data:` URLs) after the
   text, in marker order.
 
@@ -270,6 +290,17 @@ the next turn on each directory restarts its bridge on the new key.
 `status()` reports the account either way, and sets `login_hint` when
 neither is configured.
 
+An app that calls Cursor itself gets the sign-in from `session()`, refreshed
+under the same lock the turns use, and hears about key changes
+(`Minted`, `Rotated`, `Revoked`) on `key_events()`. `bridge()` reports the
+installed path, version and pin without a key or a process.
+
+`reconfigure` keeps warm bridges when only the key name, the attribution
+switches or `disable_skills` change (the switches apply from the next turn).
+Any other change replaces a directory's bridge on its next turn, after the
+turns running on it end. `close_when_idle()` does that for every bridge, e.g.
+after `install`.
+
 Other config: `logs_dir` (bridge logs and pidfiles, so a restarted app reaps
 bridges a crash left), `strict_config` (ignore `~/.cursor` and the repo's
 `.cursor/rules` and `AGENTS.md`), `disallowed_tools` (e.g.
@@ -293,7 +324,7 @@ user message of each agent. It has no permission prompts either:
 | Antigravity | `antigravity` | `agy acp` | run `agy` once and sign in |
 | Grok | `grok` | `grok agent stdio` | `grok login` |
 
-- **Config.** `AcpConfig { agent, bin, cache_dir, env_scrub, idle_timeout }`.
+- **Config.** `AcpConfig { agent, bin, cache_dir, client, env_scrub, idle_timeout }`.
   `bin` overrides discovery (`find_binary(agent.bin)`). `cache_dir` (default
   `<tmp>/saddler`) holds model probes and per-agent launch homes.
   `idle_timeout` (default off) fails a turn whose agent sends no
@@ -331,6 +362,8 @@ user message of each agent. It has no permission prompts either:
   `question` is denied, and outside `Bypass` edits, shell and fetches are
   set to `ask` so they reach the permission gate. Nothing is written to the
   user's config or the working directory.
+- **Login hint.** `AcpAgent::login_hint` is a bare command (`grok login`):
+  the auth error quotes it as "run `<login_hint>`".
 - **Grok.** Grok Build's own agent. Its built-in `env` turns off its
   loading of Claude and Cursor skills (`GROK_CLAUDE_SKILLS_ENABLED=0`,
   `GROK_CURSOR_SKILLS_ENABLED=0`); clear `agent.env` to keep them. Skills in
@@ -376,9 +409,10 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
   `TurnRequest.flags` are sent.
 - **Tools.** The app's `ToolHost` goes in `cx.tools`. The harness advertises
   what `tools(allowed)` returns, so filter by `allowed` there, and it
-  refuses calls the allowlist does not grant. There are no builtins and no
-  permission prompts: the `ToolHost` does its own checks. `ToolOutcome`
-  images are dropped (only the text goes back). `halt` on a
+  refuses calls the allowlist does not grant. There are no builtins (see
+  [Coding tools](#coding-tools)) and no permission prompts: the `ToolHost`
+  does its own checks. `ToolOutcome` images are dropped: the text goes back
+  with a note that they cannot be shown. `halt` on a
   `ToolOutcome` ends the turn after that call: `run_turn` returns `Ok`
   (see [Ending a turn from a tool](#ending-a-turn-from-a-tool) for MCP
   harnesses).
@@ -394,10 +428,51 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
   Codex route: `POST {base_url}/responses` (e.g.
   `https://chatgpt.com/backend-api/codex`) whatever `api` says, streamed
   and stateless (`store: false`, encrypted reasoning requested and each
-  round's output items replayed on the next). Sign-in is yours: `auth` is
-  an `Authorize` that sets the OAuth headers before every request, so it
-  can refresh tokens and keep the turn on one account. `status()` pings
-  without the ChatGPT body, so check the account yourself.
+  round's output items replayed on the next). `auth` is an `Authorize` that
+  sets the OAuth headers before every request: `ChatGptLogin` below, or your
+  own, which can refresh tokens, replace one the endpoint refused
+  (`Authorize::reauthorize`) and keep the turn on one account
+  (`Authorize::for_turn`). `status()` pings without the ChatGPT body, so
+  check the account yourself.
+
+#### ChatGPT sign-in
+
+`ChatGptLogin` (feature `chatgpt`) signs in to a ChatGPT account, without a
+Codex install, and authorizes the route above:
+
+```rust
+use std::sync::Arc;
+
+use saddler::providers::chatgpt::{ChatGptConfig, ChatGptLogin};
+
+# async fn demo() -> Result<(), saddler::ProviderError> {
+let login = Arc::new(ChatGptLogin::new(ChatGptConfig {
+    originator: "my-app".into(),
+    ..ChatGptConfig::new("/path/to/chatgpt-auth.json")
+}));
+let pending = login.start_login(None).await?; // or start_device_login
+println!("open {} {}", pending.auth_url, pending.user_code);
+let status = login.wait_login(&pending.login_id).await?;
+// CompatibleHarness::new(cfg).with_chatgpt(login.clone())
+# let _ = status;
+# Ok(())
+# }
+```
+
+- **Sign-in.** One at a time. The browser flow needs localhost port 1455 or
+  1457; `start_device_login` returns a `user_code` to enter on any device
+  instead. `cancel_login` stops either. Pass a saved account's id to accept
+  only that account.
+- **Accounts.** The auth file (mode 0600) keeps every account that signed in;
+  `status()` lists them and the signed-in one. A running turn stays on the
+  account it started with. `logout()` deletes the signed-in account's tokens.
+- **Tokens.** `access(None)` returns the signed-in account and a current
+  token for your own requests; `access(Some(token))` says that token was
+  refused and refreshes it. Refresh tokens are single-use: keep one
+  `ChatGptLogin` per file and call `shutdown()` before exiting, which waits
+  for a running refresh to be saved.
+- **Models.** Set `CompatibleProvider::models`: the ChatGPT route's own list
+  is not in the format `models()` reads.
 
 ## Guides
 
@@ -415,6 +490,7 @@ impl ToolHost for MyTools {
             name: "lookup".into(),
             description: "Looks a key up.".into(),
             schema: serde_json::json!({"type": "object", "properties": {"key": {"type": "string"}}}),
+            ..Default::default()
         }]
     }
 
@@ -449,12 +525,17 @@ fn with_tools(
 ```
 
 `ToolOutcome.images` (`ToolImage { mime, data }`, base64) reach MCP
-harnesses as image content after the text; the compatible provider drops
-them. A call may run as long as it needs: when it takes over 15 s and the
+harnesses as image content after the text; the compatible provider
+replaces them with a note. A call may run as long as it needs: when it takes over 15 s and the
 client accepts `text/event-stream`, the server switches the response to an
 event stream with a keepalive every 15 s (`notifications/progress` when the
 client sent a progress token), then sends the result. A client that hangs up
 cancels `ToolCallMeta.cancel`.
+
+Set `ToolSpec.title` to name a tool in permission prompts and lists, and
+return `ToolHost::instructions()` to tell the model how the tools fit
+together. `Server::register_keyed(key, ..)` gives every turn with the same key
+the same URL, for harnesses that hold on to it.
 
 Keep the `Registration` alive until the turn ends; dropping it revokes the
 URL. The MCP server filters by the allowlist, so an MCP-only `tools` may
@@ -508,6 +589,54 @@ async fn run(
 Either way the turn comes back `Ok`, so record it with `finish`. A halted
 MCP turn's result has no final text or usage, and the harness may have
 started other calls of the same batch before it stopped.
+
+### Coding tools
+
+`coding_tools::CodingTools` (feature `coding-tools`) is a `ToolHost` with
+Read, Edit, Write, Glob, Grep and Bash. It is for the compatible provider; the
+other harnesses bring their own. Keep one per session, and give each turn a
+clone with that turn's permissions:
+
+```rust
+use std::sync::Arc;
+
+use saddler::coding_tools::{CodingTools, READ_ONLY_TOOLS};
+use saddler::{PermissionAsker, TurnContext, TurnRequest};
+
+fn attach(
+    session: &CodingTools, // CodingTools::new(project_dir)
+    asker: Arc<dyn PermissionAsker>,
+    req: &mut TurnRequest,
+    cx: &mut TurnContext,
+) {
+    if req.read_only {
+        req.allowed_tools = Some(READ_ONLY_TOOLS.map(String::from).to_vec());
+    }
+    let tools = session
+        .clone()
+        .with_permissions(req.permission_mode, Some(asker))
+        .with_env_scrub(req.env_scrub.clone());
+    cx.tools = Some(Arc::new(tools));
+}
+```
+
+- **Permissions.** Read, Glob and Grep run without asking. Edit, Write and
+  Bash follow the `PermissionMode`; under `Ask` your `PermissionAsker` gets
+  each call and can answer by its own rules or ask the human. Without
+  `with_permissions` they are refused.
+- **Files** stay inside the project directory, symlinks included. Edit and
+  Write refuse a file the session has not read, or that changed since, also
+  while the human was deciding.
+- **Bash** is not sandboxed: a command can reach whatever the app can. Each
+  call is a new shell with the app's `PATH` plus what your login shell adds,
+  stopped after two minutes (the model can ask for up to ten) or when the turn is cancelled.
+- **Search** has ripgrep built in, so `rg` need not be installed.
+- **Images.** Read returns images and (feature `pdf`) PDF pages as
+  `ToolOutcome.images`. The compatible provider cannot pass them on, so there
+  the model gets only a PDF's text; over MCP it sees both.
+
+To serve them next to your own tools, put them in your `ToolHost`: add
+`tools(allowed)` to your list, and pass calls for `coding_tools::TOOLS` on.
 
 ### Permissions
 
@@ -593,7 +722,8 @@ async fn steer(tx: &mpsc::Sender<Steer>, text: &str) -> bool {
 
 `Some(display)` makes a plain steer (a chat follow-up): delivered as is and
 recorded as a user message (`AgentEvent::User`). `None` is an orchestrator
-steer, prefixed with "Steer (follow this; ...)". Claude delivers after the
+steer, prefixed with "Steer (follow this; ...)" or the text given to
+`Steer::with_prefix`. Claude delivers after the
 next tool result, Codex through `turn/steer`, compatible between rounds;
 Cursor (`LiveOrRestart`) may cancel and continue in a new run inside the same
 `run_turn`.
@@ -761,6 +891,30 @@ async fn branch(sessions: &Sessions, session: &SessionId) -> saddler::store::Res
   repeat the prompt. A prompt that already starts with the preamble is not
   wrapped again.
 
+- **Continue.** `run_turn_as(session, provider, TurnInput::Continue, req, cx)`
+  goes on from a turn that was cut off: no row is added and none is dropped,
+  and `prompt` ("Continue where you left off.") only reaches the model.
+  `TurnInput::Retry(id)` and `TurnInput::New` are what `run_turn` picks from
+  `user_message_id`.
+
+**Running the turn yourself.** `prepare(session, provider, input, req)` writes
+the user row and returns the request (and `history`) ready for
+`Provider::run_turn`; `complete(&prepared, &result)` stores the handle and its
+owner afterwards, with `&error.partial` after a failure. `run_turn` is those
+two around a `Recorder`.
+
+**An app that already has sessions.** Its chats keep resuming:
+
+1. Import each conversation once with `append_message`, or replay its events
+   through a `Recorder` with `set_created_at` for the original times.
+2. `adopt_handle(session, provider_id, handle)` with the id of the provider
+   that ran the chat last and its resume handle. Do not rely on
+   `Session::provider`: it only stands in for the owner until one is stored,
+   and an app may change it when the user picks another provider.
+3. When a handle is known to be useless (another machine, a changed system
+   prompt), `invalidate_handle(session)` makes the next turn start from the
+   transcript.
+
 Its state lives in the session `config` under the `saddler` key (the owning
 provider id, a pending native fork); leave that key alone.
 
@@ -792,7 +946,8 @@ fn resume(provider: &dyn Provider, session: &Session, req: &mut TurnRequest) {
 **App** (compatible): the provider rebuilds input from the transcript every
 turn. Give it `cx.history = Some(Arc::new(StoreHistory::new(store)))`, set
 `session_id`, and set `user_message_id` to the user row the app just wrote
-(the rebuild skips it and appends `prompt` itself). `history_after_id` drops
+(the rebuild skips it and appends `prompt` itself). An empty
+`user_message_id` keeps every row. `history_after_id` drops
 everything up to a message.
 
 **Fork.** `SessionStore::fork(session, at_message, NewSession)` makes a new
@@ -847,16 +1002,18 @@ their own tools.
 
 `ProviderError::transient()` says whether Retry is worth offering: the kind,
 then a list of rate-limit, quota, overload and network phrases in the error
-and its partial result. `error::classify` does the same for either shape and
-returns the message to show:
+and its partial result. `error::is_transient_text` checks one plain string.
+`error::classify` does the same for either shape and returns a
+`Failure { kind, reason, transient }`; `kind` is
+`LoginExpired(provider)` when the text says a sign-in ran out:
 
 ```rust
 use saddler::error::classify;
-use saddler::{ErrorKind, ProviderError, TurnResult};
+use saddler::{ErrorKind, Failure, ProviderError, TurnResult};
 
-/// The message to show and whether to offer Retry; `None` for success and
+/// What to show and whether to offer Retry; `None` for success and
 /// cancellation.
-fn failure(result: &Result<TurnResult, ProviderError>) -> Option<(String, bool)> {
+fn failure(result: &Result<TurnResult, ProviderError>) -> Option<Failure> {
     match result {
         Ok(r) if !r.is_error => None,
         Ok(r) => Some(classify(None, r)),
@@ -878,6 +1035,7 @@ What each `AgentEvent` means for a UI, and what the `Recorder` keeps:
 | `Thinking` | A complete reasoning block; empty text plus a signature when redacted. | `thinking` block |
 | `ThinkingTokens` | A running token estimate for redacted thinking ("thinking ~N tokens"). | on the next `thinking` block |
 | `Step` | A tool call: raw `name` and `input`, plus a one-line `summary`. Render with `provider.display_tool(name, input)`. | `tool_use` block |
+| `ToolInput` | The arguments of an earlier `Step` that had none (Codex MCP calls report them on completion). | written to the `tool_use` block |
 | `ToolResult` | A tool finished; pairs with its `Step` by `id`. | `tool_result` block (user message) |
 | `Usage` | The latest context footprint, for a context meter. | no |
 | `Notice` | Status text (API retry, ...). | no |
@@ -889,6 +1047,53 @@ What each `AgentEvent` means for a UI, and what the `Recorder` keeps:
 
 Events with a non-empty `parent` (`ev.nested()`) come from a Task subagent;
 show them inside that call's card or skip them.
+
+### Usage
+
+With the `usage` feature, `usage_probe()` on `ClaudeProvider`,
+`CodexProvider` and `CursorProvider` (each behind an `Arc`) reads how much of
+the subscription is used, with the login the provider already has.
+`compatible::chatgpt_usage_probe(auth, client)` does the same for a ChatGPT
+account your `Authorize` signs in.
+
+```rust
+use std::sync::Arc;
+
+use saddler::ErrorKind;
+use saddler::providers::codex::CodexProvider;
+use saddler::providers::usage::UsageProbe;
+
+async fn show(codex: &Arc<CodexProvider>) {
+    let probe: Arc<dyn UsageProbe> = codex.usage_probe();
+    match probe.fetch().await {
+        Ok(quota) => {
+            for w in quota.windows {
+                println!("{}: {:.0}% used, resets {:?}", w.label, w.used_pct, w.resets_at_ms);
+            }
+        }
+        Err(e) if e.kind == ErrorKind::Auth => println!("sign in again"),
+        Err(e) if e.kind == ErrorKind::Transient => println!("keep the last reading: {e}"),
+        Err(e) => println!("no usage: {e}"),
+    }
+}
+```
+
+A fetch is one reading. Polling, caching, keeping the last good reading and
+the wording are yours. `QuotaWindow::id` is stable (`five_hour`,
+`seven_day`, `seven_day_<model>`, `billing`, `extra`); `Quota::models` splits
+Cursor's included usage by model. A login that is only an API key has no plan
+quota: `Unavailable` for Codex, `Auth` for Cursor (it needs the browser
+sign-in).
+
+| Probe | Login | When it expires |
+|---|---|---|
+| Claude | The Claude Code login: the macOS Keychain item or the credentials file, whichever is newer. macOS may ask the user to allow the read. | `claude auth status` renews it |
+| Codex | `auth_json()` | `refresh_login()`, once per fetch |
+| Cursor | `session()` | `session()` renews it |
+| ChatGPT | your `Authorize`, e.g. a `ChatGptLogin` | `authorize` renews it, `reauthorize` when refused |
+
+Claude, Codex and ChatGPT requests carry your `ClientInfo` (the config's
+`client`, or the argument) as their client name.
 
 ### Recording transcripts
 
@@ -917,6 +1122,10 @@ async fn record(
     }
 }
 ```
+
+`flush().await` writes what has arrived so far, for reading the transcript
+during a turn. To list a transcript's tool calls with their results and final
+arguments, use `saddler::message::tool_calls(&messages)`.
 
 Both close the open message, set the session idle and wait for every queued
 write; `finish_failed` marks the open message `Error` (a failed turn emits no
@@ -984,13 +1193,75 @@ async fn conformance() {
 
 `run` panics on the first violation.
 
+### Remote auth
+
+With the `remote-auth` feature, an agent CLI can run in a sandbox without a
+real token in it. The CLI signs in with stand-ins, its requests go through a
+proxy the app runs outside, and the proxy swaps in the real credential. The
+sandbox and the proxy are yours; saddler supplies the login, a
+`remote_auth::RemoteAuth`:
+
+- `stand_ins()`: the files (relative to the sandbox's home) and environment
+  variables that sign the CLI in. They hold no secret, only what the CLI needs
+  to know about the account (its id and plan). They are easy to
+  guess, so make sure only your sandboxes reach the proxy.
+- `routes()`: every request the proxy may take. Refuse the rest.
+- `credential(route, stale)`: the headers for one request, and the stand-in
+  bearer it must carry. When the host answers 401, ask again with the refused
+  credential as `stale`: it is refreshed once, however many requests ask.
+
+```rust
+use saddler::ProviderError;
+use saddler::providers::remote_auth::{Credential, RemoteAuth, Via};
+
+/// The headers for a sandbox's request; `None` refuses it.
+async fn sign(
+    login: &dyn RemoteAuth,
+    (method, host, path, bearer): (&str, &str, &str, &str),
+    stale: Option<&Credential>,
+) -> Result<Option<Vec<(String, String)>>, ProviderError> {
+    let routes = login.routes();
+    let Some(route) = routes.iter().find(|r| r.takes(method, host, path)) else {
+        return Ok(None);
+    };
+    match route.via {
+        Via::Signed => {
+            let c = login.credential(route, stale).await?;
+            Ok((c.stand_in == bearer).then_some(c.headers))
+        }
+        Via::Open => Ok(Some(Vec::new())),
+        // `Via::Answer(json)`: check the bearer, then reply with `json`.
+        _ => Ok(None),
+    }
+}
+```
+
+Get one from `remote_auth()` on an `Arc` of the provider:
+
+| Provider | Login | Refreshed by |
+|---|---|---|
+| Claude Code | Claude Code's own store (keychain or `.credentials.json`) | `claude auth status` |
+| Codex | the ChatGPT login (`auth_json()`); an API key is not lent | `refresh_login()` |
+| ChatGPT sign-in | `ChatGptLogin::remote_auth(auth_file)`: the account signed in at its first use; `auth_file` is where the sandbox's own `ChatGptLogin` reads its stand-in | the auth file's refresh token |
+| Cursor | the key turns use, exchanged for a bearer | a new exchange; a browser sign-in rotates its key |
+| ACP | OpenCode's Zen key (and the app's ChatGPT login, if passed), Antigravity's Google login; `None` for other agents | `agy models` for Antigravity |
+| compatible | `api_key` and `extra_headers` of an `https` endpoint; in the sandbox use `compatible::stand_in_key(id)` as the key and no headers | nothing |
+
+To resume a session on another host, copy what
+`ClaudeProvider::session_files(handle)` or `CodexProvider::session_files(handle)`
+returns: the root and the files below it. These need no feature.
+
 ## Feature flags
 
 | Crate | Feature | Default | Enables |
 |---|---|---|---|
-| `saddler` | every feature below except `testing` (core only) | harnesses + `sqlite` | the same feature on the crate it belongs to |
+| `saddler` | every feature below | harnesses + `sqlite` | the same feature on the crate it belongs to |
 | `saddler-providers` | `claude`, `codex`, `cursor`, `acp`, `compatible` | all | each harness |
+| `saddler-providers` | `chatgpt` | no | `chatgpt::ChatGptLogin`, ChatGPT sign-in for `compatible` (which it enables) |
+| `saddler-providers` | `usage` | no | `usage_probe()` on the enabled harnesses (see [Usage](#usage)) |
+| `saddler-providers` | `remote-auth` | no | `remote_auth` and each provider's `remote_auth()` (see [Remote auth](#remote-auth)) |
 | `saddler-providers` | `testing` | no | `claude::testing::NdjsonScript` (plus hidden internals for this crate's own tests) |
+| `saddler` | `coding-tools`, `pdf` | no | `saddler-coding-tools` as `coding_tools` (see [Coding tools](#coding-tools)); `pdf` lets Read show PDF pages |
 | `saddler-store` | `sqlite` | yes | `sqlite::SqliteStore` (bundled SQLite) |
 | `saddler-store` | `memory` | no | `memory::MemoryStore` |
 | `saddler-store` | `jsonl` | no | `jsonl::JsonlStore` (one JSONL log per session) |

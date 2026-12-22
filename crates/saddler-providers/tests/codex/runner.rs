@@ -13,6 +13,7 @@ use saddler_core::{
     PermissionDecision, PermissionMode, PermissionRequest, Steer, SteerInbox, TurnContext,
     TurnRequest,
 };
+use saddler_providers::ClientInfo;
 use saddler_providers::codex::runner::{RunConfig, run};
 use saddler_providers::codex::status::{ProbeEnv, probe};
 use saddler_session::preamble::PREAMBLE_LEAD;
@@ -123,6 +124,7 @@ while next; do :; done
         host_mcp: Some(HostMcp {
             name: "app".into(),
             url: "http://127.0.0.1:9/tok/mcp".into(),
+            ..Default::default()
         }),
         include_partials: true,
         ..Default::default()
@@ -366,6 +368,55 @@ while next; do :; done
     );
 }
 
+/// Allowing an exception would run it outside the turn's sandbox.
+#[tokio::test]
+async fn exceptions_need_a_human_and_read_only_turns_never_edit() {
+    for (method, read_only, asker, decision) in [
+        ("item/commandExecution", true, false, "decline"),
+        ("item/fileChange", true, false, "decline"),
+        ("item/fileChange", true, true, "decline"),
+        ("item/commandExecution", true, true, "acceptForSession"),
+        ("item/commandExecution", false, false, "decline"),
+        ("item/fileChange", false, false, "decline"),
+        ("item/fileChange", false, true, "acceptForSession"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"{THREAD_START}echo '{{"method":"{method}/requestApproval","id":901,"params":{{"command":"touch x"}}}}'
+next
+echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+while next; do :; done
+"#
+        );
+        let bin = fake(dir.path(), &body);
+        let mut cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+        let approver = Arc::new(Approver::default());
+        if asker {
+            cx.permissions = Some(approver.clone());
+        }
+        let req = TurnRequest {
+            prompt: "look".into(),
+            cwd: dir.path().into(),
+            read_only,
+            permission_mode: PermissionMode::Ask,
+            ..Default::default()
+        };
+        run(rc(dir.path(), &bin), req, cx).await.unwrap();
+        let answer = format!(r#"{{"id":901,"result":{{"decision":"{decision}"}}}}"#);
+        let log = logged(dir.path());
+        assert!(
+            log.contains(&answer),
+            "{method} {read_only} {asker}: {log:?}"
+        );
+        let asked = usize::from(decision != "decline");
+        assert_eq!(
+            approver.asked.lock().len(),
+            asked,
+            "{method} {read_only} {asker}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_turn_in_an_external_sandbox_has_full_access_there() {
     for (allowed, mode, approval, decision) in [
@@ -373,7 +424,7 @@ async fn a_turn_in_an_external_sandbox_has_full_access_there() {
             &["Read", "Edit", "Bash"][..],
             PermissionMode::Ask,
             "on-request",
-            "acceptForSession",
+            "decline",
         ),
         (&["Read"], PermissionMode::Bypass, "untrusted", "decline"),
     ] {
@@ -484,6 +535,51 @@ while next; do :; done
         .unwrap()
         .unwrap();
     assert_eq!(res.text, "6912");
+}
+
+/// MCP arguments Codex only sends on completion come as `ToolInput` before
+/// the result, and the app's identity goes into the handshake.
+#[tokio::test]
+async fn late_mcp_arguments_and_client_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"{THREAD_START}echo '{{"method":"item/started","params":{{"item":{{"type":"mcpToolCall","id":"i1","server":"app","tool":"find"}}}}}}'
+echo '{{"method":"item/completed","params":{{"item":{{"type":"mcpToolCall","id":"i1","server":"app","tool":"find","status":"completed","arguments":{{"q":1}},"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}}}}}'
+echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
+while next; do :; done
+"#
+    );
+    let bin = fake(dir.path(), &body);
+    let rec = EventRecorder::default();
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()));
+    let req = TurnRequest {
+        prompt: "go".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let rc = RunConfig {
+        client: ClientInfo {
+            name: "acme".into(),
+            title: "Acme".into(),
+            version: "1.2".into(),
+        },
+        ..rc(dir.path(), &bin)
+    };
+    tokio::time::timeout(Duration::from_secs(10), run(rc, req, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    let evs = rec.take();
+    let at = |f: fn(&AgentEvent) -> bool| evs.iter().position(f).expect("event");
+    let input = at(
+        |e| matches!(e, AgentEvent::ToolInput { id, input } if id == "i1" && input == r#"{"q":1}"#),
+    );
+    assert!(at(|e| matches!(e, AgentEvent::Step(_))) < input);
+    assert!(input < at(|e| matches!(e, AgentEvent::ToolResult(_))));
+    assert!(
+        logged(dir.path())[0]
+            .contains(r#""clientInfo":{"name":"acme","title":"Acme","version":"1.2"}"#)
+    );
 }
 
 /// `turn/start` carries `outputSchema`; the last completed agent message,

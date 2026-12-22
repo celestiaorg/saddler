@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use saddler_core::catalog::PROVIDER_CURSOR;
 use saddler_core::{
     Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute,
-    Provider, ProviderCaps, ProviderError, ProviderStatus, SteerSupport, ToolDisplay,
-    ToolTransport, TurnContext, TurnRequest, TurnResult,
+    Problem, Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
+    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cursor::attribution::{attribution_config_path, write_attribution_config};
@@ -21,14 +22,17 @@ use crate::cursor::client::Model;
 use crate::cursor::connect::Error;
 use crate::cursor::context::resolve_context_window;
 use crate::cursor::install::InstallProgress;
-use crate::cursor::locate::{locate, sdk_version};
+use crate::cursor::locate::{locate, owned_bridge_root, sdk_version};
 use crate::cursor::login::{
-    Auth, AuthEndpoints, CursorLogin, CursorSession, LOGIN_TIMEOUT, Logins, read_session,
+    Auth, AuthEndpoints, CursorKeyEvent, CursorLogin, CursorSession, LOGIN_TIMEOUT, Logins,
+    read_session,
 };
 use crate::cursor::pool::{NO_API_KEY, Pool, PoolError};
 use crate::cursor::projectdirs::remove_cursor_project_dirs_in;
 use crate::cursor::runner::RunFailure;
-use crate::cursor::status::{CursorStatus, apply_cursor_pin, apply_cursor_probe, probe_cursor};
+use crate::cursor::status::{
+    CursorStatus, KEY_REJECTED, apply_cursor_pin, apply_cursor_probe, probe_cursor,
+};
 use crate::cursor::tools::display_tool;
 
 const CAPS: ProviderCaps = ProviderCaps {
@@ -41,6 +45,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     images: true,
     // createPlan and the built-ins cannot be turned off.
     can_disable_tools: false,
+    read_only: ReadOnlySupport::Mode,
     max_turns: false,
     partials: true,
     user_mcp: McpTransports {
@@ -117,6 +122,16 @@ pub struct CursorConfig {
 }
 
 impl CursorConfig {
+    fn auth(&self, events: &broadcast::Sender<CursorKeyEvent>) -> Option<Arc<Auth>> {
+        let path = self.auth_file.clone()?;
+        Some(Arc::new(Auth::new(
+            path,
+            self.auth_endpoints.clone(),
+            &self.key_name,
+            events.clone(),
+        )))
+    }
+
     /// A throwaway probe bridge (no cwd, no log dir).
     fn probe_bridge(&self, bin: PathBuf, api_key: &str) -> BridgeConfig {
         BridgeConfig {
@@ -132,11 +147,15 @@ impl CursorConfig {
 
 /// The Cursor provider.
 pub struct CursorProvider {
-    cfg: Arc<CursorConfig>,
+    /// Holds the config.
     pool: Arc<Pool>,
-    auth: Option<Arc<Auth>>,
+    auth: RwLock<Option<Arc<Auth>>>,
+    pub(super) key_events: broadcast::Sender<CursorKeyEvent>,
     /// Serializes session refresh and key rotation.
     auth_lock: tokio::sync::Mutex<()>,
+    /// The bearer the key was last exchanged for.
+    #[cfg(feature = "remote-auth")]
+    pub(super) exchanged: tokio::sync::Mutex<Option<crate::cursor::remote_auth::Exchanged>>,
     logins: Logins,
     /// The last good ListModels result (offline catalog).
     catalog: Mutex<Option<Vec<Model>>>,
@@ -146,41 +165,122 @@ impl CursorProvider {
     /// A provider for `cfg`. Starts no bridge until a turn, probe or model list
     /// needs one.
     pub fn new(cfg: CursorConfig) -> Self {
-        let auth = cfg
-            .auth_file
-            .clone()
-            .map(|path| Arc::new(Auth::new(path, cfg.auth_endpoints.clone(), &cfg.key_name)));
-        let cfg = Arc::new(cfg);
+        let key_events = broadcast::Sender::new(16);
         Self {
-            pool: Arc::new(Pool::new(cfg.clone())),
-            auth,
+            auth: RwLock::new(cfg.auth(&key_events)),
+            pool: Arc::new(Pool::new(Arc::new(cfg))),
+            key_events,
             auth_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "remote-auth")]
+            exchanged: tokio::sync::Mutex::default(),
             logins: Logins::default(),
-            cfg,
             catalog: Mutex::new(None),
         }
     }
 
+    /// Replaces the config: running turns and pending sign-ins keep the old
+    /// one, everything started from now on uses `cfg`. Warm bridges stay
+    /// unless what they were started with changed; then the next turn in
+    /// their directory replaces them. The attribution and skills switches
+    /// apply to running bridges from their next turn. The model list is kept.
+    pub fn reconfigure(&self, cfg: CursorConfig) {
+        let old = self.cfg();
+        if (&old.auth_file, &old.auth_endpoints, &old.key_name)
+            != (&cfg.auth_file, &cfg.auth_endpoints, &cfg.key_name)
+        {
+            *self.auth.write() = cfg.auth(&self.key_events);
+        }
+        self.pool.set_cfg(cfg);
+        let owned = self
+            .locate()
+            .is_ok_and(|bin| owned_bridge_root(&self.cfg().install_dir, &bin).is_some());
+        if owned {
+            self.write_attribution();
+        }
+    }
+
+    /// Closes warm bridges: idle ones now, busy ones when their turns end.
+    /// The next turn starts a fresh bridge, e.g. on a newly installed SDK.
+    pub async fn close_when_idle(&self) {
+        self.pool.close_when_idle().await;
+    }
+
+    pub(super) fn cfg(&self) -> Arc<CursorConfig> {
+        self.pool.cfg()
+    }
+
+    fn auth(&self) -> Option<Arc<Auth>> {
+        self.auth.read().clone()
+    }
+
     fn locate(&self) -> Result<PathBuf, String> {
-        locate(&self.cfg.install_dir, &self.cfg.bridge_path)
+        let cfg = self.cfg();
+        locate(&cfg.install_dir, &cfg.bridge_path)
+    }
+
+    fn write_attribution(&self) {
+        let cfg = self.cfg();
+        if let Some(path) = attribution_config_path(&cfg.install_dir)
+            && let Err(e) = write_attribution_config(
+                &path,
+                cfg.attribute_commits,
+                cfg.attribute_prs,
+                !cfg.disable_skills,
+            )
+        {
+            tracing::warn!("write cursor attribution config: {e}");
+        }
+    }
+
+    /// Fills [`Provider::cached_models`] from the `models` array of a
+    /// ListModels answer, for tests that must not start a bridge.
+    ///
+    /// # Errors
+    ///
+    /// When `models` is not a list of Cursor models.
+    #[cfg(feature = "testing")]
+    pub fn seed_models(&self, models: serde_json::Value) -> serde_json::Result<()> {
+        *self.catalog.lock() = Some(serde_json::from_value(models)?);
+        Ok(())
     }
 
     /// The key turns use: [`CursorConfig::api_key`], else the sign-in's,
     /// with the session refreshed and the key rotated when they near
     /// expiry. Empty = no credentials.
-    async fn credentials(&self) -> (String, Option<CursorSession>) {
-        let explicit = self.cfg.api_key.trim();
+    pub(super) async fn credentials(&self) -> (String, Option<CursorSession>) {
+        let cfg = self.cfg();
+        let explicit = cfg.api_key.trim();
         if !explicit.is_empty() {
             return (explicit.to_owned(), None);
         }
-        let Some(auth) = &self.auth else {
-            return Default::default();
-        };
-        let _g = self.auth_lock.lock().await;
-        match auth.current().await {
+        match self.session().await {
             Some(s) => (s.api_key.clone(), Some(s)),
             None => Default::default(),
         }
+    }
+
+    /// The browser sign-in, with the session refreshed and the key rotated
+    /// when they near expiry, for an app that calls Cursor itself. `None` =
+    /// not signed in. A turn never refreshes at the same time.
+    pub async fn session(&self) -> Option<CursorSession> {
+        let auth = self.auth()?;
+        let _g = self.auth_lock.lock().await;
+        auth.current().await
+    }
+
+    /// The key turns use, for a bridge that runs in a sandbox behind the app's
+    /// proxy. Its stand-ins are environment variables: the bridge inherits
+    /// them, and `CURSOR_API_KEY` is also the [`CursorConfig::api_key`] there.
+    /// The bridge's Node reads `HTTPS_PROXY` only with `NODE_USE_ENV_PROXY=1`.
+    #[cfg(feature = "remote-auth")]
+    pub fn remote_auth(self: &Arc<Self>) -> Arc<dyn crate::remote_auth::RemoteAuth> {
+        Arc::new(crate::cursor::remote_auth::Login(Arc::clone(self)))
+    }
+
+    /// Reports each change of the key minted from the browser sign-in, for an
+    /// app that hands it on. [`CursorProvider::session`] has the new key.
+    pub fn key_events(&self) -> broadcast::Receiver<CursorKeyEvent> {
+        self.key_events.subscribe()
     }
 
     /// Starts a browser sign-in and returns the URL to open; a second call
@@ -192,7 +292,7 @@ impl CursorProvider {
     /// [`ErrorKind::Unavailable`] without a [`CursorConfig::auth_file`],
     /// [`ErrorKind::Auth`] when the sign-in cannot start.
     pub async fn start_login(&self) -> Result<CursorLogin, ProviderError> {
-        let auth = self.auth.clone().ok_or_else(no_auth_file)?;
+        let auth = self.auth().ok_or_else(no_auth_file)?;
         self.logins
             .start(auth, LOGIN_TIMEOUT)
             .await
@@ -228,11 +328,11 @@ impl CursorProvider {
     /// [`ErrorKind::Failed`] when the key cannot be revoked or the file
     /// cannot be deleted.
     pub async fn logout(&self) -> Result<(), ProviderError> {
-        let auth = self.auth.as_ref().ok_or_else(no_auth_file)?;
+        let auth = self.auth().ok_or_else(no_auth_file)?;
         self.logins.cancel(None).await;
         let _g = self.auth_lock.lock().await;
         auth.logout().await.map_err(ProviderError::failed)?;
-        if self.cfg.api_key.trim().is_empty() {
+        if self.cfg().api_key.trim().is_empty() {
             self.pool.close().await;
         }
         Ok(())
@@ -265,18 +365,24 @@ impl CursorProvider {
         if key.is_empty() {
             return CursorStatus {
                 error: "Enter an API key first.".into(),
+                problem: Some(Problem::NotSignedIn),
                 ..Default::default()
             };
         }
         self.probe(&key, false).await
     }
 
-    async fn probe(&self, key: &str, remember: bool) -> CursorStatus {
+    /// The installed bridge: path, version and pin (the `bridge_*`,
+    /// `pinned_version` and `update_available` fields). Needs no key and
+    /// starts no process; `authenticated` stays false.
+    pub fn bridge(&self) -> CursorStatus {
         let bin = match self.locate() {
             Ok(b) => b,
             Err(e) => {
                 return CursorStatus {
+                    pinned_version: crate::cursor::PINNED_SDK_VERSION.into(),
                     error: e,
+                    problem: Some(Problem::NotInstalled),
                     ..Default::default()
                 };
             }
@@ -287,11 +393,29 @@ impl CursorProvider {
             bridge_version: sdk_version(&bin),
             ..Default::default()
         };
+        apply_cursor_pin(&mut out, &self.cfg().install_dir, &bin);
+        out
+    }
+
+    async fn probe(&self, key: &str, remember: bool) -> CursorStatus {
+        let mut out = self.bridge();
+        let Ok(bin) = self.locate() else {
+            return out;
+        };
+        let cfg = self.cfg();
         if key.is_empty() {
             out.error = NO_API_KEY.into();
+            out.problem = Some(Problem::NotSignedIn);
         } else {
-            match probe_cursor(self.cfg.probe_bridge(bin.clone(), key)).await {
-                Err(e) => out.error = e,
+            match probe_cursor(cfg.probe_bridge(bin.clone(), key)).await {
+                Err(e) => {
+                    out.problem = Some(if e == KEY_REJECTED {
+                        Problem::NotSignedIn
+                    } else {
+                        Problem::Other
+                    });
+                    out.error = e;
+                }
                 Ok(p) => {
                     apply_cursor_probe(&mut out, &p);
                     if remember {
@@ -300,7 +424,7 @@ impl CursorProvider {
                 }
             }
         }
-        apply_cursor_pin(&mut out, &self.cfg.install_dir, &bin);
+        apply_cursor_pin(&mut out, &cfg.install_dir, &bin);
         out
     }
 
@@ -308,7 +432,7 @@ impl CursorProvider {
     /// `<install_dir>/cursor-bridge`, returning the launcher. `progress`
     /// reports each step ([`InstallProgress::event_payload`]); on failure an
     /// app can show [`crate::cursor::install_error_payload`]. Warm bridges
-    /// keep running the old tree until [`Provider::shutdown`].
+    /// keep running the old tree until [`CursorProvider::close_when_idle`].
     ///
     /// # Errors
     ///
@@ -319,17 +443,8 @@ impl CursorProvider {
         cancel: &CancellationToken,
         progress: &(dyn Fn(InstallProgress) + Send + Sync),
     ) -> Result<PathBuf, ProviderError> {
-        let bin = crate::cursor::install(&self.cfg.install_dir, cancel, progress).await?;
-        if let Some(path) = attribution_config_path(&self.cfg.install_dir)
-            && let Err(e) = write_attribution_config(
-                &path,
-                self.cfg.attribute_commits,
-                self.cfg.attribute_prs,
-                !self.cfg.disable_skills,
-            )
-        {
-            tracing::warn!("write cursor attribution config: {e}");
-        }
+        let bin = crate::cursor::install(&self.cfg().install_dir, cancel, progress).await?;
+        self.write_attribution();
         Ok(bin)
     }
 
@@ -390,11 +505,8 @@ impl Provider for CursorProvider {
     }
 
     fn availability(&self) -> Availability {
-        let signed_in = self
-            .auth
-            .as_ref()
-            .is_some_and(|a| read_session(&a.path).is_some());
-        if self.cfg.api_key.trim().is_empty() && !signed_in {
+        let signed_in = self.auth().is_some_and(|a| read_session(&a.path).is_some());
+        if self.cfg().api_key.trim().is_empty() && !signed_in {
             return Availability::Unavailable(NO_API_KEY.into());
         }
         match self.locate() {
@@ -417,7 +529,7 @@ impl Provider for CursorProvider {
         let bin = self
             .locate()
             .map_err(|e| ProviderError::new(ErrorKind::Unavailable, e))?;
-        let models = crate::cursor::status::list_models(self.cfg.probe_bridge(bin, &key))
+        let models = crate::cursor::status::list_models(self.cfg().probe_bridge(bin, &key))
             .await
             .map_err(ProviderError::failed)?;
         let out = cursor_catalog_models(&models);
@@ -494,7 +606,7 @@ impl Provider for CursorProvider {
     /// `~/.cursor/projects/<slug>` tree.
     async fn release_cwd(&self, cwd: &Path) -> Result<(), ProviderError> {
         self.pool.invalidate(cwd).await;
-        remove_cursor_project_dirs_in(self.cfg.home.as_deref(), cwd).map_err(|e| {
+        remove_cursor_project_dirs_in(self.cfg().home.as_deref(), cwd).map_err(|e| {
             ProviderError::failed(format!("Could not remove Cursor project dirs: {e}"))
         })
     }

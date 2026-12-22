@@ -9,12 +9,13 @@ use saddler_core::attach::marker;
 use saddler_core::event::COMPACT_DONE;
 use saddler_core::testing::ScriptedProvider;
 use saddler_core::{
-    AgentEvent, Availability, ContentBlock, HistoryMode, McpTransports, MessageId, ModelChoice,
-    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, Role, SessionId,
-    SteerSupport, StreamStatus, ToolTransport, TurnContext, TurnRequest, TurnResult, UserImage,
+    AgentEvent, Availability, ContentBlock, EventSink, HistoryMode, McpTransports, MessageId,
+    ModelChoice, PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus,
+    ReadOnlySupport, Role, SessionId, SteerSupport, StreamStatus, ToolStep, ToolTransport,
+    TurnContext, TurnRequest, TurnResult, UserImage,
 };
-use saddler_session::Sessions;
 use saddler_session::preamble::PREAMBLE_LEAD;
+use saddler_session::{Sessions, TurnInput};
 use saddler_store::memory::MemoryStore;
 use saddler_store::{NewMessage, NewSession, SessionStore};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,7 @@ const CAPS: ProviderCaps = ProviderCaps {
         stdio: false,
     },
     structured_output: false,
+    read_only: ReadOnlySupport::None,
     mcp_call_hold: None,
 };
 
@@ -547,4 +549,113 @@ async fn images_are_stored_and_referenced_after_a_switch() {
         on_b.prompt
     );
     assert!(on_b.images.is_empty() && !on_b.prompt.contains("iVBORw0KGgo="));
+}
+
+/// Arguments a provider only reported with the result reach the next
+/// provider, both as recorded now and as stored on the result before.
+#[tokio::test]
+async fn late_tool_arguments_survive_a_switch() {
+    use saddler_core::message::{BLOCK_TOOL_RESULT, ToolResultPayload};
+    let fx = Fx::new();
+    let s = fx.session().await;
+    let rec = saddler_store::Recorder::new(fx.store.clone(), &s, "codex", "m");
+    rec.emit(AgentEvent::Step(ToolStep {
+        id: "c1".into(),
+        name: "mcp__host__find".into(),
+        ..Default::default()
+    }));
+    rec.emit(AgentEvent::ToolInput {
+        id: "c1".into(),
+        input: r#"{"q":"new"}"#.into(),
+    });
+    rec.finish().await.unwrap();
+    let old = ContentBlock::from_payload(
+        BLOCK_TOOL_RESULT,
+        &ToolResultPayload {
+            tool_use_id: "t2".into(),
+            result: "ok".into(),
+            input: r#"{"q":"old"}"#.into(),
+            ..Default::default()
+        },
+    );
+    for (role, block) in [
+        (
+            Role::Assistant,
+            ContentBlock::tool_use("t2", "c2", "mcp__host__find", "{}"),
+        ),
+        (Role::User, old),
+    ] {
+        let row = NewMessage {
+            role,
+            content: vec![block],
+            ..Default::default()
+        };
+        fx.store.append_message(&s, row).await.unwrap();
+    }
+    let sent = fx.turn(&s, &Fake::new("b"), "go").await;
+    assert!(injected(&sent));
+    for arg in [r#"{"q":"new"}"#, r#"{"q":"old"}"#] {
+        assert!(sent.prompt.contains(arg), "{}", sent.prompt);
+    }
+}
+
+/// `Continue` changes no row and leaves the original user message in the
+/// history; a retry of an unknown message touches nothing.
+#[tokio::test]
+async fn continue_keeps_every_row() {
+    let fx = Fx::new();
+    let s = fx.session().await;
+    fx.turn(&s, &Fake::new("a"), "original ask").await;
+    let before = fx.ids(&s).await;
+
+    let b = Fake::new("b");
+    let turn = fx
+        .sessions
+        .prepare(&s, &b, TurnInput::Continue, ask("go on"))
+        .await
+        .unwrap();
+    assert!(turn.req.user_message_id.is_empty());
+    assert!(turn.req.prompt.contains("original ask"));
+    assert!(turn.req.prompt.ends_with("go on"));
+    assert!(turn.history.is_none(), "a native provider keeps its own");
+    let retry = TurnInput::Retry("nope".into());
+    assert!(fx.sessions.prepare(&s, &b, retry, ask("x")).await.is_err());
+    assert_eq!(fx.ids(&s).await, before);
+
+    let result = TurnResult {
+        session_id: "b-9".into(),
+        ..Default::default()
+    };
+    fx.sessions.complete(&turn, &result).await.unwrap();
+    assert_eq!(fx.turn(&s, &b, "next").await.resume_session, "b-9");
+}
+
+/// A chat from before the app used `Sessions` resumes on the provider that
+/// ran it, whatever the session's own `provider` says by now.
+#[tokio::test]
+async fn an_adopted_handle_resumes_until_invalidated() {
+    let fx = Fx::new();
+    let new = NewSession {
+        provider: "selected-since".into(),
+        ..Default::default()
+    };
+    let s = fx.store.create_session(new).await.unwrap().id;
+    let row = NewMessage {
+        role: Role::User,
+        content: vec![ContentBlock::text("old chat")],
+        ..Default::default()
+    };
+    fx.store.append_message(&s, row).await.unwrap();
+    fx.sessions.adopt_handle(&s, "a", "a-old").await.unwrap();
+    let a = Fake::new("a");
+    let sent = fx.turn(&s, &a, "hi").await;
+    assert_eq!(
+        (sent.resume_session.as_str(), injected(&sent)),
+        ("a-old", false)
+    );
+
+    fx.sessions.invalidate_handle(&s).await.unwrap();
+    let sent = fx.turn(&s, &a, "hi").await;
+    assert_eq!((sent.resume_session.as_str(), injected(&sent)), ("", true));
+    assert!(sent.prompt.contains("old chat"));
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use saddler_core::message::{
     BLOCK_COMPACT, BLOCK_FALLBACK, BLOCK_IMAGE, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT,
-    BLOCK_TOOL_USE, ToolResultPayload,
+    BLOCK_TOOL_USE, ToolResultPayload, blank_input,
 };
 use saddler_core::{ContentBlock, Message};
 
@@ -220,7 +220,12 @@ fn write_block(
             let Some(p) = c.as_tool_use() else {
                 return write_unknown(c, b, cap);
             };
-            write_tool_use(b, &p.name, &p.input, results.get(&p.id), cap);
+            let result = results.get(&p.id);
+            let input = result
+                .map(|r| r.input.as_str())
+                .filter(|_| blank_input(&p.input))
+                .unwrap_or(&p.input);
+            write_tool_use(b, &p.name, input, result, cap);
         }
         BLOCK_TOOL_RESULT => {
             let Some(p) = c.as_tool_result() else {
@@ -290,7 +295,7 @@ fn write_tool_use(
     b.push_str("<tool_use");
     write_attr(b, "name", name);
     b.push_str(">\n");
-    if !input.trim().is_empty() && input != "{}" {
+    if !blank_input(input) {
         write_elem(b, "input", clip(input, cap), &[], true);
     }
     if let Some(r) = result {

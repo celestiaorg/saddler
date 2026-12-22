@@ -55,6 +55,7 @@ impl ToolHost for Tools {
                 name: n.into(),
                 description: format!("{n} tool"),
                 schema: json!({"type": "object"}),
+                ..Default::default()
             })
             .collect()
     }
@@ -205,6 +206,7 @@ while next; do :; done
         ..request(Some(HostMcp {
             name: SERVER.into(),
             url: "http://127.0.0.1:1/t/mcp".into(),
+            ..Default::default()
         }))
     };
     run(&p, req, cx).await.unwrap();
@@ -279,4 +281,78 @@ async fn compatible_chat_answers_secret_with_an_error() {
     .map(|c| format!("data: {c}\n\n"))
     .collect();
     compatible_refuses_secret(CompatibleApi::ChatCompletions, body).await;
+}
+
+fn read_only() -> TurnRequest {
+    TurnRequest {
+        read_only: true,
+        allowed_tools: Some(vec!["Read".into(), "Write".into(), "Bash".into()]),
+        permission_mode: PermissionMode::Bypass,
+        ..request(None)
+    }
+}
+
+/// `read_only` wins over an allowlist with write tools and over `Bypass`.
+#[test]
+fn read_only_overrides_the_allowlist() {
+    let args = |req: &TurnRequest| {
+        let args = claude::args::build(req, false, &[], false);
+        let value = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).unwrap();
+            args[i + 1].split(',').map(String::from).collect::<Vec<_>>()
+        };
+        (value("--allowedTools"), value("--disallowedTools"))
+    };
+    let mut req = read_only();
+    let (allowed, denied) = args(&req);
+    assert_eq!(allowed, ["Read"]);
+    for tool in ["Edit", "Write", "NotebookEdit", "Bash"] {
+        assert!(denied.iter().any(|d| d == tool), "{tool}: {denied:?}");
+    }
+    req.permission_mode = PermissionMode::Deny;
+    req.allowed_tools = Some(vec!["Bash(git diff:*)".into()]);
+    let (allowed, denied) = args(&req);
+    assert_eq!(allowed, ["Bash(git diff:*)"]);
+    assert!(!denied.iter().any(|d| d == "Bash"), "{denied:?}");
+
+    assert_eq!(
+        codex::runner::sandbox_for(&read_only(), true).0,
+        "read-only"
+    );
+    assert!(cursor::read_only_allowlist(&read_only()), "plan mode");
+}
+
+#[tokio::test]
+async fn acp_read_only_refuses_edits_and_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+        ask(
+            900,
+            r#"{"toolCallId":"t1","title":"w","kind":"edit","rawInput":{"path":"a"}}"#
+        ),
+        ask(
+            901,
+            r#"{"toolCallId":"t2","title":"ls","kind":"execute","rawInput":{"command":"ls"}}"#
+        ),
+        ask(
+            902,
+            r#"{"toolCallId":"t3","name":"Read","kind":"read","rawInput":{"path":"a"}}"#
+        ),
+    );
+    let p = fake(dir.path(), CAPS, &body);
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let req = TurnRequest {
+        cwd: dir.path().into(),
+        ..read_only()
+    };
+    run(&p, req, cx).await.unwrap();
+    let log = logged(dir.path());
+    assert!(answered(&log, "900", "no"), "edit");
+    assert!(answered(&log, "901", "no"), "command");
+    assert!(answered(&log, "902", "once"), "read");
 }

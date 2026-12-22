@@ -1427,6 +1427,7 @@ fn agent_options_wire_inline_mcp() {
             host_mcp: Some(saddler_core::HostMcp {
                 name: "app".into(),
                 url: "http://127.0.0.1:5555/tok/mcp".into(),
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -1480,6 +1481,7 @@ fn agent_options_add_extra_mcp_servers() {
             host_mcp: Some(saddler_core::HostMcp {
                 name: "app".into(),
                 url: "http://x/tok/mcp".into(),
+                ..Default::default()
             }),
             mcp_servers: vec![
                 saddler_core::McpAttach {
@@ -1529,6 +1531,7 @@ fn agent_options_add_extra_mcp_servers() {
         host_mcp: Some(saddler_core::HostMcp {
             name: "app".into(),
             url: "http://x".into(),
+            ..Default::default()
         }),
         mcp_servers: vec![saddler_core::McpAttach {
             name: "linear".into(),

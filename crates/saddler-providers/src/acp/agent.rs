@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use rustix::process::{Pid, Signal, kill_process_group};
-use saddler_core::{FlagDimension, FlagOption, ModelChoice};
+use saddler_core::{FlagDimension, FlagOption, ModelChoice, Problem};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -105,7 +105,7 @@ impl Agent {
         let params = json!({
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-            "clientInfo": {"name": "saddler", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": launch.client.name, "title": launch.client.title, "version": launch.client.version},
         });
         let init = tokio::select! {
             r = tokio::time::timeout(START_BUDGET, agent.conn.call("initialize", params)) => match r {
@@ -343,7 +343,7 @@ fn option_pair(o: &Value) -> Option<(String, String)> {
 pub struct Probe {
     pub version: String,
     /// `Err` carries a user-facing reason (login hint on auth failure).
-    pub session: Result<SessionInfo, String>,
+    pub session: Result<SessionInfo, (Problem, String)>,
 }
 
 /// `initialize` + `session/new` in `<cache_dir>/acp-probe/<id>`, then
@@ -369,8 +369,15 @@ pub async fn probe(agent: &AcpAgent, launch: &Launch, cache_dir: &Path) -> Resul
             }
             Ok(SessionInfo::from(&v))
         }
-        Ok(Err(e)) => Err(session_error(agent, &e)),
-        Err(_) => Err("session/new timed out".into()),
+        Ok(Err(e)) => Err((
+            if e.code == AUTH_REQUIRED {
+                Problem::NotSignedIn
+            } else {
+                Problem::Other
+            },
+            session_error(agent, &e),
+        )),
+        Err(_) => Err((Problem::Other, "session/new timed out".into())),
     };
     a.finish(agent, launch, &dir, sid.as_deref()).await;
     Ok(Probe { version, session })

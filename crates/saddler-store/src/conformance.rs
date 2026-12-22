@@ -14,6 +14,8 @@ pub async fn run(store: &dyn SessionStore) {
     append_and_order(store).await;
     complete_with_usage(store).await;
     truncate(store).await;
+    remove(store).await;
+    update_block(store).await;
     fork(store).await;
     provider_ref(store).await;
     delete(store).await;
@@ -257,6 +259,96 @@ async fn truncate(store: &dyn SessionStore) {
         store.truncate_after(&s.id, &"conf-missing".into()).await,
         Err(StoreError::NotFound(..))
     ));
+}
+
+async fn remove(store: &dyn SessionStore) {
+    let s = store.create_session(session("conf")).await.unwrap();
+    let mut ids = Vec::new();
+    for t in ["a", "b", "c", "d"] {
+        ids.push(say(store, &s.id, Role::User, t).await.id);
+    }
+    let f = store.fork(&s.id, &ids[2], session("conf")).await.unwrap();
+    store
+        .remove_messages(
+            &s.id,
+            &[ids[0].clone(), ids[2].clone(), "conf-missing".into()],
+        )
+        .await
+        .expect("remove_messages");
+    assert_eq!(
+        texts_of(store, &s.id).await,
+        ["b", "d"],
+        "the first message can go and later ones survive"
+    );
+    assert_eq!(
+        texts_of(store, &f.id).await,
+        ["a", "b", "c"],
+        "forks keep shared messages"
+    );
+    say(store, &s.id, Role::User, "e").await;
+    assert_eq!(texts_of(store, &s.id).await, ["b", "d", "e"]);
+    store.truncate_after(&s.id, &ids[1]).await.unwrap();
+    assert_eq!(texts_of(store, &s.id).await, ["b"]);
+    store.remove_messages(&s.id, &ids[3..]).await.unwrap();
+    store.remove_messages(&s.id, &ids[1..2]).await.unwrap();
+    assert!(texts_of(store, &s.id).await.is_empty());
+    assert!(matches!(
+        store.append_block(&ids[3], ContentBlock::text("x")).await,
+        Err(StoreError::NotFound(..))
+    ));
+    assert!(matches!(
+        store.remove_messages(&"conf-missing".into(), &ids).await,
+        Err(StoreError::NotFound(..))
+    ));
+}
+
+async fn update_block(store: &dyn SessionStore) {
+    let s = store.create_session(session("conf")).await.unwrap();
+    let m = say(store, &s.id, Role::Assistant, "a").await;
+    let call = ContentBlock {
+        id: format!("{}-call", m.id),
+        ..ContentBlock::tool_use("int-2", "prov-2", "q", "{}")
+    };
+    store.append_block(&m.id, call.clone()).await.unwrap();
+    store
+        .append_block(&m.id, ContentBlock::text("b"))
+        .await
+        .unwrap();
+    let f = store.fork(&s.id, &m.id, session("conf")).await.unwrap();
+    let before = store.transcript(&s.id).await.unwrap();
+    store
+        .update_block(&m.id, call.clone().with_tool_input(r#"{"q":1}"#))
+        .await
+        .expect("update_block");
+    let after = store.transcript(&s.id).await.unwrap();
+    assert_eq!(after[0].content.len(), 3);
+    assert_eq!(
+        after[0].content[1].as_tool_use().unwrap().input,
+        r#"{"q":1}"#
+    );
+    assert_eq!(
+        after[0].content[1].created_at,
+        before[0].content[1].created_at
+    );
+    assert_eq!(
+        after[0].content[2], before[0].content[2],
+        "others untouched"
+    );
+    assert_eq!(
+        store.transcript(&f.id).await.unwrap()[0].content,
+        after[0].content,
+        "sharing sessions see it"
+    );
+    let missing = ContentBlock {
+        id: "conf-missing".into(),
+        ..call.clone()
+    };
+    for (m, b) in [(&m.id, missing), (&"conf-missing".into(), call)] {
+        assert!(matches!(
+            store.update_block(m, b).await,
+            Err(StoreError::NotFound(..))
+        ));
+    }
 }
 
 async fn fork(store: &dyn SessionStore) {

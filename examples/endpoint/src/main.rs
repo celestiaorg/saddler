@@ -42,6 +42,7 @@ impl ToolHost for Squarer {
                 "properties": {"n": {"type": "number"}},
                 "required": ["n"],
             }),
+            ..Default::default()
         }]
     }
 

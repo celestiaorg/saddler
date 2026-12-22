@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use saddler_core::ProviderStatus;
+use saddler_core::{Problem, ProviderStatus};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -50,6 +50,9 @@ pub struct CursorStatus {
     pub browser_login: bool,
     /// How to sign in, when there is no key.
     pub login_hint: String,
+    /// What kind of problem `error` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
 }
 
 impl From<CursorStatus> for ProviderStatus {
@@ -72,10 +75,13 @@ impl From<CursorStatus> for ProviderStatus {
             model_count: s.model_count,
             error: s.error,
             login_hint: s.login_hint,
+            problem: s.problem,
             ..Default::default()
         }
     }
 }
+
+pub(crate) const KEY_REJECTED: &str = "that API key was rejected by Cursor";
 
 /// One throwaway bridge round trip.
 #[derive(Debug, Clone, Default)]
@@ -149,7 +155,7 @@ async fn probe_bridge(
     // ListModels is the cheapest credentialed call: the key check.
     let models = cl.list_models(cancel, api_key).await.map_err(|e| {
         if e.connect().is_some_and(|c| c.unauthenticated()) {
-            "that API key was rejected by Cursor".to_owned()
+            KEY_REJECTED.to_owned()
         } else {
             e.to_string()
         }

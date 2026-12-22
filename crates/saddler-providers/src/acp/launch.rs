@@ -22,6 +22,8 @@ pub struct Launch {
     /// The saddler-owned settings dir the agent runs with (`--gemini-dir`),
     /// where it caches the schemas of its MCP tools.
     pub own_dir: Option<PathBuf>,
+    /// Sent as `clientInfo`.
+    pub client: crate::ClientInfo,
 }
 
 impl Launch {
@@ -43,6 +45,7 @@ impl Launch {
             env: agent.env.clone(),
             scrub,
             own_dir: None,
+            client: Default::default(),
         };
         match agent.tool_block {
             AcpToolBlock::None => {}

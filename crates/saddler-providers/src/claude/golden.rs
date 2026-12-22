@@ -93,6 +93,7 @@ impl Spec {
             host_mcp: self.host_mcp.as_ref().map(|h| HostMcp {
                 name: h.name.clone(),
                 url: h.url.clone(),
+                ..Default::default()
             }),
             mcp_servers: self
                 .mcp_servers

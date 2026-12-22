@@ -411,7 +411,9 @@ fn status_error_fills_bare_result() {
         "{}",
         r.stderr
     );
-    let (reason, transient) = saddler_core::error::classify(None, &r);
+    let saddler_core::Failure {
+        reason, transient, ..
+    } = saddler_core::error::classify(None, &r);
     assert!(transient);
     assert_eq!(reason, r.stderr);
 }

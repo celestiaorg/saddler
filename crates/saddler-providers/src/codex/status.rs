@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use saddler_core::ProviderStatus;
+use saddler_core::error::classify;
+use saddler_core::{ErrorKind, Problem, ProviderError, ProviderStatus, TurnResult};
 use tokio_util::sync::CancellationToken;
 
+use crate::ClientInfo;
 use crate::codex::LOGIN_HINT;
 use crate::codex::client::Client;
 use crate::codex::rpc::Ctx;
-use crate::codex::server::{Server, ServerConfig};
+use crate::codex::server::{NO_LOGIN, Server, ServerConfig};
 use crate::codex::types::{Model, format_plan};
 
 /// How long an account or model probe may run.
@@ -30,6 +32,8 @@ pub struct ProbeEnv {
     pub env_scrub: Vec<String>,
     /// Copied into `home` when no API key is used.
     pub seed_auth_from: Option<PathBuf>,
+    /// Sent in the handshake.
+    pub client: ClientInfo,
 }
 
 /// A successful account probe.
@@ -43,6 +47,19 @@ pub struct Probe {
     pub plan: String,
     /// `None` when `model/list` failed.
     pub models: Option<Vec<Model>>,
+}
+
+const NOT_AUTHENTICATED: &str = "not authenticated";
+
+/// What a failed probe's message is about.
+fn problem(e: &str) -> Problem {
+    let failure = classify(Some(&ProviderError::failed(e)), &TurnResult::default());
+    let expired = matches!(failure.kind, ErrorKind::LoginExpired(_));
+    if expired || e.contains(NOT_AUTHENTICATED) || e.contains(NO_LOGIN) {
+        Problem::NotSignedIn
+    } else {
+        Problem::Other
+    }
 }
 
 /// The human label of a Codex account type (`ChatGPT account`, `API key`).
@@ -77,6 +94,7 @@ async fn start(env: &ProbeEnv, bin: &str, api_key: &str, ctx: &Ctx) -> Result<Se
             None
         },
         env_scrub: env.env_scrub.clone(),
+        client: env.client.clone(),
     };
     Server::start(&cfg, ctx).await
 }
@@ -93,7 +111,7 @@ pub async fn probe(env: &ProbeEnv, bin: &str, api_key: &str) -> Result<Probe, St
             .map_err(|e| format!("account/read: {e}"))?;
         let Some(account) = acct.account else {
             return Err(format!(
-                "not authenticated: run `{LOGIN_HINT}` or set an API key"
+                "{NOT_AUTHENTICATED}: run `{LOGIN_HINT}` or set an API key"
             ));
         };
         let models = client.model_list(&ctx, 50).await.ok();
@@ -136,6 +154,7 @@ pub async fn status(
         Ok(bin) => bin,
         Err(e) => {
             out.error = e;
+            out.problem = Some(Problem::NotInstalled);
             return (out, None);
         }
     };
@@ -147,6 +166,7 @@ pub async fn status(
             (out, p.models)
         }
         Err(e) => {
+            out.problem = Some(problem(&e));
             out.error = e;
             (out, None)
         }
@@ -198,5 +218,24 @@ mod tests {
         assert!(!st.installed && !st.authenticated && models.is_none());
         assert_eq!(st.error, "codex binary not found");
         assert_eq!(st.login_hint, "codex login");
+        assert_eq!(st.problem, Some(Problem::NotInstalled));
+    }
+
+    #[test]
+    fn probe_failures_are_typed() {
+        for (e, want) in [
+            ("not authenticated: run `codex login`", Problem::NotSignedIn),
+            (
+                "codex ChatGPT auth: run `codex login` or set an API key (x not found)",
+                Problem::NotSignedIn,
+            ),
+            (
+                "account/read: Failed to refresh token: 401",
+                Problem::NotSignedIn,
+            ),
+            ("codex initialize: timed out", Problem::Other),
+        ] {
+            assert_eq!(problem(e), want, "{e}");
+        }
     }
 }

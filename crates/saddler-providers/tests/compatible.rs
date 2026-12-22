@@ -30,6 +30,7 @@ impl ToolHost for SecretTool {
             name: "get_secret".into(),
             description: "Returns the secret word.".into(),
             schema: json!({"type": "object", "properties": {}}),
+            ..Default::default()
         }]
     }
 

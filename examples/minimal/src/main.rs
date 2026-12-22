@@ -40,6 +40,7 @@ impl ToolHost for Adder {
                 "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
                 "required": ["a", "b"],
             }),
+            ..Default::default()
         }]
     }
 
