@@ -1,7 +1,6 @@
 //! Claude Code's own login, lent to an app's proxy. It is read from Claude
 //! Code's store each time and refreshed by Claude Code itself.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use saddler_core::ProviderError;
@@ -29,17 +28,13 @@ impl ClaudeProvider {
     /// `.credentials.json` in its config dir, whichever is newer.
     async fn read_login(&self) -> Result<Value, ProviderError> {
         let cfg = self.cfg();
-        let dir = cfg.var("CLAUDE_CONFIG_DIR").map_or_else(
-            || std::env::home_dir().unwrap_or_default().join(".claude"),
-            PathBuf::from,
-        );
         let oauth = |raw: Vec<u8>| {
             let mut all: Value = serde_json::from_slice(&raw).ok()?;
             Some(all["claudeAiOauth"].take())
                 .filter(|o| o["accessToken"].as_str().is_some_and(|t| !t.is_empty()))
         };
         let keychain = keychain(&cfg.keychain_service(), None).await?;
-        let file = std::fs::read(dir.join(".credentials.json")).ok();
+        let file = std::fs::read(cfg.config_dir().join(".credentials.json")).ok();
         let expires = |o: &Value| o["expiresAt"].as_i64().unwrap_or(0);
         newer_login(keychain.and_then(oauth), file.and_then(oauth), expires)
             .ok_or_else(|| auth_error(format!("Claude Code is not signed in: run `{LOGIN_HINT}`")))

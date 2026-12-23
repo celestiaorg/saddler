@@ -3,8 +3,10 @@
 //! apps never compare provider ids. Each provider takes its own config
 //! struct at construction; nothing here reads app settings.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::ModelChoice;
 use crate::error::{ErrorKind, ProviderError};
@@ -34,6 +36,46 @@ pub trait Provider: Send + Sync + 'static {
 
     /// Install / login state for a status card.
     async fn status(&self) -> ProviderStatus;
+
+    /// Starts a browser sign-in and returns the URL to open; then await
+    /// [`Provider::wait_login`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] without
+    /// [`ProviderCaps::browser_login`] or when the provider's config lacks
+    /// something it needs, [`ErrorKind::Auth`] when it cannot start.
+    async fn start_login(&self) -> Result<PendingLogin, ProviderError> {
+        Err(lacks(self.label(), "browser sign-in"))
+    }
+
+    /// Waits for a sign-in, then reports the new [`Provider::status`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Auth`] when it fails, expires, is cancelled or
+    /// `login_id` is unknown.
+    async fn wait_login(&self, _login_id: &str) -> Result<ProviderStatus, ProviderError> {
+        Err(lacks(self.label(), "browser sign-in"))
+    }
+
+    /// Stops a pending sign-in.
+    async fn cancel_login(&self, _login_id: &str) {}
+
+    /// Installs what the provider runs and returns its path.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] without [`ProviderCaps::install`],
+    /// [`ErrorKind::Canceled`] when `cancel` fires, else
+    /// [`ErrorKind::Failed`] with the step that failed.
+    async fn install(
+        &self,
+        _cancel: &CancellationToken,
+        _progress: &(dyn Fn(InstallProgress) + Send + Sync),
+    ) -> Result<PathBuf, ProviderError> {
+        Err(lacks(self.label(), "installing"))
+    }
 
     /// The live model list; providers without a catalog API return a static
     /// one.
@@ -152,6 +194,11 @@ pub struct ProviderCaps {
     pub mcp_call_hold: Option<Duration>,
     /// How strictly it enforces [`TurnRequest::read_only`].
     pub read_only: ReadOnlySupport,
+    /// Has [`Provider::start_login`]. Without it, `status().login_hint` names
+    /// the command that signs in.
+    pub browser_login: bool,
+    /// Has [`Provider::install`].
+    pub install: bool,
 }
 
 /// [`ProviderCaps::mcp_call_hold`] of a harness on the MCP SDK's 60 second
@@ -190,6 +237,8 @@ impl ProviderCaps {
         structured_output: false,
         mcp_call_hold: None,
         read_only: ReadOnlySupport::None,
+        browser_login: false,
+        install: false,
     };
 
     /// Fails a request that needs a capability `label` lacks, so it is not
@@ -242,10 +291,11 @@ pub enum PermissionRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SteerSupport {
-    /// No steering (ACP): send the follow-up as the next turn.
+    /// No steering here: send the follow-up as the next turn.
     None,
     /// A steer enters the running turn (Claude stdin after the next
-    /// tool_result, Codex `turn/steer`, compatible between rounds).
+    /// tool_result, Codex `turn/steer`, ACP a second prompt or the agent's
+    /// own request, compatible between rounds).
     Live,
     /// Live when the backend allows, else cancel-and-follow-up inside the
     /// same `run_turn`.
@@ -260,12 +310,14 @@ pub enum ReadOnlySupport {
     /// Not enforced: [`ProviderCaps::check`] fails the turn.
     None,
     /// The harness's own plan mode, which the model follows and the harness
-    /// may not enforce for every command (Cursor).
+    /// may not enforce for every command (Cursor), or tool denials that no
+    /// live test has confirmed (ACP agents an app describes).
     Mode,
     /// The harness's edit tools are refused, and so is its shell except for
     /// commands the allowlist names (Claude `Bash(git diff:*)`) or a human
-    /// approves under [`crate::PermissionMode::Ask`] (Claude, ACP). The
-    /// compatible harness has no tools of its own.
+    /// approves under [`crate::PermissionMode::Ask`] (Claude, OpenCode,
+    /// Antigravity, Grok). ACP agents refuse the whole shell under `Deny`, as they do
+    /// not read scoped rules. The compatible harness has no tools of its own.
     Tools,
     /// An OS sandbox blocks writes; read-only shell commands still run
     /// (Codex).
@@ -349,6 +401,91 @@ pub struct ProviderStatus {
     pub problem: Option<Problem>,
 }
 
+fn lacks(label: &str, what: &str) -> ProviderError {
+    ProviderError::new(
+        ErrorKind::Unavailable,
+        format!("{label} does not support {what} from the app"),
+    )
+}
+
+/// A sign-in waiting for the user ([`Provider::start_login`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PendingLogin {
+    /// Pass to [`Provider::wait_login`] / [`Provider::cancel_login`].
+    pub login_id: String,
+    /// The URL to open in the browser.
+    pub auth_url: String,
+}
+
+/// One step of [`Provider::install`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum InstallPhase {
+    /// Looking up the pinned release.
+    Resolving,
+    /// Downloading the release.
+    Downloading,
+    /// Checking its checksum.
+    Verifying,
+    /// Unpacking it.
+    Extracting,
+    /// Installed.
+    Done,
+}
+
+impl InstallPhase {
+    /// The lowercase name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Resolving => "resolving",
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Extracting => "extracting",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// One [`Provider::install`] progress tick; `total` is 0 when unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallProgress {
+    /// The current step.
+    pub phase: InstallPhase,
+    /// A human line for the step.
+    pub message: String,
+    /// Bytes done so far.
+    pub current: i64,
+    /// Bytes in total; 0 when unknown.
+    pub total: i64,
+}
+
+impl InstallProgress {
+    /// 0..100, or -1 when the total is unknown.
+    pub fn percent(&self) -> i64 {
+        if self.total <= 0 {
+            return -1;
+        }
+        self.current * 100 / self.total
+    }
+
+    /// A JSON progress payload:
+    /// `{phase, message, current, total, percent}` (keys sorted).
+    pub fn event_payload(&self) -> serde_json::Value {
+        let m: std::collections::BTreeMap<&str, serde_json::Value> = [
+            ("current", self.current.into()),
+            ("message", self.message.clone().into()),
+            ("percent", self.percent().into()),
+            ("phase", self.phase.as_str().into()),
+            ("total", self.total.into()),
+        ]
+        .into_iter()
+        .collect();
+        serde_json::to_value(m).unwrap_or_default()
+    }
+}
+
 /// Why a provider is not ready ([`ProviderStatus::problem`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -368,6 +505,18 @@ pub enum Problem {
 mod tests {
     use super::*;
     use crate::turn::OutputSchema;
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn sign_in_and_install_are_optional() {
+        let p: &dyn Provider = &crate::testing::ScriptedProvider::new(Vec::new());
+        assert!(!p.caps().browser_login && !p.caps().install);
+        let err = p.start_login().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unavailable);
+        assert!(err.message.contains("browser sign-in"), "{}", err.message);
+        let err = p.install(&CancellationToken::new(), &|_| {}).await;
+        assert_eq!(err.unwrap_err().kind, ErrorKind::Unavailable);
+    }
 
     #[test]
     fn check_rejects_an_unenforced_schema() {

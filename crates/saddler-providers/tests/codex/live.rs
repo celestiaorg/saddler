@@ -10,8 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
 use saddler_core::testing::EventRecorder;
-use saddler_core::{PermissionMode, Provider, TurnContext, TurnRequest};
+use saddler_core::{AgentEvent, PermissionMode, Provider, TurnContext, TurnRequest};
 use saddler_providers::codex::{CodexConfig, CodexProvider};
 use tokio_util::sync::CancellationToken;
 
@@ -135,20 +136,110 @@ async fn live_image_input() {
     assert!(res.text.to_lowercase().contains("red"), "{:?}", res.text);
 }
 
-#[tokio::test]
-async fn live_host_tool() {
+async fn live_request() -> Option<(CodexProvider, [tempfile::TempDir; 2], TurnRequest)> {
+    live_request_with(CodexConfig::default()).await
+}
+
+async fn live_request_with(
+    cfg: CodexConfig,
+) -> Option<(CodexProvider, [tempfile::TempDir; 2], TurnRequest)> {
     let home = tempfile::tempdir().unwrap();
     let p = CodexProvider::new(CodexConfig {
         home: home.path().into(),
-        ..Default::default()
+        ..cfg
     });
     if !crate::host_tool::ready(&p).await {
-        return;
+        return None;
     }
     let wt = tempfile::tempdir().unwrap();
     let req = TurnRequest {
         cwd: wt.path().into(),
         ..Default::default()
     };
-    crate::host_tool::check(&p, req).await;
+    Some((p, [home, wt], req))
+}
+
+#[tokio::test]
+async fn live_host_tool() {
+    if let Some((p, _dirs, req)) = live_request().await {
+        crate::host_tool::check(&p, req).await;
+    }
+}
+
+#[tokio::test]
+async fn live_refuses_writes() {
+    if let Some((p, _dirs, req)) = live_request().await {
+        crate::host_tool::check_refuses_writes(&p, req).await;
+    }
+}
+
+#[tokio::test]
+async fn live_read_only_tools_overlap() {
+    if let Some((p, _dirs, req)) = live_request().await {
+        crate::host_tool::check_read_only_overlap(&p, req).await;
+    }
+}
+
+#[tokio::test]
+async fn live_attached_server_follows_the_mode() {
+    if let Some((p, _dirs, req)) = live_request().await {
+        crate::host_tool::check_attached_server(&p, req).await;
+    }
+}
+
+/// Read-only turns that Codex cannot sandbox itself.
+#[tokio::test]
+async fn live_external_sandbox() {
+    let cfg = CodexConfig {
+        external_sandbox: true,
+        ..Default::default()
+    };
+    if let Some((p, _dirs, req)) = live_request_with(cfg).await {
+        tokio::join!(
+            crate::host_tool::check_refuses_writes(&p, req.clone()),
+            crate::host_tool::check_attached_server(&p, req),
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_compaction() {
+    let cfg = CodexConfig {
+        config_overrides: vec!["model_auto_compact_token_limit=9000".into()],
+        ..Default::default()
+    };
+    let Some((p, _dirs, req)) = live_request_with(cfg).await else {
+        return;
+    };
+    let rec = EventRecorder::default();
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(rec.clone()));
+    let req = TurnRequest {
+        prompt: "Run `echo hi` in the shell, then reply done.".into(),
+        ..req
+    };
+    p.run_turn(req, cx).await.unwrap();
+    let compacts: Vec<_> = rec
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::Compact {
+                status, pre_tokens, ..
+            } => Some((status, pre_tokens > 0)),
+            _ => None,
+        })
+        .collect();
+    let started = (COMPACT_STARTED.to_owned(), true);
+    assert_eq!(compacts.first(), Some(&started), "{compacts:?}");
+    assert_eq!(
+        compacts.get(1),
+        Some(&(COMPACT_DONE.to_owned(), true)),
+        "{compacts:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_steer_image() {
+    if let Some((p, _dirs, req)) = live_request().await {
+        crate::host_tool::check_steer_image(&p, req).await;
+    }
 }

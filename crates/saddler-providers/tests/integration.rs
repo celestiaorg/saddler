@@ -588,7 +588,7 @@ async fn compatible_runs_the_coding_tools() {
             "1\tone\n",
             "edited a.txt",
             "permission denied: no shell",
-            "dot.png (image/png)\n<images cannot be shown here>",
+            "dot.png (image/png)",
             "a.txt:1:two",
         ]
     );

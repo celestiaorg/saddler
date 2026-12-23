@@ -51,12 +51,13 @@ mod smoke_tests;
 mod testserver;
 
 pub use client::DISALLOWED_BUILTINS;
-pub use install::{InstallPhase, InstallProgress, PINNED_SDK_VERSION, install_error_payload};
+pub use install::{PINNED_SDK_VERSION, install_error_payload};
 pub use login::{AuthEndpoints, CursorKeyEvent, CursorLogin, CursorSession};
 pub use provider::{CursorConfig, CursorProvider, LOGIN_HINT};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use runner::{mcp_servers_for, read_only_allowlist};
+pub use saddler_core::{InstallPhase, InstallProgress};
 pub use status::CursorStatus;
 #[cfg(feature = "testing")]
 #[doc(hidden)]

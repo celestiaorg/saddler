@@ -572,6 +572,7 @@ fn deferred_result_waits_for_finish() {
             text: "late".into(),
             display: String::new(),
             live_steer: true,
+            images: Vec::new(),
         }],
         true,
     );
@@ -597,7 +598,8 @@ fn fire_users_uses_display_text() {
         [AgentEvent::User {
             text: "WIRE".into(),
             display: "Fix findings".into(),
-            live_steer: true
+            live_steer: true,
+            images: Vec::new(),
         }]
     );
 }

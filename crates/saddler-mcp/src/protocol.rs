@@ -126,8 +126,13 @@ impl RpcResult {
                         } else {
                             format!(r#""title":{},"#, to_json(&t.title))
                         };
+                        let annotations = if t.read_only {
+                            r#","annotations":{"readOnlyHint":true}"#
+                        } else {
+                            ""
+                        };
                         format!(
-                            r#"{{"name":{},{title}"description":{},"inputSchema":{}}}"#,
+                            r#"{{"name":{},{title}"description":{},"inputSchema":{}{annotations}}}"#,
                             to_json(&t.name),
                             to_json(&t.description),
                             compact(&t.input_schema).unwrap_or_else(|_| "null".into())
@@ -178,6 +183,7 @@ pub(crate) struct ToolEntry {
     pub title: String,
     pub description: String,
     pub input_schema: String,
+    pub read_only: bool,
 }
 
 /// One block of a tools/call result.

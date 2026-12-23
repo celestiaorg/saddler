@@ -37,6 +37,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: false,
     read_only: ReadOnlySupport::None,
     mcp_call_hold: None,
+    ..ProviderCaps::BASELINE
 };
 
 /// A provider identity with handles: a resumed turn keeps its handle, any

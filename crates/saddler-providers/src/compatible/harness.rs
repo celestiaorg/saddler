@@ -2,7 +2,7 @@
 //! `/v1/chat/completions`: rounds of model output and tool calls, read-only
 //! tools in parallel, halting tools, steers between rounds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use saddler_core::permission::PROMPT_TOOL_NAME;
 use saddler_core::{
     AgentEvent, ContextUsageTracker, EventSink, HistorySource, OutputSchema, ProviderError,
-    TokenUsage, ToolCallMeta, ToolHost, ToolOutcome, ToolResultEvent, ToolStep, TurnContext,
-    TurnRequest, TurnResult,
+    TokenUsage, ToolCallMeta, ToolHost, ToolImage, ToolOutcome, ToolResultEvent, ToolStep,
+    TurnContext, TurnRequest, TurnResult, UserImage,
 };
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -21,7 +21,9 @@ use super::chat::chat_body;
 use super::client::{Client, ClientError};
 use super::config::{CompatibleApi, CompatibleProvider};
 use super::flags::apply_flags;
-use super::history::{harness_history, harness_instructions};
+use super::history::{
+    drop_tool_images, harness_history, harness_instructions, tool_images_item, user_item,
+};
 use super::sse::valid;
 use super::types::{
     Event, FunctionCall, InputItem, Request, Tool, Usage, assistant_text, function_call_item,
@@ -31,7 +33,7 @@ use super::types::{
 /// Read-only calls in one round run concurrently, at most this many at once.
 pub const HARNESS_PARALLEL_LIMIT: usize = 8;
 
-// simplify: fixed read-only set; add a config field if apps need their own.
+/// Run in parallel even without [`ToolSpec::read_only`].
 const PARALLEL_TOOL_NAMES: [&str; 3] = ["Read", "Glob", "Grep"];
 
 /// A tool name without its `mcp__<server>__` prefix.
@@ -88,6 +90,7 @@ impl TurnEmitter {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CallResult {
     pub text: String,
+    pub images: Vec<ToolImage>,
     pub halt: bool,
 }
 
@@ -151,7 +154,7 @@ impl Harness<'_> {
                 emitter.emit(AgentEvent::TurnEnd(res.clone()));
                 return Ok(res);
             }
-            let round = self
+            let mut round = self
                 .round(
                     &req,
                     &cx.cancel,
@@ -162,6 +165,21 @@ impl Harness<'_> {
                     &emitter,
                 )
                 .await;
+            // No API says which models take images: one that refuses them
+            // gets the round again with a note.
+            if matches!(round, Err(ClientError::Refused(_))) && drop_tool_images(&mut input) {
+                round = self
+                    .round(
+                        &req,
+                        &cx.cancel,
+                        &model,
+                        &instructions,
+                        &input,
+                        &tools,
+                        &emitter,
+                    )
+                    .await;
+            }
             let round = round
                 .map_err(|e| self.round_error(e, &req, start, &text, usage, total, &last_id))?;
             absorb(&round, &mut usage, &mut total, &mut last_id);
@@ -193,6 +211,7 @@ impl Harness<'_> {
                     input.push(function_output_item(&call.call_id, &res.text));
                     halt |= res.halt;
                 }
+                input.extend(tool_images_item(results.iter().flat_map(|r| &r.images)));
             }
             if halt {
                 break;
@@ -206,19 +225,24 @@ impl Harness<'_> {
                 continue;
             }
             for s in steers {
-                let (prompt, display) = if s.is_plain() {
-                    let (p, d) = s.plain_parts();
-                    let d = if d == p { String::new() } else { d };
-                    (p, d)
+                let prompt = if s.is_plain() {
+                    s.plain_parts().0
                 } else {
-                    (s.prompt.clone(), String::new())
+                    s.prompt.clone()
                 };
-                emitter.emit(AgentEvent::User {
-                    text: prompt.clone(),
-                    display,
-                    live_steer: true,
-                });
-                input.push(user_text(&prompt));
+                emitter.emit(s.user_event(true).unwrap_or_else(|| {
+                    let images = s.images.iter().map(|i| UserImage {
+                        data: String::new(),
+                        ..i.clone()
+                    });
+                    AgentEvent::User {
+                        text: prompt.clone(),
+                        display: String::new(),
+                        live_steer: true,
+                        images: images.collect(),
+                    }
+                }));
+                input.push(user_item(&prompt, &s.images));
                 s.ack(true);
             }
         }
@@ -750,9 +774,14 @@ pub(crate) async fn exec_calls(
             ..Default::default()
         }));
     }
-    let parallel_names: HashSet<&str> = PARALLEL_TOOL_NAMES.into_iter().collect();
-    let (parallel, serial): (Vec<usize>, Vec<usize>) =
-        (0..calls.len()).partition(|&i| parallel_names.contains(bare_name(&calls[i].name)));
+    let specs = tools.map_or_else(Vec::new, |t| t.tools(req.allowed_tools.as_deref()));
+    let (parallel, serial): (Vec<usize>, Vec<usize>) = (0..calls.len()).partition(|&i| {
+        let name = bare_name(&calls[i].name);
+        PARALLEL_TOOL_NAMES.contains(&name)
+            || specs
+                .iter()
+                .any(|s| s.read_only && bare_name(&s.name) == name)
+    });
     if !parallel.is_empty() {
         let sem = Arc::new(Semaphore::new(HARNESS_PARALLEL_LIMIT));
         let mut set = tokio::task::JoinSet::new();
@@ -788,13 +817,13 @@ pub(crate) async fn exec_calls(
             }
         }
     }
-    let mut halted = false;
+    let mut halted = out.iter().any(|r| r.halt);
     for i in serial {
         if cancel.is_cancelled() {
             break;
         }
         if halted {
-            emit_result(emitter, &calls[i], SKIPPED_AFTER_HALT, true);
+            emit_result(emitter, &calls[i], SKIPPED_AFTER_HALT, true, Vec::new());
             continue;
         }
         out[i] = exec_one(req, cancel, tools, &calls[i], emitter).await;
@@ -803,8 +832,6 @@ pub(crate) async fn exec_calls(
     out
 }
 
-/// Tells the model, which would otherwise answer as if it saw them.
-const IMAGES_DROPPED: &str = "\n<images cannot be shown here>";
 const SKIPPED_AFTER_HALT: &str = "Not run: an earlier tool call ended the turn.";
 
 fn call_args(call: &FunctionCall) -> &str {
@@ -815,12 +842,19 @@ fn call_args(call: &FunctionCall) -> &str {
     }
 }
 
-fn emit_result(emitter: &TurnEmitter, call: &FunctionCall, text: &str, is_error: bool) {
+fn emit_result(
+    emitter: &TurnEmitter,
+    call: &FunctionCall,
+    text: &str,
+    is_error: bool,
+    images: Vec<ToolImage>,
+) {
     emitter.emit(AgentEvent::ToolResult(ToolResultEvent {
         id: call.call_id.clone(),
         name: call.name.clone(),
         text: text.to_owned(),
         is_error,
+        images,
         ..Default::default()
     }));
 }
@@ -855,21 +889,21 @@ async fn exec_one(
             ..Default::default()
         })
     };
-    let mut outcome = outcome.unwrap_or_else(|| ToolOutcome {
+    let outcome = outcome.unwrap_or_else(|| ToolOutcome {
         text: format!("tool not allowed: {name}"),
         is_error: true,
         ..Default::default()
     });
-    // simplify: outcome.images become a note. Chat Completions `tool` messages
-    // carry text only, and the Responses `output` here is a string; sending
-    // them means a follow-up user message with the images (and storing them
-    // for history replay).
-    if !outcome.images.is_empty() {
-        outcome.text.push_str(IMAGES_DROPPED);
-    }
-    emit_result(emitter, call, &outcome.text, outcome.is_error);
+    emit_result(
+        emitter,
+        call,
+        &outcome.text,
+        outcome.is_error,
+        outcome.images.clone(),
+    );
     CallResult {
         text: outcome.text,
+        images: outcome.images,
         halt: !outcome.is_error && outcome.halt,
     }
 }

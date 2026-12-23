@@ -6,8 +6,9 @@
 //! | `resume_session` (`<agent id>:<sid>`) | `session/resume`, else `session/load`, else a new session that gets `resume_fallback_prompt` |
 //! | `host_mcp`, `mcp_servers` | session `mcpServers` (nothing written to `cwd`) |
 //! | `model`, flag `effort` | config options `model` / `thought_level` (else `session/set_model`) |
-//! | `allowed_tools` | pre-approved permission requests; a read-only list rejects edit/delete/move |
+//! | `allowed_tools` | pre-approved permission requests; a read-only list rejects edit/delete/move. Scoped rules (`Bash(git diff:*)`) are not read: the command is refused, or asked about under `Ask` |
 //! | `read_only` | rejects edit/delete/move, and commands no human approves |
+//! | tools the turn always refuses | also switched off at launch ([`super::AcpToolBlock`]): some agents write without asking, others end the turn on a refusal |
 //! | flags `mode` | the agent mode (`plan`, ...) when it offers one; never picked from the allowlist |
 //! | `allowed_tools` on the host server | host tools it grants are approved without asking, the rest rejected in every mode (the host server refuses them too) |
 //! | `permission_mode` | the rest: `Deny` rejects, `Bypass` approves, `Ask` goes to `cx.permissions` and rejects without it |
@@ -15,13 +16,15 @@
 //! | `turn_append_prompt` | user-text suffix every turn |
 //! | `images` | `image` content blocks, markers kept in the text |
 //! | `ephemeral` | the session the turn opened is deleted ([`super::AcpEphemeral`]) |
+//! | `cx.steer` | [`super::AcpAgent::steer_method`], else a second `session/prompt` in the running turn; one the agent refuses is sent again when that turn ends |
 //! | cancel | `session/cancel`, then process-group kill |
 //! | `AcpConfig::idle_timeout` | `session/cancel` and a failed turn when the agent goes quiet |
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -30,18 +33,19 @@ use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
 use saddler_core::permission::{server_tools, summary_labeled};
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, HostMcp, McpServerStatus,
-    PermissionAsker, PermissionMode, PermissionRequest, ProviderError, TokenUsage, ToolDisplay,
-    ToolResultEvent, ToolStep, TurnContext, TurnRequest, TurnResult, standing_in_user_prompt,
+    PermissionAsker, PermissionMode, PermissionRequest, ProviderError, Steer, SteerInbox,
+    TokenUsage, ToolDisplay, ToolResultEvent, ToolStep, TurnContext, TurnRequest, TurnResult,
+    UserImage, standing_in_user_prompt,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::AcpAgent;
 use super::agent::{Agent, SessionInfo, select_options, session_error, with_tail};
-use super::launch::Launch;
-use super::rpc::{AUTH_REQUIRED, BoxFuture, METHOD_NOT_FOUND, RpcError};
+use super::launch::{Launch, class};
+use super::rpc::{AUTH_REQUIRED, BoxFuture, Conn, METHOD_NOT_FOUND, RpcError};
+use super::{AcpAgent, AcpToolBlock};
 
 /// How long a cancelled prompt may wind down before the group is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(1);
@@ -49,6 +53,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(1);
 pub async fn run(
     def: &AcpAgent,
     launch: &Launch,
+    policy: Policy,
     idle: Option<Duration>,
     req: TurnRequest,
     cx: TurnContext,
@@ -70,10 +75,12 @@ pub async fn run(
         &a,
         &req,
         launch,
+        policy,
         idle,
         cx.cancel,
         cx.sink,
         cx.permissions,
+        cx.steer,
         &mut opened,
     )
     .await;
@@ -131,6 +138,84 @@ fn fail(cancel: &CancellationToken, msg: String) -> ProviderError {
     ProviderError::new(kind, msg)
 }
 
+/// What a call in flight carries.
+enum Sent {
+    /// The turn's prompt, or a steer the agent took no other way.
+    Prompt,
+    /// A steer sent as a second prompt, kept in case the agent refuses it.
+    Joined(Value),
+    /// A steer sent with [`AcpAgent::steer_method`], and its prompt blocks.
+    Steer(Steer, Value),
+}
+
+/// The calls the agent still has to answer, oldest first.
+struct Calls {
+    conn: Conn,
+    sid: String,
+    open: Vec<(Sent, BoxFuture<Result<Value, RpcError>>)>,
+}
+
+impl Calls {
+    fn send(&mut self, sent: Sent, method: &str, params: Value) {
+        let (conn, method) = (self.conn.clone(), method.to_owned());
+        let call = Box::pin(async move { conn.call(&method, params).await });
+        self.open.push((sent, call));
+    }
+
+    fn prompt(&mut self, sent: Sent, blocks: Value) {
+        let params = json!({"sessionId": self.sid, "prompt": blocks});
+        self.send(sent, "session/prompt", params);
+    }
+
+    /// Whether the agent is working on a prompt.
+    fn prompting(&self) -> bool {
+        self.open.iter().any(|(s, _)| !matches!(s, Sent::Steer(..)))
+    }
+
+    /// The next answer, a steer's before a prompt's: the last prompt's ends
+    /// the turn. Pending without open calls.
+    async fn next(&mut self) -> (Sent, Result<Value, RpcError>) {
+        std::future::poll_fn(|cx| {
+            for steers in [true, false] {
+                for i in 0..self.open.len() {
+                    if matches!(self.open[i].0, Sent::Steer(..)) == steers
+                        && let Poll::Ready(r) = self.open[i].1.as_mut().poll(cx)
+                    {
+                        return Poll::Ready((self.open.remove(i).0, r));
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Stops the turn and waits [`CANCEL_GRACE`] for the open answers.
+    async fn cancel(&mut self) {
+        let _ = self
+            .conn
+            .notify("session/cancel", json!({"sessionId": self.sid}))
+            .await;
+        let _ = tokio::time::timeout(CANCEL_GRACE, async {
+            while !self.open.is_empty() {
+                let _ = self.next().await;
+            }
+        })
+        .await;
+    }
+}
+
+/// The next steer; pending once the app drops its sender.
+async fn next_steer(inbox: &mut Option<SteerInbox>) -> Steer {
+    if let Some(i) = inbox
+        && let Some(s) = i.recv().await
+    {
+        return s;
+    }
+    *inbox = None;
+    std::future::pending().await
+}
+
 /// A setup call that gives up on cancel or process exit.
 async fn call(
     a: &Agent,
@@ -155,10 +240,12 @@ async fn drive(
     a: &Agent,
     req: &TurnRequest,
     launch: &Launch,
+    policy: Policy,
     idle: Option<Duration>,
     cancel: CancellationToken,
     sink: Arc<dyn EventSink>,
     permissions: Option<Arc<dyn PermissionAsker>>,
+    mut steer: Option<SteerInbox>,
     opened_new: &mut Option<String>,
 ) -> Result<TurnResult, ProviderError> {
     let servers = mcp_servers(req);
@@ -283,9 +370,8 @@ async fn drive(
             emitter: Arc::clone(&emitter),
             asker: permissions,
             cancel: cancel.clone(),
-            read_only: read_only(req),
-            no_shell: req.read_only,
-            mode: req.permission_mode,
+            policy,
+            tool_block: def.tool_block,
             host: req.host_mcp.as_ref().map(|h| {
                 (
                     format!("mcp__{}__", h.name),
@@ -293,11 +379,11 @@ async fn drive(
                 )
             }),
             labels: req.host_mcp.clone().unwrap_or_default(),
-            allowed: req.allowed_tools.clone().unwrap_or_default(),
             own_dir: launch
                 .own_dir
                 .as_ref()
                 .and_then(|d| std::fs::canonicalize(d).ok()),
+            cwd: std::fs::canonicalize(&req.cwd).ok(),
         });
         let activity = Arc::clone(&activity);
         a.conn
@@ -319,7 +405,12 @@ async fn drive(
             })));
     }
 
-    let blocks = prompt_blocks(req, resumed, a.cap(&["promptCapabilities", "image"]));
+    let images = a.cap(&["promptCapabilities", "image"]);
+    let blocks = prompt_blocks(
+        prompt_text(req, resumed),
+        &images_in_marker_order(&req.prompt, &req.images),
+        images,
+    );
     let started = Instant::now();
     let tail_result = |text: String| TurnResult {
         session_id: handle.clone(),
@@ -330,39 +421,86 @@ async fn drive(
         duration_ms: elapsed_ms(started),
         ..Default::default()
     };
-    let prompt = a.conn.call(
-        "session/prompt",
-        json!({"sessionId": sid, "prompt": blocks}),
-    );
-    tokio::pin!(prompt);
+    let mut calls = Calls {
+        conn: a.conn.clone(),
+        sid: sid.clone(),
+        open: Vec::new(),
+    };
+    calls.prompt(Sent::Prompt, blocks.into());
     let exited = |msg: String| {
         emitter.detach();
         let msg = with_tail(msg, &a.stderr_tail());
         ProviderError::failed(msg.clone()).with_partial(tail_result(msg))
     };
-    let out = tokio::select! {
-        biased;
-        r = &mut prompt => r,
-        () = cancel.cancelled() => {
-            // No TurnEnd: cancel settlement owns the footer.
-            emitter.detach();
-            let _ = a.conn.notify("session/cancel", json!({"sessionId": sid})).await;
-            let _ = tokio::time::timeout(CANCEL_GRACE, &mut prompt).await;
-            return Err(ProviderError::canceled().with_partial(tail_result("context canceled".into())));
+    // An agent answers a steered turn's prompts together, or ends one and goes
+    // on under the next: the turn is over when none is open.
+    let mut refused: VecDeque<Value> = VecDeque::new();
+    let mut reply = Value::Null;
+    let out = loop {
+        let (sent, r) = tokio::select! {
+            biased;
+            r = calls.next() => r,
+            () = cancel.cancelled() => {
+                // No TurnEnd: cancel settlement owns the footer.
+                emitter.detach();
+                calls.cancel().await;
+                return Err(ProviderError::canceled().with_partial(tail_result("context canceled".into())));
+            }
+            () = a.exited() => match tokio::time::timeout(Duration::from_millis(500), calls.next()).await {
+                Ok((sent, Ok(v))) => (sent, Ok(v)),
+                _ => return Err(exited(format!("{} exited before the turn completed", def.label))),
+            },
+            s = next_steer(&mut steer) => {
+                let text = s.stdin_text();
+                if text.is_empty() {
+                    s.ack(false);
+                    continue;
+                }
+                let pics = images_in_marker_order(&text, &s.images);
+                let blocks = Value::from(prompt_blocks(text.clone(), &pics, images));
+                if def.steer_method.is_empty() {
+                    calls.prompt(Sent::Joined(blocks.clone()), blocks);
+                    delivered(&state, &emitter, s);
+                } else {
+                    let params = json!({"sessionId": sid, "text": text, "content": blocks.clone()});
+                    calls.send(Sent::Steer(s, blocks), &def.steer_method, params);
+                }
+                continue;
+            }
+            () = activity.idle(idle) => {
+                emitter.detach();
+                calls.cancel().await;
+                let secs = idle.unwrap_or_default().as_secs_f64();
+                return Err(exited(format!(
+                    "{} stopped responding: nothing from the agent for {secs}s (idle timeout)",
+                    def.label
+                )));
+            }
+        };
+        match (sent, r) {
+            (Sent::Steer(s, _), Ok(_)) => delivered(&state, &emitter, s),
+            (Sent::Steer(s, blocks), Err(e)) => {
+                tracing::warn!("{} {}: {e}", def.label, def.steer_method);
+                calls.prompt(Sent::Joined(blocks.clone()), blocks);
+                delivered(&state, &emitter, s);
+            }
+            (Sent::Joined(blocks), Err(e)) if e.code != 0 && e.code != AUTH_REQUIRED => {
+                refused.push_back(blocks);
+            }
+            (_, Ok(v)) => {
+                for ev in state.lock().flush() {
+                    emitter.emit(ev);
+                }
+                reply = v;
+            }
+            (_, Err(e)) => break Err(e),
         }
-        () = a.exited() => match tokio::time::timeout(Duration::from_millis(500), &mut prompt).await {
-            Ok(Ok(v)) => Ok(v),
-            _ => return Err(exited(format!("{} exited before the turn completed", def.label))),
-        },
-        () = activity.idle(idle) => {
-            emitter.detach();
-            let _ = a.conn.notify("session/cancel", json!({"sessionId": sid})).await;
-            let _ = tokio::time::timeout(CANCEL_GRACE, &mut prompt).await;
-            let secs = idle.unwrap_or_default().as_secs_f64();
-            return Err(exited(format!(
-                "{} stopped responding: nothing from the agent for {secs}s (idle timeout)",
-                def.label
-            )));
+        if !calls.prompting() {
+            // A steer still unanswered came too late: dropping it says so.
+            let Some(blocks) = refused.pop_front() else {
+                break Ok(reply);
+            };
+            calls.prompt(Sent::Prompt, blocks);
         }
     };
     let v = match out {
@@ -381,10 +519,7 @@ async fn drive(
     };
     a.conn.on_notification(None);
 
-    let mut st = state.lock();
-    for ev in st.flush() {
-        emitter.emit(ev);
-    }
+    let st = state.lock();
     let (res, frame) = settle(
         &st,
         &v,
@@ -398,6 +533,17 @@ async fn drive(
     drop(st);
     emitter.finish(AgentEvent::TurnEnd(frame));
     Ok(res)
+}
+
+/// Shows a delivered steer, after what the agent wrote before it, and answers
+/// the app.
+fn delivered(state: &Mutex<State>, emitter: &Emitter, s: Steer) {
+    let mut st = state.lock();
+    for ev in st.flush().into_iter().chain(s.user_event(true)) {
+        emitter.emit(ev);
+    }
+    drop(st);
+    s.ack(true);
 }
 
 /// The turn's result from the `session/prompt` reply `v`, and its TurnEnd
@@ -587,6 +733,68 @@ pub fn read_only(req: &TurnRequest) -> bool {
                 .any(|t| matches!(t.as_str(), "Edit" | "Write" | "NotebookEdit"))
 }
 
+/// What a turn does with a call of one of the agent's own tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    /// A human decides.
+    Ask,
+    Refuse,
+}
+
+/// The turn's rules for the agent's own tools: the gate answers permission
+/// requests by them, and the launch switches off what they always refuse.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    read_only: bool,
+    /// [`TurnRequest::read_only`]: a command runs only when a human approves
+    /// it.
+    no_shell: bool,
+    pub mode: PermissionMode,
+    /// `Ask` with somebody to ask.
+    asks: bool,
+    /// Pre-approved tools, raw or display name.
+    allowed: Vec<String>,
+}
+
+impl Policy {
+    pub fn new(req: &TurnRequest, can_ask: bool) -> Self {
+        Self {
+            read_only: read_only(req),
+            no_shell: req.read_only,
+            mode: req.permission_mode,
+            asks: can_ask && req.permission_mode == PermissionMode::Ask,
+            allowed: req.allowed_tools.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Every tool runs unasked, so the agent needs no gate.
+    pub fn unrestricted(&self) -> bool {
+        self.mode == PermissionMode::Bypass && !self.read_only
+    }
+
+    /// The verdict on a tool the allowlist may name as any of `names`, of ACP
+    /// `kind`.
+    pub fn verdict(&self, names: &[&str], kind: &str) -> Verdict {
+        let unlisted = if self.asks {
+            Verdict::Ask
+        } else {
+            Verdict::Refuse
+        };
+        if self.read_only && matches!(kind, "edit" | "delete" | "move") {
+            return Verdict::Refuse;
+        }
+        if self.no_shell && kind == "execute" {
+            return unlisted;
+        }
+        if self.mode == PermissionMode::Bypass || self.allowed.iter().any(|t| names.contains(&&**t))
+        {
+            return Verdict::Allow;
+        }
+        unlisted
+    }
+}
+
 /// The host MCP server and the turn's extra servers in ACP shape.
 pub fn mcp_servers(req: &TurnRequest) -> Vec<Value> {
     let pairs = |m: &BTreeMap<String, String>| {
@@ -632,21 +840,17 @@ pub fn prompt_text(req: &TurnRequest, resumed: bool) -> String {
 }
 
 /// The text block (attachment markers kept, so ids stay visible) and the
-/// images in marker order.
-fn prompt_blocks(req: &TurnRequest, resumed: bool, images: bool) -> Vec<Value> {
-    let text = prompt_text(req, resumed);
+/// images, when the agent `accepts` them.
+fn prompt_blocks(text: String, images: &[UserImage], accepts: bool) -> Vec<Value> {
     let mut out = vec![json!({"type": "text", "text": text})];
-    if images {
+    if accepts {
         out.extend(
-            images_in_marker_order(&req.prompt, &req.images)
+            images
                 .iter()
                 .map(|i| json!({"type": "image", "mimeType": i.mime, "data": i.data})),
         );
-    } else if !req.images.is_empty() {
-        tracing::warn!(
-            "acp agent does not accept images; {} dropped",
-            req.images.len()
-        );
+    } else if !images.is_empty() {
+        tracing::warn!("acp agent does not accept images; {} dropped", images.len());
     }
     out
 }
@@ -703,8 +907,9 @@ impl Emitter {
 struct Tool {
     /// The agent's own tool name (nonstandard `name`, Antigravity).
     tool: String,
-    /// Grok's wire name (`_meta["x.ai/tool"].name`), used when the kind says
-    /// nothing: its titles are for display ("Search tools: \"…\"").
+    /// Grok's wire name (`_meta["x.ai/tool"].name`), used for a subagent and
+    /// when the kind says nothing: its titles are for display ("Search tools:
+    /// \"…\"").
     wire: String,
     kind: String,
     title: String,
@@ -767,10 +972,14 @@ impl Tool {
 
     /// Agents without a tool name (OpenCode) say grep and glob with one
     /// `search` kind: grep is titled with its pattern, glob with its directory.
-    /// Web search is an `other` call titled "… Web Search: <query>".
+    /// Web search is an `other` call titled "… Web Search: <query>", a subagent
+    /// a `think` call. Grok's subagent call is known by its wire name.
     fn raw_name(&self) -> String {
         if !self.tool.is_empty() {
             return self.tool.clone();
+        }
+        if self.wire == "spawn_subagent" {
+            return "task".into();
         }
         let input: Value = serde_json::from_str(&self.input).unwrap_or_default();
         if self.kind == "search" {
@@ -783,6 +992,9 @@ impl Tool {
             && self.title.to_lowercase().contains("web search")
         {
             return "websearch".into();
+        }
+        if self.kind == "think" && input["subagent_type"].is_string() {
+            return "task".into();
         }
         match self.kind.as_str() {
             "" | "other" if !self.wire.is_empty() => self.wire.clone(),
@@ -981,23 +1193,21 @@ struct Gate {
     emitter: Arc<Emitter>,
     asker: Option<Arc<dyn PermissionAsker>>,
     cancel: CancellationToken,
-    read_only: bool,
-    /// [`TurnRequest::read_only`]: a command runs only when a human approves
-    /// it.
-    no_shell: bool,
-    mode: PermissionMode,
+    policy: Policy,
+    tool_block: AcpToolBlock,
     /// `mcp__<host>__` and the bare host tools the allowlist grants (`None`
     /// = all): those never prompt, the rest are rejected.
     host: Option<(String, Option<BTreeSet<String>>)>,
     /// The host server's tool titles.
     labels: HostMcp,
-    /// Pre-approved tools, raw or display name.
-    allowed: Vec<String>,
     /// [`crate::acp::launch::Launch::own_dir`], canonical. Reads and writes
     /// inside it are approved: it is the agent's own state, not the user's
     /// workspace (Antigravity reads its cached MCP tool schemas there before
     /// calling a tool and keeps its plans and task lists there).
     own_dir: Option<PathBuf>,
+    /// The working directory, canonical. An agent with an `own_dir` is made to
+    /// ask about every read; those in here are approved.
+    cwd: Option<PathBuf>,
 }
 
 impl Gate {
@@ -1042,29 +1252,26 @@ impl Gate {
             );
         }
         let d = display(&name, &input);
-        if matches!(d.name.as_str(), "Read" | "Write" | "Edit")
-            && self
-                .own_dir
-                .as_deref()
-                .is_some_and(|own| in_dir(own, &d.input))
+        let within = |dir: &Option<PathBuf>| dir.as_deref().is_some_and(|p| in_dir(p, &d.input));
+        if self.own_dir.is_some()
+            && match d.name.as_str() {
+                "Read" => within(&self.own_dir) || within(&self.cwd),
+                "Write" | "Edit" => within(&self.own_dir),
+                _ => false,
+            }
         {
             return pick(opts, true, false);
         }
-        if self.read_only && matches!(kind.as_str(), "edit" | "delete" | "move") {
-            return pick(opts, false, false);
-        }
-        let shell = self.no_shell && risky && kind == "execute";
-        if shell && (self.mode != PermissionMode::Ask || self.asker.is_none()) {
-            return pick(opts, false, false);
-        }
-        if !shell && !host_named && self.allowed.iter().any(|t| *t == name || *t == d.name) {
-            return pick(opts, true, false);
-        }
-        if self.mode == PermissionMode::Bypass {
-            return pick(opts, true, true);
-        }
-        let asker = self.asker.as_ref();
-        let Some(asker) = asker.filter(|_| self.mode == PermissionMode::Ask) else {
+        let names = [name.as_str(), d.name.as_str()];
+        let kind = if mcp_call { "other" } else { kind.as_str() };
+        let (names, kind) = class(self.tool_block, &name).unwrap_or((&names, kind));
+        let names = if host_named { &[] } else { names };
+        let asker = match self.policy.verdict(names, kind) {
+            Verdict::Allow => return pick(opts, true, self.policy.mode == PermissionMode::Bypass),
+            Verdict::Refuse => return pick(opts, false, false),
+            Verdict::Ask => self.asker.as_ref(),
+        };
+        let Some(asker) = asker else {
             return pick(opts, false, false);
         };
         let ask = asker.ask(PermissionRequest {
@@ -1203,7 +1410,7 @@ pub fn display(name: &str, input: &str) -> ToolDisplay {
         "glob" => "Glob",
         "fetch" => "WebFetch",
         "search_web" | "websearch" => "WebSearch",
-        "invoke_subagent" => "Task",
+        "invoke_subagent" | "task" => "Task",
         _ => {
             return ToolDisplay {
                 name: name.into(),
@@ -1595,6 +1802,10 @@ mod tests {
             (
                 json!({"kind": "fetch", "title": "https://example.com", "rawInput": {"url": "https://example.com"}}),
                 "WebFetch",
+            ),
+            (
+                json!({"kind": "think", "title": "Look around", "rawInput": {"description": "Look around", "prompt": "look", "subagent_type": "explore"}}),
+                "Task",
             ),
         ];
         for (i, (mut call, want)) in cases.into_iter().enumerate() {

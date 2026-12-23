@@ -24,6 +24,7 @@ struct Calls {
     steers: AtomicUsize,
     observes: AtomicUsize,
     send_texts: Mutex<Vec<String>>,
+    send_images: Mutex<Vec<serde_json::Value>>,
     steer_calls: Mutex<Vec<(String, String)>>,
     cancel_ids: Mutex<Vec<String>>,
 }
@@ -144,6 +145,42 @@ fn user_texts(evs: &[AgentEvent], live: Option<bool>) -> Vec<String> {
 /// succeeds; no error_cancelled result.
 #[tokio::test]
 async fn steer_cancels_then_sends() {
+    let (calls, evs) = steer_and_follow_up(Steer::new("second steer", None).0).await;
+    let steer = format_steer_user_message("first steer\n\nsecond steer");
+    assert_eq!(calls.steers(), 1);
+    assert_eq!(calls.send_texts.lock()[1], steer);
+    assert_eq!(user_texts(&evs, None), [steer]);
+}
+
+/// SteerRun takes no images: a steer with one goes straight to the follow-up
+/// Send, which carries it.
+#[tokio::test]
+async fn steer_images_ride_the_follow_up() {
+    let image = saddler_core::UserImage {
+        id: "a".into(),
+        mime: "image/png".into(),
+        data: "QUFB".into(),
+        ..Default::default()
+    };
+    let steer = Steer::new("see ⟦attachment:a⟧", None).0;
+    let (calls, evs) = steer_and_follow_up(steer.with_images(vec![image])).await;
+    assert_eq!(calls.steers(), 0);
+    assert_eq!(
+        calls.send_images.lock()[1],
+        serde_json::json!([{"data": {"data": "QUFB", "mimeType": "image/png"}}])
+    );
+    let text = calls.send_texts.lock()[1].clone();
+    assert!(text.contains("⟦attachment:a⟧ is image 1"), "{text}");
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, AgentEvent::User { images, .. }
+        if images.len() == 1 && images[0].id == "a" && images[0].data.is_empty()))
+    );
+}
+
+/// Steers a running turn with "first steer" and `second`, and checks that one
+/// follow-up Send answers them.
+async fn steer_and_follow_up(second: Steer) -> (Arc<Calls>, Vec<AgentEvent>) {
     let calls = Arc::new(Calls::default());
     let status_sent = CancellationToken::new();
     let cancelled = CancellationToken::new();
@@ -155,6 +192,7 @@ async fn steer_cancels_then_sends() {
                 return;
             };
             if req.ends("/SteerRun") {
+                c.steers.fetch_add(1, Ordering::SeqCst);
                 resp.json(r#"{"outcome":"OUTCOME_REVERT_TO_FOLLOWUP"}"#)
                     .await;
             } else if req.ends("/CancelRun") {
@@ -163,6 +201,9 @@ async fn steer_cancels_then_sends() {
                 resp.json("{}").await;
             } else if req.ends("/Send") {
                 let n = c.sends.fetch_add(1, Ordering::SeqCst) + 1;
+                c.send_images
+                    .lock()
+                    .push(req.json()["message"]["images"].clone());
                 c.send_texts.lock().push(
                     req.json()["message"]["text"]
                         .as_str()
@@ -190,8 +231,9 @@ async fn steer_cancels_then_sends() {
     let (tx, rx) = inbox();
     tokio::spawn(async move {
         if wait(&status_sent).await {
-            send_steer(&tx, "first steer").await;
-            send_steer(&tx, "second steer").await;
+            // One send, so both are in the inbox when the listener wakes.
+            let _ = tx.try_send(Steer::new("first steer", None).0);
+            let _ = tx.try_send(second);
         }
     });
     let (res, evs) = run_with(
@@ -206,23 +248,12 @@ async fn steer_cancels_then_sends() {
     assert_eq!(r.text, "steered");
     assert_eq!(calls.sends(), 2, "in-flight + follow-up");
     assert!(calls.cancels() >= 1, "SDK run.cancel");
-    let texts = calls.send_texts.lock().clone();
-    assert_eq!(
-        texts[1],
-        format_steer_user_message("first steer\n\nsecond steer")
-    );
-    assert!(
-        user_texts(&evs, None)
-            .iter()
-            .any(|t| t.contains("first steer") && t.contains("second steer")),
-        "{:?}",
-        kinds(&evs)
-    );
     assert!(
         !evs.iter()
             .any(|e| matches!(e, AgentEvent::TurnEnd(r) if r.subtype == "error_cancelled")),
         "steer CancelRun must not end the turn"
     );
+    (calls, evs)
 }
 
 #[tokio::test]

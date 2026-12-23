@@ -29,9 +29,9 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 use saddler_core::catalog::PROVIDER_CODEX;
 use saddler_core::{
-    Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute,
-    Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
-    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
+    Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PendingLogin,
+    PermissionRoute, Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport,
+    SteerSupport, ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
 
 use crate::ClientInfo;
@@ -137,6 +137,8 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: true,
     mcp_call_hold: None,
     read_only: ReadOnlySupport::Sandbox,
+    browser_login: true,
+    install: false,
 };
 
 impl CodexProvider {
@@ -437,6 +439,18 @@ impl Provider for CodexProvider {
             name: display::canonical_tool(name).to_owned(),
             input: display::tool_input(name, input),
         }
+    }
+
+    async fn start_login(&self) -> Result<PendingLogin, ProviderError> {
+        CodexProvider::start_login(self).await
+    }
+
+    async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, ProviderError> {
+        CodexProvider::wait_login(self, login_id).await
+    }
+
+    async fn cancel_login(&self, login_id: &str) {
+        CodexProvider::cancel_login(self, login_id).await;
     }
 
     /// Joins any sign-in so its callback listener cannot outlive the app.

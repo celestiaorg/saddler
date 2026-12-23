@@ -19,10 +19,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use saddler_core::{
-    Availability, ErrorKind, HistoryMode, McpTransports, ModelChoice, PermissionMode,
-    PermissionRoute, Problem, Provider, ProviderCaps, ProviderError, ProviderStatus,
-    ReadOnlySupport, SteerSupport, ToolDisplay, ToolTransport, TurnContext, TurnRequest,
-    TurnResult,
+    Availability, ErrorKind, HistoryMode, McpTransports, ModelChoice, PermissionRoute, Problem,
+    Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
+    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
 
 use crate::ClientInfo;
@@ -61,6 +60,10 @@ pub struct AcpAgent {
     pub env: Vec<(String, String)>,
     /// How a session is deleted after an ephemeral turn or a model probe.
     pub ephemeral: AcpEphemeral,
+    /// The agent's own request that adds a message to a running turn, with
+    /// `{sessionId, text, content}` (Grok: `_x.ai/interject`). Empty: a steer
+    /// is a second `session/prompt`.
+    pub steer_method: String,
 }
 
 /// How [`AcpAgent::ephemeral`] keeps a session out of the agent's own
@@ -79,11 +82,12 @@ pub enum AcpEphemeral {
     Command(Vec<String>),
 }
 
-/// How an agent's [`AcpAgent::blocked_tools`] are switched off. Nothing is
-/// written into the working directory or the user's own agent config.
+/// How an agent's [`AcpAgent::blocked_tools`], and the tools a turn always
+/// refuses, are switched off. Nothing is written into the working directory or the user's own agent config.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AcpToolBlock {
-    /// The agent has no switch; blocked tools stay available.
+    /// The agent has no switch; blocked tools stay available, and a refusal
+    /// only holds for the calls the agent asks permission for.
     #[default]
     None,
     /// Inline `OPENCODE_CONFIG_CONTENT` permission denies, which remove the
@@ -91,8 +95,12 @@ pub enum AcpToolBlock {
     OpenCodeConfig,
     /// A saddler-owned `--gemini-dir` whose `PreToolUse` hook denies the calls
     /// and names the tool to use instead. The tools stay declared to the
-    /// model.
+    /// model. Outside `Bypass`, only known reads and MCP calls run without
+    /// passing the turn's permission rules.
     GeminiDirHook,
+    /// `--deny` rules for the edits, commands and fetches the turn refuses
+    /// (Grok). [`AcpAgent::blocked_tools`] stay available.
+    GrokDeny,
 }
 
 /// The Antigravity agent's id (`agy acp`).
@@ -120,6 +128,7 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             env: Vec::new(),
             // A throwaway --app-data-dir lost the keychain sign-in in testing.
             ephemeral: AcpEphemeral::None,
+            steer_method: String::new(),
         },
         AcpAgent {
             id: s(PROVIDER_OPENCODE),
@@ -132,22 +141,26 @@ pub fn builtin_agents() -> Vec<AcpAgent> {
             tool_block: AcpToolBlock::OpenCodeConfig,
             env: Vec::new(),
             ephemeral: AcpEphemeral::Command(vec![s("session"), s("delete")]),
+            steer_method: String::new(),
         },
         AcpAgent {
             id: s(PROVIDER_GROK),
             label: s("Grok"),
             bin: s("grok"),
-            args: vec![s("agent"), s("stdio")],
+            // A shared leader process would not get this launch's flags.
+            args: vec![s("agent"), s("--no-leader"), s("stdio")],
             install_hint: s("Install the Grok CLI (grok)"),
             login_hint: s("grok login"),
             blocked_tools: Vec::new(),
-            tool_block: AcpToolBlock::None,
+            tool_block: AcpToolBlock::GrokDeny,
             // Grok also loads Claude and Cursor skills; the app picks the agent.
             env: vec![
                 (s("GROK_CLAUDE_SKILLS_ENABLED"), s("0")),
                 (s("GROK_CURSOR_SKILLS_ENABLED"), s("0")),
             ],
             ephemeral: AcpEphemeral::Request(s("_x.ai/session/delete")),
+            // Grok holds a second prompt until the running one is done.
+            steer_method: s("_x.ai/interject"),
         },
     ]
 }
@@ -193,7 +206,7 @@ pub struct AcpProvider {
 
 const CAPS: ProviderCaps = ProviderCaps {
     permission: PermissionRoute::Callback,
-    steer: SteerSupport::None,
+    steer: SteerSupport::Live,
     history: HistoryMode::Native,
     tool_transport: ToolTransport::Mcp,
     native_fork: false,
@@ -208,12 +221,20 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: false,
     mcp_call_hold: None,
     read_only: ReadOnlySupport::Tools,
+    ..ProviderCaps::BASELINE
 };
 
 /// Agents whose limit on an MCP call is not known.
 const SHORT_HOLD_CAPS: ProviderCaps = ProviderCaps {
     mcp_call_hold: Some(saddler_core::SHORT_CALL_HOLD),
     ..CAPS
+};
+
+/// Agents without a switch: a read-only turn refuses only the calls they ask
+/// about.
+const UNVERIFIED_CAPS: ProviderCaps = ProviderCaps {
+    read_only: ReadOnlySupport::Mode,
+    ..SHORT_HOLD_CAPS
 };
 
 use crate::discover::find_binary;
@@ -287,8 +308,8 @@ impl AcpProvider {
     async fn probe(&self, cfg: &AcpConfig, bin: &Path) -> Result<agent::Probe, String> {
         let dir = cfg.cache_dir();
         let a = &cfg.agent;
-        let mut launch =
-            launch::Launch::new(a, bin, &dir, cfg.scrub(&[]), PermissionMode::Ask, "")?;
+        let policy = turn::Policy::default();
+        let mut launch = launch::Launch::new(a, bin, &dir, cfg.scrub(&[]), &policy, "")?;
         launch.client = cfg.client.clone();
         let p = agent::probe(a, &launch, &dir).await?;
         if let Ok(info) = &p.session {
@@ -336,7 +357,8 @@ impl Provider for AcpProvider {
     fn caps(&self) -> &ProviderCaps {
         match self.agent.tool_block {
             AcpToolBlock::OpenCodeConfig => &CAPS,
-            _ => &SHORT_HOLD_CAPS,
+            AcpToolBlock::GeminiDirHook | AcpToolBlock::GrokDeny => &SHORT_HOLD_CAPS,
+            AcpToolBlock::None => &UNVERIFIED_CAPS,
         }
     }
 
@@ -431,22 +453,18 @@ impl Provider for AcpProvider {
         let a = &cfg.agent;
         let unavailable = |e: String| ProviderError::new(ErrorKind::Unavailable, e);
         let bin = cfg.locate()?;
-        // A read-only turn needs every edit and command to reach the gate.
-        let mode = match req.permission_mode {
-            PermissionMode::Bypass if req.read_only => PermissionMode::Deny,
-            m => m,
-        };
+        let policy = turn::Policy::new(&req, cx.permissions.is_some());
         let mut launch = launch::Launch::new(
             a,
             &bin,
             &cfg.cache_dir(),
             cfg.scrub(&req.env_scrub),
-            mode,
+            &policy,
             &req.model,
         )
         .map_err(unavailable)?;
         launch.client = cfg.client.clone();
-        turn::run(a, &launch, cfg.idle_timeout, req, cx).await
+        turn::run(a, &launch, policy, cfg.idle_timeout, req, cx).await
     }
 
     /// Handles are stored as `<agent id>:<ACP session id>`.
@@ -474,7 +492,7 @@ mod tests {
         );
         assert_eq!(
             builtin_agent("grok").map(|a| a.args),
-            Some(vec!["agent".into(), "stdio".into()])
+            Some(vec!["agent".into(), "--no-leader".into(), "stdio".into()])
         );
         assert!(builtin_agent("codex").is_none());
         let mut ids: Vec<_> = builtin_agents().into_iter().map(|a| a.id).collect();

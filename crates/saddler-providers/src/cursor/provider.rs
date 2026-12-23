@@ -8,9 +8,10 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 use saddler_core::catalog::PROVIDER_CURSOR;
 use saddler_core::{
-    Availability, ErrorKind, Flags, HistoryMode, McpTransports, ModelChoice, PermissionRoute,
-    Problem, Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
-    ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
+    Availability, ErrorKind, Flags, HistoryMode, InstallProgress, McpTransports, ModelChoice,
+    PendingLogin, PermissionRoute, Problem, Provider, ProviderCaps, ProviderError, ProviderStatus,
+    ReadOnlySupport, SteerSupport, ToolDisplay, ToolTransport, TurnContext, TurnRequest,
+    TurnResult,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +22,6 @@ use crate::cursor::catalog::cursor_catalog_models;
 use crate::cursor::client::Model;
 use crate::cursor::connect::Error;
 use crate::cursor::context::resolve_context_window;
-use crate::cursor::install::InstallProgress;
 use crate::cursor::locate::{locate, owned_bridge_root, sdk_version};
 use crate::cursor::login::{
     Auth, AuthEndpoints, CursorKeyEvent, CursorLogin, CursorSession, LOGIN_TIMEOUT, Logins,
@@ -55,6 +55,8 @@ const CAPS: ProviderCaps = ProviderCaps {
     // sdk.v1 `SendOptions.output_schema` (cursor-sdk 1.5.6+).
     structured_output: true,
     mcp_call_hold: Some(saddler_core::SHORT_CALL_HOLD),
+    browser_login: true,
+    install: true,
 };
 
 /// Where to send a user who has no credentials. Apps start the browser
@@ -609,6 +611,26 @@ impl Provider for CursorProvider {
         remove_cursor_project_dirs_in(self.cfg().home.as_deref(), cwd).map_err(|e| {
             ProviderError::failed(format!("Could not remove Cursor project dirs: {e}"))
         })
+    }
+
+    async fn start_login(&self) -> Result<PendingLogin, ProviderError> {
+        CursorProvider::start_login(self).await
+    }
+
+    async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, ProviderError> {
+        CursorProvider::wait_login(self, login_id).await
+    }
+
+    async fn cancel_login(&self, login_id: &str) {
+        CursorProvider::cancel_login(self, login_id).await;
+    }
+
+    async fn install(
+        &self,
+        cancel: &CancellationToken,
+        progress: &(dyn Fn(InstallProgress) + Send + Sync),
+    ) -> Result<PathBuf, ProviderError> {
+        CursorProvider::install(self, cancel, progress).await
     }
 
     async fn shutdown(&self) {

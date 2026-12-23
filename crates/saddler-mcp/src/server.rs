@@ -699,6 +699,7 @@ fn entry(name: &str, spec: &ToolSpec) -> ToolEntry {
         title: spec.title.clone(),
         description: spec.description.clone(),
         input_schema,
+        read_only: spec.read_only,
     }
 }
 
@@ -718,6 +719,7 @@ fn on_list_tools(req: &RpcRequest, t: &Turn) -> RpcResponse {
             title: String::new(),
             description: PROMPT_TOOL_DESCRIPTION.into(),
             input_schema: compact(PROMPT_TOOL_SCHEMA).unwrap_or_default(),
+            read_only: false,
         });
     }
     new_result(&req.id, RpcResult::ListTools(tools))

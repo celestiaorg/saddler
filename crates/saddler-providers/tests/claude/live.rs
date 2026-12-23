@@ -89,7 +89,12 @@ async fn live_host_tool() {
         cwd: dir.path().into(),
         ..Default::default()
     };
-    crate::host_tool::check(&p, req).await;
+    crate::host_tool::check(&p, req.clone()).await;
+    tokio::join!(
+        crate::host_tool::check_refuses_writes(&p, req.clone()),
+        crate::host_tool::check_read_only_overlap(&p, req.clone()),
+        crate::host_tool::check_steer_image(&p, req),
+    );
 }
 
 /// A session begun in one directory resumes in another (its transcript moves
@@ -100,13 +105,7 @@ async fn live_resume_in_another_directory() {
         eprintln!("skipped: set SADDLER_LIVE=1 with claude installed");
         return;
     }
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let p = ClaudeProvider::new(ClaudeConfig {
-        projects_dir: std::path::Path::new(&home).join(".claude/projects"),
-        ..Default::default()
-    });
+    let p = ClaudeProvider::new(ClaudeConfig::default());
     let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let run = |req: TurnRequest| {
         let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));

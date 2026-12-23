@@ -269,6 +269,10 @@ impl Authorize for ChatGptLogin {
             account: OnceLock::new(),
         }))
     }
+
+    fn login(&self) -> Option<&ChatGptLogin> {
+        Some(self)
+    }
 }
 
 /// Authorizes one turn's requests as the account its first one used.

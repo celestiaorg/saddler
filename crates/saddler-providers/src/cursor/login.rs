@@ -103,14 +103,7 @@ fn is_zero(n: &i64) -> bool {
 }
 
 /// A pending sign-in and the URL to open in the browser.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct CursorLogin {
-    /// Pass to `wait_login` / `cancel_login`.
-    pub login_id: String,
-    /// The URL to open in the browser.
-    pub auth_url: String,
-}
+pub type CursorLogin = saddler_core::PendingLogin;
 
 pub(crate) fn parse_session(raw: &[u8]) -> Result<CursorSession, String> {
     let mut s: CursorSession =

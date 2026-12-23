@@ -67,6 +67,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: false,
     mcp_call_hold: None,
     read_only: ReadOnlySupport::Tools,
+    ..ProviderCaps::BASELINE
 };
 
 impl ScriptedProvider {

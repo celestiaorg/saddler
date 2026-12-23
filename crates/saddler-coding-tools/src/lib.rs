@@ -249,6 +249,7 @@ fn specs() -> Vec<ToolSpec> {
         name: name.into(),
         description: description.into(),
         schema: json!({"type": "object", "properties": properties, "required": required}),
+        read_only: matches!(name, READ | GLOB | GREP),
         ..Default::default()
     };
     let path = json!({"type": "string", "description": "Relative to the project root, or absolute inside it"});

@@ -36,7 +36,7 @@ use crate::cursor::client::{
     SETTING_SOURCES_MINIMAL, STEER_COMPLETE_DELIVERED, SandboxOptions, run_created_on_this_bridge,
 };
 use crate::cursor::connect::{Client, Error};
-use crate::cursor::steer::{SteerBuf, ack_all, blank, follow_up_users};
+use crate::cursor::steer::{SteerBuf, ack_all, blank, follow_up_users, steer_images};
 use crate::cursor::turn::{Turn, TurnSpec};
 
 /// Bounds the best-effort CloseAgent on the way out.
@@ -266,7 +266,8 @@ impl CursorRunner {
             req.prompt_for(resumed),
             standing_in_user_prompt(req, resumed),
         );
-        let mut images = cursor_images(req);
+        let mut images = cursor_images(&req.prompt, &req.images);
+        let mut steered = Vec::new();
         let mut follow_up = false;
         loop {
             let send_tok = cancel.child_token();
@@ -284,10 +285,16 @@ impl CursorRunner {
                     ack_all(pending, false);
                 } else {
                     let users = follow_up_users(&pending, &extra, false);
+                    steered.extend(steer_images(&pending));
                     ack_all(pending, true);
                     st.fire_users(users, false);
                     prompt = format!("{prompt}\n\n{extra}");
                 }
+            }
+
+            if follow_up {
+                images = cursor_images(&prompt, &steered);
+                prompt = wrap_attached_images_for_cursor(&prompt, &steered);
             }
 
             let send_err = self
@@ -316,12 +323,12 @@ impl CursorRunner {
             let joined = follow_up_text(&pending);
             if !joined.is_empty() && !st.have_result() {
                 let users = follow_up_users(&pending, &joined, false);
+                steered = steer_images(&pending);
                 ack_all(pending, true);
                 send_tok.cancel();
                 st.prepare_steer_follow_up();
                 st.fire_users(users, false);
                 prompt = joined;
-                images.clear();
                 follow_up = true;
                 continue;
             }
@@ -395,6 +402,7 @@ impl CursorRunner {
                     h().await;
                 }
                 if !reserved.joined.is_empty()
+                    && !reserved.images
                     && self.try_steer(&steer_ctx, &st, &reserved.joined).await
                 {
                     // Users before commit, so wait_reserved keeps the main
@@ -863,8 +871,8 @@ pub(crate) fn bridge_tail_looks_like_shell_spawn_crash(tail: &str) -> bool {
 }
 
 /// Images in marker order, as SDKUserMessage images.
-pub(crate) fn cursor_images(req: &TurnRequest) -> Vec<Image> {
-    images_in_marker_order(&req.prompt, &req.images)
+pub(crate) fn cursor_images(text: &str, imgs: &[saddler_core::UserImage]) -> Vec<Image> {
+    images_in_marker_order(text, imgs)
         .into_iter()
         .map(|i| Image {
             data: i.data,

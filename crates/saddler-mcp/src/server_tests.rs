@@ -36,6 +36,7 @@ impl ToolHost for Tools {
             // Advertised under its full MCP name; served bare.
             ToolSpec {
                 title: "Skills".into(),
+                read_only: true,
                 ..spec("mcp__app__list_skills")
             },
             // Shadowed by the server's own prompt tool.
@@ -460,6 +461,15 @@ async fn initialize_and_tools_list() {
         ],
         "bare names, no prompt tool without an asker"
     );
+    let resp: Value =
+        serde_json::from_str(&new_result("1", RpcResult::ListTools(tools)).encode()).unwrap();
+    for tool in resp["result"]["tools"].as_array().unwrap() {
+        let want = match tool["name"] == "list_skills" {
+            true => json!({"readOnlyHint": true}),
+            false => Value::Null,
+        };
+        assert_eq!(tool["annotations"], want, "{tool}");
+    }
 }
 
 const TURN_TOOLS: [&str; 5] = [

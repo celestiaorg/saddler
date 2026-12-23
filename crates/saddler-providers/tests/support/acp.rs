@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use saddler_core::{Provider, ProviderError, TurnContext, TurnRequest, TurnResult};
-use saddler_providers::acp::{AcpConfig, AcpProvider, builtin_agent};
+use saddler_providers::acp::{AcpConfig, AcpProvider, AcpToolBlock, builtin_agent};
 
 /// `id_of` reads a request id; `reply ID JSON` answers it; `upd JSON` sends a
 /// session/update; `next` reads and logs one line. The prelude answers
@@ -43,9 +43,15 @@ pub fn fake_config(id: &str, dir: &Path, caps: &str, body: &str) -> AcpConfig {
     .unwrap();
     let mut agent = builtin_agent(id).unwrap();
     agent.args = vec![script.to_string_lossy().into_owned()];
+    let bin = if agent.tool_block == AcpToolBlock::GrokDeny {
+        // `sh` does not know Grok's flags.
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/grok.sh")
+    } else {
+        "/bin/sh"
+    };
     AcpConfig {
         agent,
-        bin: Some("/bin/sh".into()),
+        bin: Some(bin.into()),
         cache_dir: Some(dir.join("cache")),
         ..Default::default()
     }

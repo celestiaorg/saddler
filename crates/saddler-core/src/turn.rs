@@ -327,6 +327,9 @@ pub struct Steer {
     /// The line put above an orchestrator steer's text; `None` =
     /// [`STEER_PREFIX`], empty = none. Ignored on plain steers.
     pub prefix: Option<String>,
+    /// Images named by `⟦attachment:<id>⟧` markers in `prompt`, as in
+    /// [`TurnRequest::images`].
+    pub images: Vec<UserImage>,
 }
 
 impl Steer {
@@ -342,6 +345,7 @@ impl Steer {
                 display,
                 ack,
                 prefix: None,
+                images: Vec::new(),
             },
             rx,
         )
@@ -351,6 +355,13 @@ impl Steer {
     #[must_use]
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Sets [`Steer::images`].
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<UserImage>) -> Self {
+        self.images = images;
         self
     }
 
@@ -408,10 +419,15 @@ impl Steer {
         } else {
             display
         };
+        let images = self.images.iter().map(|i| UserImage {
+            data: String::new(),
+            ..i.clone()
+        });
         Some(AgentEvent::User {
             text,
             display,
             live_steer,
+            images: images.collect(),
         })
     }
 
@@ -487,7 +503,8 @@ pub trait ToolHost: Send + Sync {
     /// model should call.
     fn tools(&self, allowed: Option<&[String]>) -> Vec<ToolSpec>;
     /// Runs one call. Unknown and disallowed tools come back as error
-    /// outcomes with fixed wording.
+    /// outcomes with fixed wording. Calls to [`ToolSpec::read_only`] tools
+    /// can overlap within a turn.
     async fn call(&self, name: &str, args: &str, meta: ToolCallMeta) -> ToolOutcome;
     /// How the model should use these tools together, sent as the MCP
     /// server's `instructions` when a client connects. In-process providers
@@ -511,6 +528,11 @@ pub struct ToolSpec {
     pub description: String,
     /// The JSON schema of the arguments.
     pub schema: Value,
+    /// The tool changes nothing. Over MCP it is sent as
+    /// `annotations.readOnlyHint`, which lets Claude Code and Codex run its
+    /// calls in parallel, as the compatible provider does: [`ToolHost::call`]
+    /// then runs concurrently within a turn.
+    pub read_only: bool,
 }
 
 /// Context for one [`ToolHost::call`].
@@ -530,8 +552,8 @@ pub struct ToolOutcome {
     /// The output the model sees.
     pub text: String,
     /// Images the model sees after `text`. The MCP server sends them as
-    /// image content; the compatible provider replaces them
-    /// with a note.
+    /// image content; the compatible provider sends them in a user message
+    /// after the results, or a note when the model takes no images.
     pub images: Vec<ToolImage>,
     /// Report the call as failed (the model sees an error result).
     pub is_error: bool,
@@ -544,7 +566,8 @@ pub struct ToolOutcome {
 }
 
 /// An image in a [`ToolOutcome`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolImage {
     /// The MIME type, e.g. `image/png`.
     pub mime: String,
@@ -630,7 +653,8 @@ mod tests {
             Some(AgentEvent::User {
                 text: "do it".into(),
                 display: "Do it".into(),
-                live_steer: true
+                live_steer: true,
+                images: Vec::new(),
             })
         );
         let (same, _) = Steer::new("x", Some(String::new()));

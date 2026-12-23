@@ -282,6 +282,71 @@ fn cap_history_keeps_parallel_call_batch() {
 }
 
 #[test]
+fn cap_history_sheds_tool_images_before_messages() {
+    let shot = |mb: usize| {
+        tool_images_item(&[ToolImage {
+            mime: "image/png".into(),
+            data: "A".repeat(mb << 20),
+        }])
+        .unwrap()
+    };
+    let shown = |items: &[InputItem]| -> Vec<bool> {
+        [2, 5].iter().map(|&i| items[i].content.len() > 1).collect()
+    };
+    for (old, new, want) in [(5, 5, [false, true]), (1, 9, [false, false])] {
+        let items = vec![
+            function_call_item("c1", "Read", "{}"),
+            function_output_item("c1", "one"),
+            shot(old),
+            function_call_item("c2", "Read", "{}"),
+            function_output_item("c2", "two"),
+            shot(new),
+            user_text("latest"),
+        ];
+        let got = cap_history(items);
+        assert_eq!(got.len(), 7, "a message was dropped for an image");
+        assert_eq!(shown(&got), want);
+        assert!(encoded(&got).len() <= MAX_HISTORY_BYTES);
+    }
+}
+
+#[test]
+fn stored_tool_images_replay_after_the_outputs() {
+    let result = |id: &str| {
+        ContentBlock::from_payload(
+            BLOCK_TOOL_RESULT,
+            &ToolResultPayload {
+                tool_use_id: id.into(),
+                images: vec![ToolImage {
+                    mime: "image/png".into(),
+                    data: "AQID".into(),
+                }],
+                ..Default::default()
+            },
+        )
+    };
+    let msgs = vec![
+        msg(
+            "a1",
+            "assistant",
+            vec![
+                ContentBlock::tool_use("i1", "c1", "Read", "{}"),
+                ContentBlock::tool_use("i2", "c2", "Read", "{}"),
+            ],
+        ),
+        msg("r1", "user", vec![result("i1"), result("i2")]),
+    ];
+    let mut items = harness_history(&msgs, &TurnRequest::default(), None);
+    let outputs: Vec<_> = items[2..4].iter().map(|i| i.r#type.as_str()).collect();
+    assert_eq!(outputs, ["function_call_output"; 2]);
+    let urls = |i: &InputItem| i.content.iter().filter(|c| !c.image_url.is_empty()).count();
+    assert_eq!(urls(&items[4]), 2, "{:?}", items[4]);
+    assert!(drop_tool_images(&mut items));
+    assert_eq!(urls(&items[4]), 0);
+    assert!(!drop_tool_images(&mut items));
+}
+
+#[test]
 fn stored_images_replay_from_the_data_root() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("w")).unwrap();

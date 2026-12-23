@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use saddler_core::{
     AgentEvent, ContextUsageTracker, EventSink, ProviderError, Steer, SteerInbox, TurnContext,
-    TurnRequest, TurnResult,
+    TurnRequest, TurnResult, UserImage,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -244,6 +244,7 @@ async fn run_stdout_only(stdout: ChildStdout, sink: &dyn EventSink) -> (TurnResu
 /// one can land on the loop's pending steer.
 struct Pending {
     text: String,
+    images: Vec<UserImage>,
     user: Option<AgentEvent>,
     plain: Option<Steer>,
 }
@@ -306,20 +307,26 @@ impl Injecting<'_> {
         self.close_stdin();
     }
 
-    async fn on_steer(&mut self, s: Steer) {
+    async fn on_steer(&mut self, mut s: Steer) {
         if self.stdin.is_none() {
             s.ack(false);
             return;
         }
         let text = s.stdin_text();
         let user = s.user_event(true);
+        let images = std::mem::take(&mut s.images);
         let plain = if s.is_plain() {
             Some(s)
         } else {
             s.ack(true);
             None
         };
-        self.pending.push(Pending { text, user, plain });
+        self.pending.push(Pending {
+            text,
+            images,
+            user,
+            plain,
+        });
         if self.seen_tool_result {
             self.flush_pending().await;
         }
@@ -354,7 +361,7 @@ impl Injecting<'_> {
             let mut ok = false;
             if !p.text.is_empty()
                 && let Some(w) = self.stdin.as_mut()
-                && write_line(w, &user_message_line(&p.text, &[]))
+                && write_line(w, &user_message_line(&p.text, &p.images))
                     .await
                     .is_ok()
             {

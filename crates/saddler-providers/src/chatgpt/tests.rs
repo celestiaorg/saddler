@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use parking_lot::Mutex;
-use saddler_core::{ErrorKind, Provider, TurnContext, TurnRequest};
+use saddler_core::{ErrorKind, Problem, Provider, TurnContext, TurnRequest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -316,6 +316,48 @@ async fn browser_login() {
     assert_ne!(get(&again, "code_challenge"), get(&q, "code_challenge"));
     f.login.cancel_login(&login.login_id).await;
     assert!(f.login.start_login(Some("unknown")).await.is_err());
+}
+
+/// The app signs in through the provider, as with any other harness.
+#[tokio::test]
+async fn the_compatible_provider_signs_in() {
+    let f = Fixture::new().await;
+    let p = CompatibleHarness::new(CompatibleConfig {
+        provider: CompatibleProvider {
+            id: "chatgpt".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            models: vec![Default::default()],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert!(!p.caps().browser_login);
+    assert_eq!(
+        p.start_login().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    let auth = Arc::clone(&f.login.auth);
+    let p = p.with_chatgpt(Arc::new(ChatGptLogin { auth }));
+    let p: &dyn Provider = &p;
+    assert!(p.caps().browser_login);
+    let st = p.status().await;
+    assert_eq!(
+        (st.authenticated, st.problem),
+        (false, Some(Problem::NotSignedIn))
+    );
+    let l = p.start_login().await.unwrap();
+    p.cancel_login(&l.login_id).await;
+    assert!(p.wait_login(&l.login_id).await.is_err());
+    let l = p.start_login().await.unwrap();
+    let q = pairs(&l.auth_url);
+    {
+        let mut k = f.server.knobs.lock();
+        k.challenge = get(&q, "code_challenge");
+        k.redirect = get(&q, "redirect_uri");
+    }
+    f.callback(&q, &get(&q, "state")).await;
+    let st = p.wait_login(&l.login_id).await.unwrap();
+    assert!(st.authenticated && st.error.is_empty(), "{st:?}");
 }
 
 #[cfg(unix)]

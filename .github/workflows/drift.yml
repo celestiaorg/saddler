@@ -32,6 +32,8 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -43,8 +45,8 @@ jobs:
           node-version: 22
       - name: Latest harness CLIs
         run: |
-          npm install -g @anthropic-ai/claude-code@latest @openai/codex@latest
-          { echo "claude: $(claude --version)"; echo "codex: $(codex --version)"; } >> "$GITHUB_STEP_SUMMARY"
+          npm install -g @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai@latest
+          { echo "claude: $(claude --version)"; echo "codex: $(codex --version)"; echo "opencode: $(opencode --version)"; } >> "$GITHUB_STEP_SUMMARY"
           echo "SADDLER_CURSOR_INSTALL_DIR=$RUNNER_TEMP/cursor" >> "$GITHUB_ENV"
           cargo test -p saddler-providers --all-features --no-run
 
@@ -73,3 +75,21 @@ jobs:
         run: |
           cargo test -p saddler-providers --all-features --test cursor -- live_turn --nocapture 2>&1 | tee out.txt
           ! grep 'skipped:' out.txt
+
+      - name: OpenCode
+        if: env.OPENCODE_API_KEY != ''
+        run: |
+          cargo test -p saddler-providers --all-features --test acp -- opencode_live --nocapture 2>&1 | tee out.txt
+          ! grep 'skipped:' out.txt
+
+      - name: Grok
+        if: env.XAI_API_KEY != ''
+        run: |
+          curl -fsSL https://x.ai/cli/install.sh | bash
+          export PATH="$HOME/.grok/bin:$PATH"
+          echo "grok: $(grok --version)" >> "$GITHUB_STEP_SUMMARY"
+          cargo test -p saddler-providers --all-features --test acp -- grok_live --nocapture 2>&1 | tee out.txt
+          ! grep 'skipped:' out.txt
+
+      # Antigravity signs in with Google through the system keychain only: run
+      # its live tests by hand.

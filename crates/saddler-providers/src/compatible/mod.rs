@@ -5,8 +5,8 @@
 //!
 //! [`CompatibleHarness::with_chatgpt`] switches to the ChatGPT Codex route
 //! (`{base_url}/responses`, stateless streaming, per-request OAuth from an
-//! [`Authorize`]). The app owns sign-in and the account, or leaves them to
-//! `chatgpt::ChatGptLogin` (feature `chatgpt`).
+//! [`Authorize`]). `chatgpt::ChatGptLogin` (feature `chatgpt`) also brings the
+//! sign-in; with another authorizer the app owns it and the account.
 
 mod catalog;
 mod chat;
@@ -33,6 +33,8 @@ use saddler_core::{
     Provider, ProviderCaps, ProviderError, ProviderStatus, ReadOnlySupport, SteerSupport,
     ToolDisplay, ToolTransport, TurnContext, TurnRequest, TurnResult,
 };
+#[cfg(feature = "chatgpt")]
+use saddler_core::{ErrorKind, PendingLogin};
 
 #[cfg(test)]
 use catalog::compatible_catalog_models;
@@ -75,6 +77,14 @@ const HARNESS_CAPS: ProviderCaps = ProviderCaps {
     structured_output: true,
     mcp_call_hold: None,
     read_only: ReadOnlySupport::Tools,
+    ..ProviderCaps::BASELINE
+};
+
+/// [`CompatibleHarness::with_chatgpt`] on a `ChatGptLogin`.
+#[cfg(feature = "chatgpt")]
+const CHATGPT_LOGIN_CAPS: ProviderCaps = ProviderCaps {
+    browser_login: true,
+    ..HARNESS_CAPS
 };
 
 /// One compatible provider's setup.
@@ -130,7 +140,8 @@ impl CompatibleHarness {
     /// the stateless streaming body (`store: false`, encrypted reasoning
     /// requested and replayed between tool rounds), whatever
     /// [`CompatibleProvider::api`] says. `auth` runs before every request,
-    /// so it can refresh tokens and pin the account for the whole turn.
+    /// so it can refresh tokens and pin the account for the whole turn. A
+    /// `ChatGptLogin` also gives the provider its browser sign-in.
     #[must_use]
     pub fn with_chatgpt(mut self, auth: Arc<dyn Authorize>) -> Self {
         self.chatgpt = Some(auth);
@@ -176,7 +187,8 @@ impl CompatibleHarness {
     }
 
     /// Pings the selected API with the first model (the server's first when
-    /// `p` lists none); also returns the models the server listed.
+    /// `p` lists none), or on the ChatGPT route only checks the sign-in; also
+    /// returns the models the server listed.
     async fn probe(&self, p: &CompatibleProvider) -> (ProviderStatus, Vec<CompatibleModel>) {
         let mut st = ProviderStatus {
             installed: p.configured(),
@@ -203,6 +215,9 @@ impl CompatibleHarness {
                 &p.models
             };
             st.model_count = i64::try_from(models.len()).unwrap_or(0);
+            if self.chatgpt.is_some() {
+                return c.headers().await.map(drop);
+            }
             let model = models.first().map(|m| m.id.clone()).unwrap_or_default();
             c.ping(&model).await
         };
@@ -223,6 +238,23 @@ impl CompatibleHarness {
             st.error = e;
         }
         (st, listed)
+    }
+
+    /// The sign-in the app reaches through [`Provider::start_login`].
+    #[cfg(feature = "chatgpt")]
+    fn login(&self) -> Result<&crate::chatgpt::ChatGptLogin, ProviderError> {
+        self.chatgpt
+            .as_ref()
+            .and_then(|a| a.login())
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ErrorKind::Unavailable,
+                    format!(
+                        "{} does not support browser sign-in from the app",
+                        self.label
+                    ),
+                )
+            })
     }
 
     fn client_for(&self, p: &CompatibleProvider) -> Client {
@@ -274,7 +306,33 @@ impl Provider for CompatibleHarness {
     }
 
     fn caps(&self) -> &ProviderCaps {
+        #[cfg(feature = "chatgpt")]
+        if self.login().is_ok() {
+            return &CHATGPT_LOGIN_CAPS;
+        }
         &HARNESS_CAPS
+    }
+
+    #[cfg(feature = "chatgpt")]
+    async fn start_login(&self) -> Result<PendingLogin, ProviderError> {
+        let l = self.login()?.start_login(None).await?;
+        Ok(PendingLogin {
+            login_id: l.login_id,
+            auth_url: l.auth_url,
+        })
+    }
+
+    #[cfg(feature = "chatgpt")]
+    async fn wait_login(&self, login_id: &str) -> Result<ProviderStatus, ProviderError> {
+        self.login()?.wait_login(login_id).await?;
+        Ok(self.status().await)
+    }
+
+    #[cfg(feature = "chatgpt")]
+    async fn cancel_login(&self, login_id: &str) {
+        if let Ok(l) = self.login() {
+            l.cancel_login(login_id).await;
+        }
     }
 
     fn availability(&self) -> Availability {
@@ -289,7 +347,8 @@ impl Provider for CompatibleHarness {
 
     /// Pings the selected API with the first model (the server's first when
     /// the config lists none): `authenticated` when the endpoint answers
-    /// like that API.
+    /// like that API. The ChatGPT route is not pinged: `authenticated` when
+    /// the account is signed in.
     async fn status(&self) -> ProviderStatus {
         let p = self.config();
         let (st, listed) = self.probe(&p).await;

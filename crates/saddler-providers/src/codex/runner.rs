@@ -29,8 +29,9 @@
 //! ignored and sandbox exceptions reach the human as approval requests. The
 //! host server's `mcp__<host>__<tool>` entries become its `enabled_tools`
 //! ([`saddler_core::permission::server_tools`]), so Codex only sees the
-//! allowed tools; the host server refuses the rest too. MCP tools are
-//! auto-approved through each server's `default_tools_approval_mode`.
+//! allowed tools; the host server refuses the rest too, so Codex approves
+//! what it sees. The other servers' tools follow `permission_mode`
+//! ([`mcp_servers_for`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -42,13 +43,13 @@ use saddler_core::message::blank_input;
 use saddler_core::permission::server_tools;
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, Flags, McpServerStatus, PermissionMode,
-    ProviderError, TurnContext, TurnRequest, TurnResult, standing_in_user_prompt,
+    ProviderError, TurnContext, TurnRequest, TurnResult, UserImage, standing_in_user_prompt,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::codex::approvals::{self, FileItems, approval_policy, approval_tool};
+use crate::codex::approvals::{self, FileItems, McpRules, allows_server, approval_policy, approval_tool};
 use crate::codex::client::Client;
 use crate::codex::items::{TurnState, item_completed, item_started, turn_usage};
 use crate::codex::mcp::{McpServer, config_overrides};
@@ -113,9 +114,13 @@ pub async fn run(
     overrides.extend(long_context_overrides(&req.flags));
     overrides.extend(network_overrides(rc.network_access));
     overrides.extend(rc.config_overrides.iter().cloned());
+    // Codex 0.178 takes `untrusted` in thread/start but not as config.
     overrides.push(format!(
         r#"approval_policy="{}""#,
-        approval_for(&req, rc.external_sandbox)
+        match approval_for(&req, rc.external_sandbox) {
+            "untrusted" => "on-request",
+            policy => policy,
+        }
     ));
     let api_key = rc.api_key.trim().to_owned();
     let mut env_scrub = rc.env_scrub.clone();
@@ -174,19 +179,30 @@ async fn drive(
         let cancel = cx.cancel.clone();
         let items = file_items.clone();
         let no_edits = req.read_only;
+        let mcp = Arc::new(McpRules {
+            host: req.host_mcp.as_ref().map_or_else(String::new, |h| h.name.trim().to_owned()),
+            allowed: req.allowed_tools.clone().unwrap_or_default(),
+            mode: req.permission_mode,
+        });
         srv.conn()
             .on_server_request(Some(Arc::new(move |method: String, params: String| {
                 let (asker, cancel, items) = (asker.clone(), cancel.clone(), items.clone());
+                let mcp = Arc::clone(&mcp);
                 let edits = matches!(approval_tool(&method), Some("Edit" | "Permissions"));
                 let mode = match no_edits && edits {
                     true => PermissionMode::Deny,
                     false => mode,
                 };
                 Box::pin(async move {
-                    Ok(
-                        approvals::handle(&method, &params, mode, asker.as_ref(), &cancel, &items)
-                            .await,
-                    )
+                    let asker = asker.as_ref();
+                    Ok(match method.as_str() {
+                        "mcpServer/elicitation/request" => {
+                            approvals::elicitation(&params, &mcp, asker, &cancel).await
+                        }
+                        _ => {
+                            approvals::handle(&method, &params, mode, asker, &cancel, &items).await
+                        }
+                    })
                 }) as BoxFuture<_>
             })));
     }
@@ -273,13 +289,14 @@ pub fn user_prompt(req: &TurnRequest, resumed: bool) -> String {
 /// The `turn/start` input: the user text, then the images in marker order as
 /// `image` items with `data:` URLs (checked against Codex 0.170).
 pub fn turn_input(req: &TurnRequest, prompt: String) -> Vec<UserInput> {
-    let mut input = vec![UserInput::text(prompt)];
-    input.extend(
-        images_in_marker_order(&req.prompt, &req.images)
-            .iter()
-            .map(|i| UserInput::image_data(&i.mime, &i.data)),
-    );
-    input
+    user_input(prompt, &images_in_marker_order(&req.prompt, &req.images))
+}
+
+fn user_input(text: String, images: &[UserImage]) -> Vec<UserInput> {
+    let images = images
+        .iter()
+        .map(|i| UserInput::image_data(&i.mime, &i.data));
+    std::iter::once(UserInput::text(text)).chain(images).collect()
 }
 
 fn join_append_prompt(base: &str, extra: &str) -> String {
@@ -497,6 +514,7 @@ async fn consume_turn(
                     s.ack(false);
                     continue;
                 }
+                let images = images_in_marker_order(&text, &s.images);
                 let ctx = Ctx::new(cancel.clone()).with_timeout(STEER_TIMEOUT);
                 let sent = client
                     .turn_steer(
@@ -504,7 +522,7 @@ async fn consume_turn(
                         &TurnSteerParams {
                             thread_id: thread_id.clone(),
                             expected_turn_id: turn_id.clone(),
-                            input: vec![UserInput::text(text)],
+                            input: user_input(text, &images),
                         },
                     )
                     .await;
@@ -632,6 +650,10 @@ pub fn elapsed_ms(started: Instant) -> i64 {
 }
 
 /// The host MCP (required, scoped to the allowlist) and the extra servers.
+/// Their tools follow `permission_mode`: all approved on `Bypass`, asked about
+/// on `Ask`, and on `Deny` only the allowlisted ones are offered (Codex runs
+/// a tool it should ask about when approvals are `never` and nothing is
+/// sandboxed).
 pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
     let mut out = Vec::new();
     if let Some(h) = req
@@ -654,6 +676,8 @@ pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
         if name.is_empty() {
             continue;
         }
+        let allowed = req.allowed_tools.as_deref().unwrap_or_default();
+        let refuse = req.permission_mode == PermissionMode::Deny && !allows_server(allowed, name);
         out.push(McpServer {
             name: name.into(),
             url: u.url.clone(),
@@ -661,8 +685,12 @@ pub fn mcp_servers_for(req: &TurnRequest) -> Vec<McpServer> {
             args: u.args.clone(),
             env: u.env.clone(),
             http_headers: u.headers.clone(),
+            ask: req.permission_mode == PermissionMode::Ask,
             required: false,
-            enabled_tools: None,
+            enabled_tools: refuse
+                .then(|| server_tools(name, Some(allowed)))
+                .flatten()
+                .map(|t| t.into_iter().collect()),
         });
     }
     out
@@ -1087,20 +1115,25 @@ mod tests {
         let got = mcp_servers_for(&r);
         let names: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.required)).collect();
         assert_eq!(names, [("app", true), ("linear", false)]);
-        assert!(got.iter().all(|s| s.enabled_tools.is_none()));
-        let scoped = mcp_servers_for(&TurnRequest {
-            allowed_tools: Some(vec![
-                "Read".into(),
-                "mcp__app__ok".into(),
-                "mcp__linear__x".into(),
-            ]),
-            ..r
-        });
-        assert_eq!(scoped[0].enabled_tools, Some(vec!["ok".to_owned()]));
-        assert_eq!(
-            scoped[1].enabled_tools, None,
-            "only the host server is scoped"
-        );
+        let tools = |t: &[&str]| Some(t.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>());
+        assert_eq!(got[0].enabled_tools, None);
+        assert_eq!(got[1].enabled_tools, tools(&[]), "nothing pre-approved");
+        let listed = &["Read", "mcp__app__ok", "mcp__linear__x"][..];
+        for (mode, allowed, linear, ask) in [
+            (PermissionMode::Deny, listed, tools(&["x"]), false),
+            (PermissionMode::Deny, &["mcp__linear"], None, false),
+            (PermissionMode::Ask, listed, None, true),
+            (PermissionMode::Bypass, listed, None, false),
+        ] {
+            let got = mcp_servers_for(&TurnRequest {
+                allowed_tools: tools(allowed),
+                permission_mode: mode,
+                ..r.clone()
+            });
+            assert!(got[0].enabled_tools.is_some());
+            assert!(!got[0].ask, "the host server is never asked about");
+            assert_eq!((&got[1].enabled_tools, got[1].ask), (&linear, ask), "{mode:?}");
+        }
     }
 
     fn img(id: &str, mime: &str, data: &str) -> saddler_core::UserImage {

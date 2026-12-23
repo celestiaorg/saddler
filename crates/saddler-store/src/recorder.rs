@@ -14,8 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use saddler_core::attach::user_content_blocks;
 use saddler_core::event::COMPACT_DONE;
-use saddler_core::message::blank_input;
+use saddler_core::message::{BLOCK_TOOL_RESULT, ToolResultPayload, blank_input};
 use saddler_core::{
     AgentEvent, ContentBlock, EventSink, HistorySource, Message, MessageId, Role, SessionId,
     StreamStatus,
@@ -355,11 +356,16 @@ impl State {
                         .unwrap_or_else(|| r.id.clone())
                 };
                 self.append(
-                    ContentBlock::truncated_tool_result(
-                        &internal,
-                        &r.text,
-                        r.is_error,
-                        r.truncated,
+                    ContentBlock::from_payload(
+                        BLOCK_TOOL_RESULT,
+                        &ToolResultPayload {
+                            tool_use_id: internal,
+                            result: r.text,
+                            is_error: r.is_error,
+                            truncated: r.truncated,
+                            images: r.images,
+                            ..Default::default()
+                        },
                     )
                     .with_parent(&r.parent),
                 );
@@ -387,6 +393,7 @@ impl State {
                 text,
                 display,
                 live_steer,
+                images,
             } => {
                 if text.trim().is_empty() {
                     return;
@@ -400,7 +407,9 @@ impl State {
                     self.blank_tool.clear();
                 }
                 self.ensure(Role::User);
-                self.append(ContentBlock::text_display(&text, &display));
+                for b in user_content_blocks(&text, &display, &images) {
+                    self.append(b);
+                }
             }
             AgentEvent::Fallback {
                 from_model,
@@ -902,6 +911,7 @@ mod tests {
                 id: id.into(),
                 input: r#"{"q":1}"#.into(),
                 text: "ok".into(),
+                images: vec![saddler_core::ToolImage::default()],
                 ..Default::default()
             })
         };
@@ -931,11 +941,8 @@ mod tests {
         let calls = saddler_core::message::tool_calls(&t);
         let inputs: Vec<_> = calls.iter().map(|c| c.call.input.as_str()).collect();
         assert_eq!(inputs, [r#"{"q":1}"#, r#"{"q":2}"#, r#"{"q":3}"#]);
-        assert!(
-            calls
-                .iter()
-                .all(|c| c.result.as_ref().unwrap().result == "ok")
-        );
+        let results = || calls.iter().map(|c| c.result.as_ref().unwrap());
+        assert!(results().all(|r| r.result == "ok" && r.images.len() == 1));
     }
 
     #[tokio::test]
@@ -1072,9 +1079,14 @@ mod tests {
             vec![
                 text("a", ""),
                 AgentEvent::User {
-                    text: "steer".into(),
+                    text: "steer ⟦attachment:i1⟧".into(),
                     display: "Steer".into(),
                     live_steer: true,
+                    images: vec![saddler_core::UserImage {
+                        id: "i1".into(),
+                        path: "w/a.png".into(),
+                        ..Default::default()
+                    }],
                 },
                 text("b", ""),
                 AgentEvent::TurnEnd(TurnResult {
@@ -1098,6 +1110,7 @@ mod tests {
             ]
         );
         assert_eq!(t[2].content[0].as_text().unwrap().display_text, "Steer");
+        assert_eq!(t[2].content[1].as_image().unwrap().path, "w/a.png");
         assert_eq!(t[3].stream_status, StreamStatus::Error);
         assert_eq!(
             t[4].stream_status,
@@ -1165,6 +1178,7 @@ mod tests {
                     text: "steer".into(),
                     display: String::new(),
                     live_steer: true,
+                    images: Vec::new(),
                 },
                 text("kept", "u2"),
                 nested("t1", "u3"),

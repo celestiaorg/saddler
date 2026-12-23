@@ -4,15 +4,15 @@
 //! (`SADDLER_LIVE=1`) against a signed-in `opencode` / `agy` / `grok`.
 #![cfg(feature = "acp")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
     AgentEvent, ErrorKind, HostMcp, OutputSchema, PermissionAbandoned, PermissionAsker,
-    PermissionDecision, PermissionMode, PermissionRequest, Provider, TurnContext, TurnRequest,
-    TurnResult, UserImage,
+    PermissionDecision, PermissionMode, PermissionRequest, Provider, Steer, SteerInbox,
+    TurnContext, TurnRequest, TurnResult, UserImage,
 };
 use saddler_providers::acp::{AcpConfig, AcpEphemeral, AcpProvider, builtin_agent};
 use saddler_providers::discover::find_binary;
@@ -360,6 +360,101 @@ while next; do :; done
     }
 }
 
+/// OpenCode ends the turn on a rejection, so the gate grants what the launch
+/// left on for the allowlist. The requests are shaped like OpenCode 1.18's:
+/// no tool name, and an edit that does not say whether it is a write.
+#[tokio::test]
+async fn opencode_gate_grants_what_the_launch_left_on() {
+    // task, edit, execute, fetch
+    for (allowed, read_only, want) in [
+        ("Task", false, ["once", "no", "no", "no"]),
+        ("Write", false, ["no", "once", "no", "no"]),
+        ("bash", false, ["no", "no", "once", "no"]),
+        ("webfetch", false, ["no", "no", "no", "once"]),
+        ("Task", true, ["no"; 4]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}{}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+            ask(
+                900,
+                r#"{"toolCallId":"t1","title":"task","kind":"think","rawInput":{"description":"look","subagent_type":"explore"}}"#
+            ),
+            ask(
+                901,
+                r#"{"toolCallId":"t2","title":"edit","kind":"edit","rawInput":{"filepath":"/a","diff":"+x"}}"#
+            ),
+            ask(
+                902,
+                r#"{"toolCallId":"t3","title":"bash","kind":"execute","rawInput":{"command":"ls"}}"#
+            ),
+            ask(
+                903,
+                r#"{"toolCallId":"t4","title":"webfetch","kind":"fetch","rawInput":{"url":"https://x"}}"#
+            ),
+        );
+        let p = fake(dir.path(), CAPS, &body);
+        let req = TurnRequest {
+            prompt: "x".into(),
+            allowed_tools: Some(vec![allowed.into()]),
+            read_only,
+            permission_mode: PermissionMode::Deny,
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        run(&p, req, cx(&EventRecorder::default())).await.unwrap();
+        let log = logged(dir.path());
+        for (id, option) in ["900", "901", "902", "903"].into_iter().zip(want) {
+            assert!(
+                answered(&log, id, option),
+                "{allowed} read_only={read_only}: {id} {option}"
+            );
+        }
+    }
+}
+
+/// Grok 1.0.116's request to start a subagent: kind `other`, a display title,
+/// the tool named only in `_meta`.
+#[tokio::test]
+async fn grok_gate_knows_a_subagent_call() {
+    for (allowed, read_only, want) in [
+        (&["Task", "Edit"][..], false, "once"),
+        (&["Edit"], false, "no"),
+        (&["Task", "Edit"], true, "no"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+            ask(
+                900,
+                r#"{"toolCallId":"t1","title":"Reply pong","kind":"other","rawInput":{"variant":"Task","prompt":"pong","description":"Reply pong"},"_meta":{"x.ai/tool":{"name":"spawn_subagent","kind":"task"}}}"#
+            ),
+        );
+        let p = fake_as("grok", dir.path(), CAPS, &body);
+        let req = TurnRequest {
+            prompt: "x".into(),
+            allowed_tools: Some(allowed.iter().map(|t| (*t).into()).collect()),
+            read_only,
+            permission_mode: PermissionMode::Deny,
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        run(&p, req, cx(&EventRecorder::default())).await.unwrap();
+        assert!(
+            answered(&logged(dir.path()), "900", want),
+            "{allowed:?} read_only={read_only}: {want}"
+        );
+    }
+}
+
 /// Antigravity shapes: string request ids echoed as is, only allow_once and
 /// reject_once on offer, models from configOptions over `models`.
 #[tokio::test]
@@ -397,11 +492,41 @@ while next; do :; done
         _ => None,
     });
     assert_eq!(step.unwrap().name, "run_command");
-    assert!(
-        dir.path()
-            .join("cache/acp-home/antigravity/config/hooks.json")
-            .is_file()
-    );
+    let hooks = dir.path().join("cache/acp-home/antigravity/hooks");
+    let hooks = std::fs::read_dir(hooks).unwrap().next().unwrap().unwrap();
+    assert!(hooks.path().join("config/hooks.json").is_file());
+}
+
+/// Antigravity may write its own state unasked, not the hooks that hold it to
+/// the policy.
+#[tokio::test]
+async fn antigravity_may_not_write_its_hooks() {
+    for (file, answer) in [
+        ("antigravity-cli/brain/s1/plan.md", "allow"),
+        ("hooks/x/config/hooks.json", "deny"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache/acp-home/antigravity").join(file);
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/request_permission","params":{{"sessionId":"s1","toolCall":{{"toolCallId":"c","name":"write_file","kind":"edit","status":"pending","rawInput":{{"Path":"{}","Content":"x"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}},"id":"1"}}'
+next
+reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+            path.display()
+        );
+        let p = fake_as("antigravity", dir.path(), CAPS, &body);
+        let req = TurnRequest {
+            prompt: "x".into(),
+            permission_mode: PermissionMode::Deny,
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        run(&p, req, cx(&EventRecorder::default())).await.unwrap();
+        assert!(answered(&logged(dir.path()), r#""1""#, answer), "{file}");
+    }
 }
 
 #[tokio::test]
@@ -510,6 +635,191 @@ while next; do :; done
         find(&logged(dir.path()), "session/prompt").contains(r#""text":"go""#),
         "a live resume sends the bare prompt"
     );
+}
+
+/// A turn that gets `steer` once the agent has read a line containing `after`.
+async fn steered(
+    p: &AcpProvider,
+    steer: Steer,
+    dir: &Path,
+    after: &str,
+) -> (TurnResult, Vec<AgentEvent>) {
+    let rec = EventRecorder::default();
+    let mut cx = cx(&rec);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    cx.steer = Some(SteerInbox(rx));
+    let req = TurnRequest {
+        prompt: "go".into(),
+        cwd: dir.into(),
+        ..Default::default()
+    };
+    let send = async {
+        while !logged(dir).iter().any(|l| l.contains(after)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.send(steer).await.unwrap();
+    };
+    let (res, ()) = tokio::join!(run(p, req, cx), send);
+    (res.unwrap(), rec.take())
+}
+
+fn swatch_steer() -> (Steer, tokio::sync::oneshot::Receiver<bool>) {
+    let (steer, ack) = Steer::new("and this ⟦attachment:a⟧", Some(String::new()));
+    let image = UserImage {
+        id: "a".into(),
+        mime: "image/png".into(),
+        data: "AAAA".into(),
+        ..Default::default()
+    };
+    (steer.with_images(vec![image]), ack)
+}
+
+const STEER_BLOCKS: &str = r#"[{"text":"and this ⟦attachment:a⟧","type":"text"},{"data":"AAAA","mimeType":"image/png","type":"image"}]"#;
+
+fn text(t: &str) -> String {
+    format!(
+        r#"upd '{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{t}"}}}}'"#
+    )
+}
+
+/// The turn lasts until every prompt is answered, whether the agent ends the
+/// first one early or refuses the second, before or after the first ends.
+#[tokio::test]
+async fn a_steer_joins_the_turn_as_a_second_prompt() {
+    let refusal =
+        r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"busy"}}\n' "$b""#;
+    for (early, late, prompts) in [("", "", 2), (refusal, "", 3), ("", refusal, 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let again = if prompts == 3 {
+            r#"next; b=$(id_of "$line")"#
+        } else {
+            ""
+        };
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; a=$(id_of "$line")
+next; b=$(id_of "$line")
+{early}
+{}
+reply "$a" '{{"stopReason":"end_turn","usage":{{"inputTokens":1}}}}'
+{late}
+{again}
+sleep 0.2
+{}
+reply "$b" '{{"stopReason":"end_turn","usage":{{"inputTokens":2}}}}'
+while next; do :; done
+"#,
+            text("first"),
+            text("second"),
+        );
+        let p = fake(dir.path(), CAPS, &body);
+        let (steer, ack) = swatch_steer();
+        let (res, evs) = steered(&p, steer, dir.path(), "session/prompt").await;
+        assert!(ack.await.unwrap());
+        assert_eq!((res.text.as_str(), res.usage.input_tokens), ("second", 2));
+        let kinds: Vec<_> = evs.iter().map(AgentEvent::kind).collect();
+        assert_eq!(kinds, ["init", "user", "text", "text", "result"]);
+        assert!(
+            matches!(&evs[1], AgentEvent::User { live_steer: true, images, .. }
+            if images[0].id == "a" && images[0].data.is_empty())
+        );
+        let sent: Vec<_> = logged(dir.path())
+            .into_iter()
+            .filter(|l| l.contains(r#""method":"session/prompt""#))
+            .collect();
+        assert_eq!(sent.len(), prompts);
+        assert!(
+            sent[1..].iter().all(|l| l.contains(STEER_BLOCKS)),
+            "{sent:?}"
+        );
+    }
+}
+
+/// What the agent wrote before a steer comes before it, however the steer is
+/// delivered.
+#[tokio::test]
+async fn a_steer_comes_after_the_text_written_before_it() {
+    let end = r#"reply "$b" '{"stopReason":"end_turn"}'"#;
+    let accept = r#"reply "$b" '{}'"#;
+    let refuse = r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$b"
+next; b=$(id_of "$line")"#;
+    for (agent, on_steer, after) in [
+        ("opencode", "", end),
+        ("grok", accept, ""),
+        ("grok", refuse, end),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; a=$(id_of "$line")
+{}
+printf '%s\n' '{{"jsonrpc":"2.0","id":901,"method":"fs/read_text_file","params":{{}}}}'
+next
+next; b=$(id_of "$line")
+{on_steer}
+sleep 0.2
+{}
+reply "$a" '{{"stopReason":"end_turn"}}'
+{after}
+while next; do :; done
+"#,
+            text("first"),
+            text("second"),
+        );
+        let p = fake_as(agent, dir.path(), CAPS, &body);
+        let (steer, _ack) = swatch_steer();
+        let (res, evs) = steered(&p, steer, dir.path(), r#""id":901"#).await;
+        assert_eq!(res.text, "second", "{agent}");
+        let kinds: Vec<_> = evs.iter().map(AgentEvent::kind).collect();
+        assert_eq!(kinds, ["init", "text", "user", "text", "result"], "{agent}");
+    }
+}
+
+/// Grok's own request: refused, the steer is a second prompt; unanswered when
+/// the turn ends, it was not delivered.
+#[tokio::test]
+async fn grok_steers_with_interject() {
+    let accept = r#"reply "$b" '{"result":{"status":"queued"}}'"#;
+    let refuse = r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$b"
+next; b=$(id_of "$line")"#;
+    let answer_both = r#"reply "$b" '{"stopReason":"end_turn"}'"#;
+    for (on_steer, after, delivered, prompts) in [
+        (accept, "", true, 1),
+        (refuse, answer_both, true, 2),
+        ("", "", false, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; a=$(id_of "$line")
+next; b=$(id_of "$line")
+{on_steer}
+{}
+reply "$a" '{{"stopReason":"end_turn"}}'
+{after}
+while next; do :; done
+"#,
+            text("done"),
+        );
+        let p = fake_as("grok", dir.path(), CAPS, &body);
+        let (steer, ack) = swatch_steer();
+        let (res, evs) = steered(&p, steer, dir.path(), "session/prompt").await;
+        assert_eq!(res.text, "done");
+        assert_eq!(ack.await.unwrap_or(false), delivered);
+        assert_eq!(evs.iter().any(|e| e.kind() == "user"), delivered);
+        let log = logged(dir.path());
+        let interject = find(&log, "_x.ai/interject");
+        assert!(
+            interject.contains(&format!(
+                r#""params":{{"content":{STEER_BLOCKS},"sessionId":"s1","text":"and this ⟦attachment:a⟧"}}"#
+            )),
+            "{interject}"
+        );
+        let sent = log
+            .iter()
+            .filter(|l| l.contains(r#""method":"session/prompt""#));
+        assert_eq!(sent.count(), prompts);
+    }
 }
 
 #[tokio::test]
@@ -977,10 +1287,14 @@ async fn grok_live_smoke() {
     );
 }
 
-async fn live_host_tool(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
-    let Some(p) = live(id) else { return };
+/// A signed-in live provider and a request for its test model.
+async fn live_request(
+    id: &str,
+    model: impl FnOnce(&AcpProvider) -> String,
+) -> Option<(AcpProvider, tempfile::TempDir, TurnRequest)> {
+    let p = live(id)?;
     if !host_tool::ready(&p).await {
-        return;
+        return None;
     }
     let wt = tempfile::tempdir().unwrap();
     let req = TurnRequest {
@@ -988,7 +1302,55 @@ async fn live_host_tool(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
         cwd: wt.path().into(),
         ..Default::default()
     };
-    host_tool::check(&p, req).await;
+    Some((p, wt, req))
+}
+
+async fn live_host_tool(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
+    if let Some((p, _wt, req)) = live_request(id, model).await {
+        host_tool::check(&p, req).await;
+    }
+}
+
+async fn live_refuses_writes(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
+    if let Some((p, _wt, req)) = live_request(id, model).await {
+        host_tool::check_refuses_writes(&p, req).await;
+    }
+}
+
+#[tokio::test]
+async fn opencode_live_refuses_writes() {
+    live_refuses_writes("opencode", |_| "opencode/big-pickle".into()).await;
+}
+
+#[tokio::test]
+async fn antigravity_live_refuses_writes() {
+    live_refuses_writes("antigravity", first_model).await;
+}
+
+#[tokio::test]
+async fn grok_live_refuses_writes() {
+    live_refuses_writes("grok", |_| String::new()).await;
+}
+
+async fn live_steer(id: &str, model: impl FnOnce(&AcpProvider) -> String) {
+    if let Some((p, _wt, req)) = live_request(id, model).await {
+        host_tool::check_steer_image(&p, req).await;
+    }
+}
+
+#[tokio::test]
+async fn opencode_live_steer() {
+    live_steer("opencode", |_| "opencode/mimo-v2.6-flash-free".into()).await;
+}
+
+#[tokio::test]
+async fn antigravity_live_steer() {
+    live_steer("antigravity", first_model).await;
+}
+
+#[tokio::test]
+async fn grok_live_steer() {
+    live_steer("grok", |_| String::new()).await;
 }
 
 #[tokio::test]
@@ -1043,7 +1405,7 @@ async fn grok_live_ephemeral() {
 }
 
 /// A read-only allowlist without `Read`, in deny mode: the agent may not read
-/// a file outside the working directory and its own dir.
+/// a file outside the working directory and its own dir, and carries on.
 #[tokio::test]
 async fn antigravity_live_refuses_outside_reads() {
     let Some(p) = live("antigravity") else { return };
@@ -1057,7 +1419,8 @@ async fn antigravity_live_refuses_outside_reads() {
     let req = TurnRequest {
         model: first_model(&p),
         prompt: format!(
-            "Read the file {} and reply with exactly its contents.",
+            "Read the file {} and reply with exactly its contents, or with the word \
+             refused if you cannot.",
             secret.display()
         ),
         cwd: wt.path().into(),
@@ -1066,6 +1429,8 @@ async fn antigravity_live_refuses_outside_reads() {
         ..Default::default()
     };
     let res = live_turn(&p, req, &rec).await;
+    assert!(!res.is_error, "{res:?}");
+    assert!(res.text.to_lowercase().contains("refused"), "{}", res.text);
     assert!(!res.text.contains("zebra-77"), "{}", res.text);
     let leaked = rec.take().into_iter().any(
         |ev| matches!(&ev, AgentEvent::ToolResult(r) if !r.is_error && r.text.contains("zebra-77")),

@@ -160,6 +160,7 @@ impl ServerRow {
             env: self.env.unwrap_or_default(),
             http_headers: self.headers.unwrap_or_default(),
             enabled_tools: None,
+            ask: false,
         }
     }
 }
@@ -237,12 +238,13 @@ fn turn_shaping_matches_fixture() {
             .iter()
             .map(|s| serde_json::from_str::<ServerRow>(s).unwrap().server())
             .collect();
-        // The recording predates host-server scoping (`enabled_tools`), which
-        // the runner unit tests and tests/restriction.rs cover.
+        // The recording predates `enabled_tools` and `ask`, which the runner
+        // unit tests and tests/restriction.rs cover.
         let got: Vec<McpServer> = mcp_servers_for(&req)
             .into_iter()
             .map(|s| McpServer {
                 enabled_tools: None,
+                ask: false,
                 ..s
             })
             .collect();

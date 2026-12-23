@@ -7,7 +7,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use saddler_core::{InstallPhase, InstallProgress};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -78,74 +79,6 @@ const PROGRESS_STRIDE: u64 = 1 << 20;
 /// Bounds one extracted member against a hostile archive; the largest real
 /// one is the ~120MB Node binary.
 const MEMBER_LIMIT: u64 = 512 << 20;
-
-/// One install step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
-pub enum InstallPhase {
-    /// Looking up the pinned release.
-    Resolving,
-    /// Downloading the wheel.
-    Downloading,
-    /// Checking the wheel's sha256.
-    Verifying,
-    /// Unpacking and patching the bridge.
-    Extracting,
-    /// The bridge is installed.
-    Done,
-}
-
-impl InstallPhase {
-    /// The lowercase name.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Resolving => "resolving",
-            Self::Downloading => "downloading",
-            Self::Verifying => "verifying",
-            Self::Extracting => "extracting",
-            Self::Done => "done",
-        }
-    }
-}
-
-/// One progress tick; `total` is 0 when unknown.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallProgress {
-    /// The current step.
-    pub phase: InstallPhase,
-    /// A human line for the step.
-    pub message: String,
-    /// Bytes done so far.
-    pub current: i64,
-    /// Bytes in total; 0 when unknown.
-    pub total: i64,
-}
-
-impl InstallProgress {
-    /// 0..100, or -1 when the total is unknown.
-    pub fn percent(&self) -> i64 {
-        if self.total <= 0 {
-            return -1;
-        }
-        self.current * 100 / self.total
-    }
-
-    /// A JSON progress payload:
-    /// `{phase, message, current, total, percent}` (keys sorted).
-    pub fn event_payload(&self) -> serde_json::Value {
-        let m: std::collections::BTreeMap<&str, serde_json::Value> = [
-            ("current", self.current.into()),
-            ("message", self.message.clone().into()),
-            ("percent", self.percent().into()),
-            ("phase", self.phase.as_str().into()),
-            ("total", self.total.into()),
-        ]
-        .into_iter()
-        .collect();
-        serde_json::to_value(m).unwrap_or_default()
-    }
-}
 
 /// The progress payload for a failed install:
 /// `{phase: "error", message, percent: -1}`.

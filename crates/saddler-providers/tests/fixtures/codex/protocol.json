@@ -1666,8 +1666,7 @@
    "overrides": [
     "approval_policy=\"never\"",
     "sandbox_mode=\"workspace-write\"",
-    "model_reasoning_summary=\"auto\"",
-    "model_supports_reasoning_summaries=true"
+    "model_reasoning_summary=\"auto\""
    ]
   },
   {
@@ -1690,8 +1689,7 @@
     "mcp_servers.app.url=\"http://127.0.0.1:9/tok/mcp\"",
     "approval_policy=\"never\"",
     "sandbox_mode=\"workspace-write\"",
-    "model_reasoning_summary=\"auto\"",
-    "model_supports_reasoning_summaries=true"
+    "model_reasoning_summary=\"auto\""
    ]
   },
   {
@@ -1716,8 +1714,7 @@
     "mcp_servers.playwright.args=[\"-y\",\"@playwright/mcp@latest\"]",
     "approval_policy=\"never\"",
     "sandbox_mode=\"workspace-write\"",
-    "model_reasoning_summary=\"auto\"",
-    "model_supports_reasoning_summaries=true"
+    "model_reasoning_summary=\"auto\""
    ]
   },
   {
@@ -1741,8 +1738,7 @@
     "mcp_servers.linear.http_headers.Authorization=\"Bearer lin_api_x\"",
     "approval_policy=\"never\"",
     "sandbox_mode=\"workspace-write\"",
-    "model_reasoning_summary=\"auto\"",
-    "model_supports_reasoning_summaries=true"
+    "model_reasoning_summary=\"auto\""
    ]
   },
   {
@@ -1773,8 +1769,7 @@
     "mcp_servers.fs.env.PRIVATE_KEY=\"-----BEGIN-----\\nline\\r\\n\\b\\f-----END-----\"",
     "approval_policy=\"never\"",
     "sandbox_mode=\"workspace-write\"",
-    "model_reasoning_summary=\"auto\"",
-    "model_supports_reasoning_summaries=true"
+    "model_reasoning_summary=\"auto\""
    ]
   },
   {
@@ -1807,8 +1802,7 @@
     "mcp_servers.x.default_tools_approval_mode=\"approve\"",
     "approval_policy=\"never\"",
     "sandbox_mode=\"workspace-write\"",
-    "model_reasoning_summary=\"auto\"",
-    "model_supports_reasoning_summaries=true"
+    "model_reasoning_summary=\"auto\""
    ]
   }
  ],

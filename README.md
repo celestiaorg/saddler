@@ -101,9 +101,11 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
     sandbox when the list (empty included) has no `Edit`/`Write`/`NotebookEdit`.
   - Cursor has no per-run allowlist. A list without Edit/Write/NotebookEdit
     runs Cursor's plan mode; the MCP server still enforces the host tools.
-  - ACP pre-approves matching permission requests, rejects edits on a
-    read-only list, and approves the agent's reads and writes inside its
-    own saddler-owned settings dir.
+  - ACP approves the listed tools and approves the agent's reads and writes
+    inside its own saddler-owned settings dir. It does not read scoped rules
+    such as `Bash(git diff:*)`: those commands are refused, or asked about
+    under `Ask`. Tools that would always be refused are denied in the agent's
+    own config, so the agent carries on without them.
   - `compatible` advertises what `ToolHost::tools(allowed)` returns and runs
     only listed calls.
 
@@ -111,10 +113,11 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   [Permissions](#permissions)).
 - **Read-only turns.** `TurnRequest.read_only` holds every harness back from
   writing, whatever the allowlist and `permission_mode` say. How strictly is
-  `caps().read_only`: `Sandbox` (Codex), `Tools` (Claude and ACP refuse edits
-  and the shell, except commands the list scopes, `Bash(git diff:*)`, or a
-  human approves), `Mode` (Cursor's plan mode, which the model follows). The
-  app's own tools are not covered: list only read-only ones.
+  `caps().read_only`: `Sandbox` (Codex), `Tools` (Claude, OpenCode,
+  Antigravity and Grok refuse edits and the shell, except what a human
+  approves and, on Claude, commands the list scopes, `Bash(git diff:*)`),
+  `Mode` (Cursor's plan mode, which the model follows, and ACP agents you
+  describe, whose refusals no live test has confirmed). The app's own tools are not covered: list only read-only ones.
 - **History.** Claude, Codex, Cursor and ACP keep the conversation
   themselves; `compatible` rebuilds input from the stored transcript.
   `saddler::session::Sessions` handles both, plus provider switches, forks
@@ -131,7 +134,7 @@ Capabilities at a glance (`ProviderCaps`):
 |---|---|---|---|---|---|
 | `id` | `claude-code` | `codex` | `cursor` | the agent id | `CompatibleProvider::id` |
 | `permission` | `McpPromptTool` | `Callback` | `None` | `Callback` | `None` |
-| `steer` | `Live` | `Live` | `LiveOrRestart` | `None` | `Live` |
+| `steer` | `Live` | `Live` | `LiveOrRestart` | `Live` | `Live` |
 | `history` | `Native` | `Native` | `Native` | `Native` | `App` |
 | `tool_transport` | `Mcp` | `Mcp` | `Mcp` | `Mcp` | `InProcess` |
 | `native_fork` | yes | no | no | no | no |
@@ -141,7 +144,9 @@ Capabilities at a glance (`ProviderCaps`):
 | `partials` | yes | yes | yes | yes | yes |
 | `user_mcp` (extra servers) | http, stdio | http, stdio | http, stdio | http, stdio | none |
 | `structured_output` | yes | yes | yes | no | yes |
-| `read_only` | `Tools` | `Sandbox` | `Mode` | `Tools` | `Tools` |
+| `read_only` | `Tools` | `Sandbox` | `Mode` | `Tools` (your own: `Mode`) | `Tools` |
+| `browser_login` | no | yes | yes | no | with a `ChatGptLogin` |
+| `install` | no | no | yes | no | no |
 
 Model dimensions (effort, context, fast, ...) differ per model: read them
 from `provider.models()` (`ModelChoice::flags`) and send the picks in
@@ -152,6 +157,12 @@ turns and pending sign-ins keep the old one, new turns use the new one, and
 model lists, sign-ins and warm Cursor bridges stay. To check a key before
 saving it, call `test_credentials(&draft)` (Codex, compatible) or
 `test_key(key)` (Cursor).
+
+With `caps().browser_login`, `start_login()` returns a `PendingLogin` with the
+URL to open, then `wait_login(id)` (or `cancel_login(id)`); without it,
+`status().login_hint` names the command that signs in. With `caps().install`,
+`install(cancel, progress)` installs what the provider runs. All are `Provider`
+methods, so one settings screen covers every provider.
 
 `status().problem` says why a provider is not ready (`NotInstalled`,
 `NotConfigured`, `NotSignedIn`, `Other`), for apps with their own wording.
@@ -172,12 +183,14 @@ title, version }`) on their configs; it defaults to saddler.
   `claude::SUBAGENT_BUILTINS`, `claude::TODO_BUILTINS` when the app serves those
   itself), `turn_pid_dir` (records each turn's pid; call
   `reap_stale_turns()` at startup to kill what a crash left running) and
-  `projects_dir` (Claude's `~/.claude/projects`; lets `resume_handle_fits`
-  drop handles whose transcript Claude has pruned, makes a turn that still
-  resumes one start fresh with `resume_fallback_prompt`, and moves a session
-  begun in another directory into the project of the turn's `cwd`, the only
-  place `--resume` looks; unset, Claude refuses those `--resume`s and the
-  turn fails).
+  `projects_dir` (default `$CLAUDE_CONFIG_DIR/projects`, else
+  `~/.claude/projects`). There `resume_handle_fits` finds handles whose
+  transcript Claude has pruned, a turn that still resumes one starts fresh
+  with `resume_fallback_prompt`, and a session begun in another directory
+  moves into the project of the turn's `cwd`, the only place `--resume`
+  looks. Set `unchecked_resume` when `claude` keeps its transcripts where the
+  app cannot see them (a container): Claude then refuses those `--resume`s
+  and the turn fails.
   `replace_system_prompt` sends `system_prompt` as `--system-prompt`, replacing
   Claude Code's coding-agent prompt (for apps that are not coding tools).
 - **Quirks.** By default the system prompt is appended to Claude's own
@@ -246,7 +259,11 @@ title, version }`) on their configs; it defaults to saddler.
   (empty included) or `tools = Some("")` (the shell stays on),
   `workspace-write` otherwise, `danger-full-access` under `Bypass`.
   Approvals reach `cx.permissions` under `Ask` and are declined when it is
-  not set; under `Deny` Codex never asks. The host MCP server gets `tool_timeout_sec = 2147483` (24 days; the
+  not set; under `Deny` Codex never asks. The app's own MCP tools are
+  approved. Tools of `mcp_servers` follow `permission_mode`: `Bypass` runs
+  them, `Ask` asks `cx.permissions` about each call the allowlist does not
+  name, and `Deny` offers only the allowlisted ones (`mcp__linear__search`,
+  or `mcp__linear` for the whole server). The host MCP server gets `tool_timeout_sec = 2147483` (24 days; the
   default is 5 minutes), since a host tool may wait on a human. Images go to `turn/start` as `image` items (`data:` URLs) after the
   text, in marker order.
 
@@ -316,7 +333,7 @@ user message of each agent. It has no permission prompts either:
 `AcpProvider` is one client for any Agent Client Protocol agent on stdio.
 `acp::builtin_agents()` lists the shipped ones; describe others with an
 `AcpAgent` (`id`, `label`, `bin`, `args`, `install_hint`, `login_hint`,
-`blocked_tools`, `tool_block`, `env`, `ephemeral`).
+`blocked_tools`, `tool_block`, `env`, `ephemeral`, `steer_method`).
 
 | Agent | `id` | Binary | Login |
 |---|---|---|---|
@@ -336,7 +353,8 @@ user message of each agent. It has no permission prompts either:
   like `<agent id>:<session id>`. `flags["effort"]` sets the agent's thought
   level. A read-only allowlist does not change the agent's mode; set
   `flags["mode"]` (e.g. `plan`) to pick one. `models()` spawns the agent to
-  read its catalog and caches it for 5 minutes. No steering, no structured
+  read its catalog and caches it for 5 minutes. `Deny` and `read_only` hold
+  for the agent's own edit, shell, fetch and subagent tools. No structured
   output.
 - **Usage.** `session/prompt` usage is normalised to uncached input: Grok's
   `inputTokens` includes cached input, OpenCode leaves thinking out of
@@ -353,18 +371,28 @@ user message of each agent. It has no permission prompts either:
   their session the same way. `AcpEphemeral::None` (the default for
   app-described agents) leaves `ephemeral` unhonored.
 - **Antigravity.** Runs with a saddler-owned settings dir,
-  `<cache_dir>/acp-home/antigravity`, passed as `--gemini-dir`. It holds a
-  hook that blocks `ask_question`, `manage_task` and `schedule`, and
-  Antigravity caches MCP tool schemas and keeps plans there (saddler
-  approves its reads and writes inside it). The sign-in stays in the system
+  below `<cache_dir>/acp-home/antigravity`, passed as `--gemini-dir`. It
+  holds a hook that blocks `ask_question`, `manage_task` and `schedule`, and
+  outside `Bypass` refuses every tool the turn does not allow, unknown ones
+  included, or makes Antigravity ask under `Ask` (on its own it writes files
+  without asking). `read_file`, the one file reader of current releases
+  (checked on 1.6.1), needs the same permission outside `cwd`; the readers
+  of older ones (`view_file`, `grep_search`, ...) are not held to `cwd`.
+  Refusing a request under `Ask` ends Antigravity's turn. Antigravity caches
+  MCP tool schemas and keeps plans in `antigravity-cli` there (saddler
+  approves its reads and writes inside that folder, not of the hooks). The
+  sign-in stays in the system
   keychain, so signing in once with `agy` covers saddler too.
 - **OpenCode.** Gets its config inline through `OPENCODE_CONFIG_CONTENT`:
-  `question` is denied, and outside `Bypass` edits, shell and fetches are
-  set to `ask` so they reach the permission gate. Nothing is written to the
+  `question` is denied, and outside `Bypass` edits, shell, fetches and
+  subagents are denied when the turn would refuse them anyway, else set to
+  `ask` so they reach the permission gate. Nothing is written to the
   user's config or the working directory.
 - **Login hint.** `AcpAgent::login_hint` is a bare command (`grok login`):
   the auth error quotes it as "run `<login_hint>`".
-- **Grok.** Grok Build's own agent. Its built-in `env` turns off its
+- **Grok.** Grok Build's own agent. Refused tools are passed as `--deny`
+  rules. Grok starts no subagent under `--deny Edit`, so `Task` needs an
+  edit tool on the allowlist too. Its built-in `env` turns off its
   loading of Claude and Cursor skills (`GROK_CLAUDE_SKILLS_ENABLED=0`,
   `GROK_CURSOR_SKILLS_ENABLED=0`); clear `agent.env` to keep them. Skills in
   `.grok/skills` still load. Auto-compaction (`_x.ai/session_notification`)
@@ -411,8 +439,10 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
   what `tools(allowed)` returns, so filter by `allowed` there, and it
   refuses calls the allowlist does not grant. There are no builtins (see
   [Coding tools](#coding-tools)) and no permission prompts: the `ToolHost`
-  does its own checks. `ToolOutcome` images are dropped: the text goes back
-  with a note that they cannot be shown. `halt` on a
+  does its own checks. `ToolOutcome` images follow the results in a user
+  message, are recorded on the `tool_result` block and replayed. A model
+  that refuses the request gets it again with a note instead of the images.
+  Calls to `read_only` tools in one round run in parallel. `halt` on a
   `ToolOutcome` ends the turn after that call: `run_turn` returns `Ok`
   (see [Ending a turn from a tool](#ending-a-turn-from-a-tool) for MCP
   harnesses).
@@ -432,35 +462,51 @@ thinking comes from `delta.reasoning_content` or `delta.reasoning`.
   sets the OAuth headers before every request: `ChatGptLogin` below, or your
   own, which can refresh tokens, replace one the endpoint refused
   (`Authorize::reauthorize`) and keep the turn on one account
-  (`Authorize::for_turn`). `status()` pings without the ChatGPT body, so
-  check the account yourself.
+  (`Authorize::for_turn`). `status()` reports whether the account is signed
+  in and does not call the endpoint.
 
 #### ChatGPT sign-in
 
 `ChatGptLogin` (feature `chatgpt`) signs in to a ChatGPT account, without a
-Codex install, and authorizes the route above:
+Codex install, and authorizes the route above, so turns run on the user's
+ChatGPT plan instead of an API key. Hand it to the provider and the app signs
+in like on any other: `caps().browser_login` is true, and `start_login`,
+`wait_login` and `cancel_login` are the provider's. Keep the `ChatGptLogin`
+for what only it has (device codes, saved accounts, `logout`):
 
 ```rust
 use std::sync::Arc;
 
+use saddler::Provider;
 use saddler::providers::chatgpt::{ChatGptConfig, ChatGptLogin};
+use saddler::providers::compatible::{
+    CompatibleConfig, CompatibleHarness, CompatibleProvider,
+};
 
 # async fn demo() -> Result<(), saddler::ProviderError> {
 let login = Arc::new(ChatGptLogin::new(ChatGptConfig {
     originator: "my-app".into(),
     ..ChatGptConfig::new("/path/to/chatgpt-auth.json")
 }));
-let pending = login.start_login(None).await?; // or start_device_login
-println!("open {} {}", pending.auth_url, pending.user_code);
-let status = login.wait_login(&pending.login_id).await?;
-// CompatibleHarness::new(cfg).with_chatgpt(login.clone())
+let provider = CompatibleHarness::new(CompatibleConfig {
+    provider: CompatibleProvider {
+        id: "chatgpt".into(),
+        base_url: "https://chatgpt.com/backend-api/codex".into(),
+        ..Default::default() // set `models`
+    },
+    ..Default::default()
+})
+.with_chatgpt(login.clone());
+let pending = provider.start_login().await?;
+println!("open {}", pending.auth_url);
+let status = provider.wait_login(&pending.login_id).await?;
 # let _ = status;
 # Ok(())
 # }
 ```
 
 - **Sign-in.** One at a time. The browser flow needs localhost port 1455 or
-  1457; `start_device_login` returns a `user_code` to enter on any device
+  1457; `ChatGptLogin::start_device_login` returns a `user_code` to enter on any device
   instead. `cancel_login` stops either. Pass a saved account's id to accept
   only that account.
 - **Accounts.** The auth file (mode 0600) keeps every account that signed in;
@@ -525,8 +571,11 @@ fn with_tools(
 ```
 
 `ToolOutcome.images` (`ToolImage { mime, data }`, base64) reach MCP
-harnesses as image content after the text; the compatible provider
-replaces them with a note. A call may run as long as it needs: when it takes over 15 s and the
+harnesses as image content after the text; the compatible provider sends
+them in a user message after the results. Set `ToolSpec.read_only` on tools
+that change nothing: Claude Code and Codex then run their calls in parallel
+(MCP's `readOnlyHint`), so `ToolHost::call` must cope with overlapping calls.
+A call may run as long as it needs: when it takes over 15 s and the
 client accepts `text/event-stream`, the server switches the response to an
 event stream with a keepalive every 15 s (`notifications/progress` when the
 client sent a progress token), then sends the result. A client that hangs up
@@ -632,8 +681,7 @@ fn attach(
   stopped after two minutes (the model can ask for up to ten) or when the turn is cancelled.
 - **Search** has ripgrep built in, so `rg` need not be installed.
 - **Images.** Read returns images and (feature `pdf`) PDF pages as
-  `ToolOutcome.images`. The compatible provider cannot pass them on, so there
-  the model gets only a PDF's text; over MCP it sees both.
+  `ToolOutcome.images`.
 
 To serve them next to your own tools, put them in your `ToolHost`: add
 `tools(allowed)` to your list, and pass calls for `coding_tools::TOOLS` on.
@@ -690,8 +738,8 @@ fn ask_the_user(
 The asker should return promptly when the turn is cancelled
 (`Err(PermissionAbandoned)` is fine). A denial's `reason` goes back to the
 model. `remember: true` on an allow asks the harness not to ask again
-(Codex: for the session; ACP: the agent's allow-always option; Claude ignores
-it). `saddler::permission::summary(tool, input)` renders the same
+(Codex: for the session, except MCP tools; ACP: the agent's allow-always
+option; Claude ignores it). `saddler::permission::summary(tool, input)` renders the same
 one-line summary for transcripts.
 
 ### Steering
@@ -724,9 +772,16 @@ async fn steer(tx: &mpsc::Sender<Steer>, text: &str) -> bool {
 recorded as a user message (`AgentEvent::User`). `None` is an orchestrator
 steer, prefixed with "Steer (follow this; ...)" or the text given to
 `Steer::with_prefix`. Claude delivers after the
-next tool result, Codex through `turn/steer`, compatible between rounds;
+next tool result, Codex through `turn/steer`, OpenCode and Antigravity as a
+second prompt in the running turn, Grok through its `_x.ai/interject`,
+compatible between rounds. An ACP agent that refuses gets the steer when its
+running prompt ends, inside the same `run_turn`;
 Cursor (`LiveOrRestart`) may cancel and continue in a new run inside the same
 `run_turn`.
+
+`Steer::with_images(images)` adds pictures, marked in the text like those of a
+turn (see [Images](#images)). Every provider that steers takes them; Cursor
+always continues in a new run for those.
 
 ### Cancel
 
@@ -1040,7 +1095,7 @@ What each `AgentEvent` means for a UI, and what the `Recorder` keeps:
 | `Usage` | The latest context footprint, for a context meter. | no |
 | `Notice` | Status text (API retry, ...). | no |
 | `Compact` | Context compaction `started` / `done`. | `compact` block (done only) |
-| `User` | A delivered plain steer. | user message |
+| `User` | A delivered plain steer; `images` come without their bytes. | user message |
 | `Fallback` | The model handed off and/or earlier frames (by `uuid`) are void. | retraction + `fallback` block |
 | `PlanProposal` | A plan from Cursor's `createPlan`, for an approval UI. | no |
 | `TurnEnd` | A result frame. `duration_ms > 0` marks the real end; a restart steer can produce more than one. | completes the message with usage |
@@ -1251,6 +1306,24 @@ To resume a session on another host, copy what
 `ClaudeProvider::session_files(handle)` or `CodexProvider::session_files(handle)`
 returns: the root and the files below it. These need no feature.
 
+### Running agents in your own sandbox
+
+What each CLI needs besides its own binary, `cwd`, a temp dir, network and the
+app's MCP server on `127.0.0.1`:
+
+| Agent | Programs | Folders it writes |
+|---|---|---|
+| Claude Code | on macOS `/usr/bin/security` (its login) | `~/.claude`, `~/.claude.json`, or `$CLAUDE_CONFIG_DIR` |
+| Codex | `codex-code-mode-host`, next to the real `codex` binary (not the symlink) | `CodexConfig::home` |
+| Cursor | the bridge's `node`, inside the bridge dir | `~/.cursor`, `CursorConfig::logs_dir` |
+| OpenCode | `git` must start; a `git` that exits with an error is fine | `opencode` below `~/.local/share`, `~/.local/state`, `~/.cache` and `~/.config` (or their `XDG_*` dirs) |
+| Antigravity | `/bin/sh`, which runs its hooks: without it nothing is refused | `<cache_dir>/acp-home/antigravity` |
+| Grok | none known | `~/.grok` |
+
+Codex's own sandbox does not start inside another: set
+`CodexConfig::external_sandbox`. For logins that should stay outside, see
+[Remote auth](#remote-auth).
+
 ## Feature flags
 
 | Crate | Feature | Default | Enables |
@@ -1294,6 +1367,17 @@ allowed `add` tool and an unlisted `secret` tool, recorded into a
 `MemoryStore`. It checks that the host saw only `add` with the requested
 arguments, that the step is named `mcp__app__add` with those arguments, and
 that the transcript pairs the tool_use with its result.
+
+The `*live_steer` smokes send a picture into a running turn (part of the host
+tool one on Claude, Codex and Cursor) and expect the answer to name its color.
+
+The agent harnesses also have a `*refuses_writes` smoke (part of the host tool
+one on Claude and Cursor): the agent is asked to write a file under `Deny`,
+`read_only` and `Bypass`; only the last may leave one, and all three must
+still answer. The weekly Drift workflow runs these against the newest
+releases of the agents it has keys for. Run it before a release too
+(`gh workflow run drift.yml`), and Antigravity's by hand: it only signs in
+through the system keychain.
 
 The README's Rust snippets compile as doctests of `saddler`
 (`cargo test --doc --workspace --all-features`).

@@ -125,7 +125,7 @@ impl Server {
         };
         let ring = Arc::new(LineRing::new(80));
         let drain = Arc::clone(&ring);
-        tokio::spawn(async move {
+        let drained = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             let mut partial: Vec<u8> = Vec::new();
             loop {
@@ -163,7 +163,10 @@ impl Server {
             .handshake(&ctx.with_timeout(START_BUDGET), &cfg.client)
             .await {
             srv.close().await;
-            return Err(e);
+            // The reader may still hold the lines that say why it exited.
+            let _ = tokio::time::timeout(proc::KILL_GRACE, drained).await;
+            let tail = srv.stderr_tail();
+            return Err(if tail.is_empty() { e } else { format!("{e}\n{tail}") });
         }
         Ok(srv)
     }
@@ -1028,7 +1031,7 @@ sleep 30
     async fn handshake_failure_reports_and_kills() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("codex");
-        crate::codex::proc::write_test_script(&bin, "#!/bin/sh\nexit 1\n");
+        crate::codex::proc::write_test_script(&bin, "#!/bin/sh\necho 'unknown configuration field' >&2\nexit 1\n");
         let cfg = ServerConfig {
             bin: bin.to_string_lossy().into_owned(),
             home: dir.path().join("home"),
@@ -1037,10 +1040,11 @@ sleep 30
         let err = Server::start(&cfg, &Ctx::default()).await.err().unwrap();
         // The child can exit before the request is written (Linux: broken pipe) or after.
         assert!(
-            err == "codex initialize: codex rpc -32001: EOF"
+            err.starts_with("codex initialize: codex rpc -32001: EOF")
                 || err.starts_with("codex initialize: write: Broken pipe"),
             "{err}"
         );
+        assert!(err.ends_with("\nunknown configuration field"), "{err}");
         let missing = ServerConfig {
             bin: dir.path().join("nope").to_string_lossy().into_owned(),
             home: dir.path().join("home"),

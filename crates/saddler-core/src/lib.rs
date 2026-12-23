@@ -101,9 +101,9 @@ pub use id::{MessageId, SessionId};
 pub use message::{ContentBlock, Message, Role, StreamStatus, ToolCall};
 pub use permission::{PermissionDecision, PermissionMode, PermissionRequest};
 pub use provider::{
-    Availability, Flags, HistoryMode, McpTransports, PermissionRoute, Problem, Provider,
-    ProviderCaps, ProviderStatus, ReadOnlySupport, SHORT_CALL_HOLD, SteerSupport, ToolDisplay,
-    ToolTransport,
+    Availability, Flags, HistoryMode, InstallPhase, InstallProgress, McpTransports, PendingLogin,
+    PermissionRoute, Problem, Provider, ProviderCaps, ProviderStatus, ReadOnlySupport,
+    SHORT_CALL_HOLD, SteerSupport, ToolDisplay, ToolTransport,
 };
 pub use turn::{
     EventSink, HistorySource, HostMcp, McpAttach, OutputSchema, PermissionAbandoned,

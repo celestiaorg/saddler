@@ -11,7 +11,7 @@ use saddler_core::message::{
     BLOCK_IMAGE, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ImagePayload,
     blank_input, late_tool_inputs,
 };
-use saddler_core::{Message, Role, StreamStatus, TurnRequest, UserImage};
+use saddler_core::{Message, Role, StreamStatus, ToolImage, TurnRequest, UserImage};
 
 use super::types::{
     InputContent, InputItem, assistant_text, function_call_item, function_output_item, user_text,
@@ -137,10 +137,7 @@ pub fn harness_history(
         out.extend(items_from_message(m, &mut call_ids, &late, data_root));
     }
     answer_open_calls(&mut out);
-    out.push(current_user_item(
-        &req.with_turn_context(&req.prompt),
-        &req.images,
-    ));
+    out.push(user_item(&req.with_turn_context(&req.prompt), &req.images));
     cap_history(out)
 }
 
@@ -169,6 +166,34 @@ fn image_item(mime: &str, data: &str) -> InputContent {
     }
 }
 
+/// Opens the user message that carries tool images: neither API takes them in
+/// the tool output everywhere.
+const TOOL_IMAGES: &str = "Images returned by the tool calls above, in order:";
+
+/// Tells the model, which would otherwise answer as if it saw them.
+const IMAGES_DROPPED: &str = "<images from the tool calls above cannot be shown here>";
+
+/// The user message after a round of tool outputs; `None` without images.
+pub fn tool_images_item<'a>(images: impl IntoIterator<Item = &'a ToolImage>) -> Option<InputItem> {
+    let mut item = user_text(TOOL_IMAGES);
+    item.content
+        .extend(images.into_iter().map(|i| image_item(&i.mime, &i.data)));
+    (item.content.len() > 1).then_some(item)
+}
+
+/// Replaces tool images with a note, for a model that takes none. Whether
+/// there were any.
+pub fn drop_tool_images(input: &mut [InputItem]) -> bool {
+    let mut dropped = false;
+    for item in input {
+        if item.content.len() > 1 && item.content[0].text == TOOL_IMAGES {
+            *item = user_text(IMAGES_DROPPED);
+            dropped = true;
+        }
+    }
+    dropped
+}
+
 fn items_from_message(
     m: &Message,
     call_ids: &mut HashMap<String, String>,
@@ -177,6 +202,7 @@ fn items_from_message(
 ) -> Vec<InputItem> {
     let mut out = Vec::new();
     let mut text = String::new();
+    let mut tool_images = Vec::new();
     let assistant = m.role == Role::Assistant;
     let flush = |text: &mut String, out: &mut Vec<InputItem>| {
         if text.is_empty() {
@@ -240,11 +266,13 @@ fn items_from_message(
                     _ => p.tool_use_id.clone(),
                 };
                 out.push(function_output_item(&call_id, &p.result));
+                tool_images.extend(p.images);
             }
             _ => {}
         }
     }
     flush(&mut text, &mut out);
+    out.extend(tool_images_item(&tool_images));
     out
 }
 
@@ -271,7 +299,8 @@ pub fn user_image_from_stored(p: &ImagePayload, data_root: Option<&Path>) -> Opt
     })
 }
 
-fn current_user_item(prompt: &str, images: &[UserImage]) -> InputItem {
+/// A user message: the text, then the images.
+pub fn user_item(prompt: &str, images: &[UserImage]) -> InputItem {
     let mut item = InputItem {
         role: "user".into(),
         ..Default::default()
@@ -300,17 +329,28 @@ fn encoded_len(items: &[InputItem]) -> Option<usize> {
     serde_json::to_string(items).ok().map(|s| s.len())
 }
 
-/// Drops the oldest history groups until the encoded input fits
-/// [`MAX_HISTORY_BYTES`]; the current user item always stays.
+/// Until the encoded input fits [`MAX_HISTORY_BYTES`], replaces tool images
+/// with a note, then drops history groups, both oldest first; the current user
+/// item always stays.
 pub fn cap_history(input: Vec<InputItem>) -> Vec<InputItem> {
-    match encoded_len(&input) {
-        Some(n) if n > MAX_HISTORY_BYTES => {}
+    let mut len = match encoded_len(&input) {
+        Some(n) if n > MAX_HISTORY_BYTES => n,
         _ => return input,
-    }
+    };
     if input.len() <= 1 {
         return input;
     }
     let mut head = input;
+    for i in 0..head.len() - 1 {
+        let item = &mut head[i..=i];
+        let before = encoded_len(item).unwrap_or_default();
+        if drop_tool_images(item) {
+            len = len - before + encoded_len(item).unwrap_or_default();
+            if len <= MAX_HISTORY_BYTES {
+                return head;
+            }
+        }
+    }
     let Some(keep) = head.pop() else {
         return head;
     };

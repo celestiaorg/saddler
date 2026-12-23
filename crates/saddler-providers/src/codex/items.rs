@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
 use saddler_core::{AgentEvent, ToolResultEvent, ToolStep};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -36,6 +37,8 @@ pub struct TurnState {
     pub open_tools: HashMap<String, String>,
     /// Item id → MCP arguments (start may be the only copy).
     pub mcp_args: HashMap<String, String>,
+    /// The context size when the open compaction started.
+    pub compact_from: i64,
 }
 
 /// A JSON object with each member's raw text, so arguments and results
@@ -147,7 +150,24 @@ pub fn item_started(
                 ..Default::default()
             }))
         }
+        "contextCompaction" => {
+            st.compact_from = st.usage_last.total_tokens;
+            Some(compact(COMPACT_STARTED, id, st.compact_from))
+        }
         _ => None,
+    }
+}
+
+/// Codex also sends the deprecated `thread/compacted`, which is ignored: the
+/// item reports the same compaction.
+fn compact(status: &str, id: String, pre_tokens: i64) -> AgentEvent {
+    AgentEvent::Compact {
+        status: status.into(),
+        trigger: "auto".into(),
+        summary: String::new(),
+        pre_tokens,
+        uuid: id,
+        parent: String::new(),
     }
 }
 
@@ -264,6 +284,7 @@ pub fn item_completed(params: &str, st: &mut TurnState) -> Option<AgentEvent> {
                 ..Default::default()
             }))
         }
+        "contextCompaction" => Some(compact(COMPACT_DONE, id, st.compact_from)),
         _ => None,
     }
 }
@@ -491,6 +512,20 @@ mod tests {
 
     fn started(params: &str, st: &mut TurnState) -> Option<AgentEvent> {
         item_started(params, st, &FileItems::default())
+    }
+
+    /// Codex 0.178's frames: the usage frame between them counts the
+    /// compaction request.
+    #[test]
+    fn compaction() {
+        let mut st = TurnState::default();
+        st.usage_last.total_tokens = 14_228;
+        let item = r#"{"item":{"type":"contextCompaction","id":"c1"}}"#;
+        let start = started(item, &mut st);
+        assert_eq!(start, Some(compact(COMPACT_STARTED, "c1".into(), 14_228)));
+        st.usage_last.total_tokens = 17_058;
+        let done = item_completed(item, &mut st);
+        assert_eq!(done, Some(compact(COMPACT_DONE, "c1".into(), 14_228)));
     }
 
     #[test]

@@ -164,6 +164,8 @@ pub struct ToolResultEvent {
     pub parent: String,
     /// The provider frame id, used for fallback retraction.
     pub uuid: String,
+    /// The output's images, from the compatible provider only.
+    pub images: Vec<crate::ToolImage>,
 }
 
 /// One normalized event of a running turn, delivered to
@@ -288,6 +290,10 @@ pub enum AgentEvent {
         /// provider run started (cancel and follow up), so tool ids may
         /// repeat.
         live_steer: bool,
+        /// [`crate::Steer::images`] without their bytes; stored as `image`
+        /// blocks.
+        #[serde(default)]
+        images: Vec<crate::UserImage>,
     },
     /// Model handoff, and/or provider frames to retract (Claude). Drop the
     /// rows whose `uuid` is listed and show the switch.

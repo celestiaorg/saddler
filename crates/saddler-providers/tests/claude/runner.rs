@@ -242,7 +242,15 @@ cat >/dev/null
     let r = req("go", dir.path());
     let task = tokio::spawn(async move { p.run_turn(r, cx).await });
     let tx = turn.steer.clone().unwrap();
-    let (plain, plain_ack) = Steer::new("check the tests", Some("Check the tests".into()));
+    let image = UserImage {
+        id: "i1".into(),
+        name: "a.png".into(),
+        mime: "image/png".into(),
+        data: "AQID".into(),
+        path: "w/a.png".into(),
+    };
+    let (plain, plain_ack) = Steer::new("check ⟦attachment:i1⟧", Some(String::new()));
+    let plain = plain.with_images(vec![image.clone()]);
     tx.send(plain).await.unwrap();
     let (orchestrator, conductor_ack) = Steer::new("tighten scope", None);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -265,7 +273,7 @@ cat >/dev/null
     let lines = std::fs::read_to_string(&out).unwrap();
     let want = [
         user_message_line("go", &[]),
-        user_message_line("check the tests", &[]),
+        user_message_line("check ⟦attachment:i1⟧", &[image]),
         user_message_line(
             "Steer (follow this; it supersedes earlier plan guidance):\ntighten scope",
             &[],
@@ -309,7 +317,8 @@ cat >/dev/null
         AgentEvent::User {
             text: "wire text".into(),
             display: "Shown".into(),
-            live_steer: true
+            live_steer: true,
+            images: Vec::new(),
         }
     );
 }

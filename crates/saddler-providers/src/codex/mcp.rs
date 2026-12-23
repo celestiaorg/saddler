@@ -10,6 +10,8 @@ pub struct McpServer {
     pub name: String,
     /// Streamable HTTP URL.
     pub url: String,
+    /// Ask before every call instead of approving it.
+    pub ask: bool,
     /// Fail the turn when the server cannot start.
     pub required: bool,
     /// Stdio servers (Playwright, custom).
@@ -65,9 +67,10 @@ pub fn config_overrides(servers: &[McpServer]) -> Vec<String> {
             // A host tool may wait on a human; the default is 5 minutes.
             out.push(format!("{prefix}.tool_timeout_sec={TOOL_TIMEOUT_SECS}"));
         }
-        // Auto-approve MCP tools so automation does not stall on
-        // elicitations (still answered as a failsafe).
-        out.push(format!(r#"{prefix}.default_tools_approval_mode="approve""#));
+        let approval = if s.ask { "prompt" } else { "approve" };
+        out.push(format!(
+            r#"{prefix}.default_tools_approval_mode="{approval}""#
+        ));
         if !s.url.is_empty() {
             out.push(format!(r#"{prefix}.url="{}""#, escape_toml_string(&s.url)));
         }
@@ -105,7 +108,6 @@ pub fn config_overrides(servers: &[McpServer]) -> Vec<String> {
             r#"sandbox_mode="workspace-write""#,
             // Readable reasoning summaries stream as thinking blocks.
             r#"model_reasoning_summary="auto""#,
-            "model_supports_reasoning_summaries=true",
         ]
         .map(String::from),
     );
@@ -168,7 +170,6 @@ mod tests {
             r#"mcp_servers.app.default_tools_approval_mode="approve""#,
             r#"approval_policy="never""#,
             r#"model_reasoning_summary="auto""#,
-            "model_supports_reasoning_summaries=true",
         ] {
             assert!(joined.contains(want), "missing {want}\n{joined}");
         }

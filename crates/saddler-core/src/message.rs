@@ -247,6 +247,14 @@ pub struct ToolResultPayload {
     /// omitted.
     #[serde(skip_serializing_if = "String::is_empty", with = "crate::json::raw")]
     pub input: String,
+    /// The output's images, which the compatible provider replays.
+    // simplify: base64 in the row; move the bytes under the image root if
+    // transcripts get too large to load.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub images: Vec<crate::ToolImage>,
 }
 
 /// An `image` block for a user-pasted chat attachment. The bytes live on
@@ -397,7 +405,7 @@ impl ContentBlock {
                 result: result.to_owned(),
                 is_error,
                 truncated,
-                input: String::new(),
+                ..Default::default()
             },
         )
     }

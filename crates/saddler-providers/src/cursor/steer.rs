@@ -1,7 +1,8 @@
 //! Steers waiting for delivery.
 //!
 //! Cursor joins every waiting steer into one message: one SteerRun, or one
-//! CancelRun plus one follow-up Send. `seq`/`acked` let the main loop fold a
+//! CancelRun plus one follow-up Send. SteerRun takes text only, so a batch
+//! with images always follows up. `seq`/`acked` let the main loop fold a
 //! batch into a follow-up prompt while the listener is mid-wait; without the
 //! ack the listener's CancelRun would hit the new run. `reserved` is a batch
 //! owned by an in-flight SteerRun, so a take cannot fold or ack it twice.
@@ -9,7 +10,7 @@
 
 use parking_lot::Mutex;
 use saddler_core::turn::follow_up_text;
-use saddler_core::{AgentEvent, Steer};
+use saddler_core::{AgentEvent, Steer, UserImage};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +35,7 @@ pub(crate) struct SteerBuf {
 pub(crate) struct Reserved {
     pub joined: String,
     pub users: Vec<AgentEvent>,
+    pub images: bool,
 }
 
 impl SteerBuf {
@@ -71,7 +73,12 @@ impl SteerBuf {
         g.reserved = std::mem::take(&mut g.msgs);
         let joined = follow_up_text(&g.reserved);
         let users = follow_up_users(&g.reserved, &joined, true);
-        Some(Reserved { joined, users })
+        let images = g.reserved.iter().any(|s| !s.images.is_empty());
+        Some(Reserved {
+            joined,
+            users,
+            images,
+        })
     }
 
     /// The reserved batch was delivered: ack it.
@@ -173,12 +180,24 @@ pub(crate) fn follow_up_users(steers: &[Steer], joined: &str, live: bool) -> Vec
         text: joined.to_owned(),
         display: String::new(),
         live_steer: live,
+        images: steer_images(steers)
+            .into_iter()
+            .map(|i| UserImage {
+                data: String::new(),
+                ..i
+            })
+            .collect(),
     }]
+}
+
+/// Every steer's images.
+pub(crate) fn steer_images(steers: &[Steer]) -> Vec<UserImage> {
+    steers.iter().flat_map(|s| s.images.clone()).collect()
 }
 
 /// A steer with nothing to say.
 pub(crate) fn blank(s: &Steer) -> bool {
-    s.prompt.trim().is_empty() && s.display.as_deref().is_none_or(|d| d.trim().is_empty())
+    s.stdin_text().is_empty()
 }
 
 #[cfg(test)]
@@ -291,7 +310,8 @@ mod tests {
             [AgentEvent::User {
                 text: "WIRE".into(),
                 display: "Fix findings".into(),
-                live_steer: true
+                live_steer: true,
+                images: Vec::new(),
             }]
         );
         let prefixed = follow_up_users(&[steer("steer now")], "joined", false);
@@ -300,7 +320,8 @@ mod tests {
             [AgentEvent::User {
                 text: "joined".into(),
                 display: String::new(),
-                live_steer: false
+                live_steer: false,
+                images: Vec::new(),
             }]
         );
     }

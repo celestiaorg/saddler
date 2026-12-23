@@ -289,7 +289,7 @@ fn wire_prompts_match_go() {
             s(&row["wire"]),
             "{row}"
         );
-        let ids: Vec<String> = crate::cursor::runner::cursor_images(&req)
+        let ids: Vec<String> = crate::cursor::runner::cursor_images(&req.prompt, &req.images)
             .into_iter()
             .map(|i| format!("{}|{}", i.data, i.mime_type))
             .collect();
@@ -412,6 +412,7 @@ fn dump_event(e: &saddler_core::AgentEvent) -> Option<Value> {
             text,
             display,
             live_steer,
+            ..
         } => {
             m["text"] = text.as_str().into();
             m["display"] = display.as_str().into();

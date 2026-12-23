@@ -32,6 +32,11 @@ pub enum ClientError {
     /// transport error).
     #[error("{0}")]
     Failed(String),
+    /// The endpoint refused the request itself (an HTTP error other than bad
+    /// credentials, rate limits and gateway failures); the message holds the
+    /// status and body.
+    #[error("{0}")]
+    Refused(String),
     /// The endpoint refused the credentials (HTTP 401 or 403); the message
     /// holds the status and body.
     #[error("{0}")]
@@ -46,7 +51,7 @@ impl From<ClientError> for ProviderError {
     fn from(e: ClientError) -> Self {
         match e {
             ClientError::Canceled => Self::canceled(),
-            ClientError::Failed(msg) => Self::failed(msg),
+            ClientError::Failed(msg) | ClientError::Refused(msg) => Self::failed(msg),
             ClientError::Unauthorized(msg) => Self::new(ErrorKind::Auth, msg),
             ClientError::Transient(msg) => Self::new(ErrorKind::Transient, msg),
         }
@@ -76,7 +81,8 @@ fn authorize_error(e: ProviderError) -> ClientError {
 fn status_error(status: reqwest::StatusCode, msg: String) -> ClientError {
     match status.as_u16() {
         401 | 403 => ClientError::Unauthorized(msg),
-        _ => ClientError::Failed(msg),
+        429 | 502..=504 => ClientError::Failed(msg),
+        _ => ClientError::Refused(msg),
     }
 }
 
@@ -109,6 +115,14 @@ pub trait Authorize: Send + Sync {
     /// turn's requests must share something, like the account. `None` (the
     /// default) keeps using this one.
     fn for_turn(&self) -> Option<Arc<dyn Authorize>> {
+        None
+    }
+
+    /// The login behind [`saddler_core::Provider::start_login`] on a
+    /// [`super::CompatibleHarness`]. `None` (the default): the app signs in
+    /// itself.
+    #[cfg(feature = "chatgpt")]
+    fn login(&self) -> Option<&crate::chatgpt::ChatGptLogin> {
         None
     }
 }

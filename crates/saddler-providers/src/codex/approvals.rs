@@ -5,9 +5,12 @@
 //! (`item/commandExecution/requestApproval`,
 //! `item/fileChange/requestApproval`, `item/permissions/requestApproval`,
 //! legacy `execCommandApproval` / `applyPatchApproval`). They become the
-//! same permission cards as Claude's prompt tool. MCP elicitations always
-//! auto-accept so the app's own tools never double-prompt. `Deny` declines
+//! same permission cards as Claude's prompt tool. `Deny` declines
 //! without asking, and so does `Ask` with nobody to ask.
+//!
+//! MCP elicitations, which are also how Codex asks before an MCP tool runs,
+//! are accepted for the app's own server; the other servers' go to the human
+//! ([`elicitation`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -88,17 +91,94 @@ pub async fn handle(
         return approval_response(method, &PermissionDecision::default(), params);
     };
     let input = enrich_params(method, params, file_items);
-    let ask = asker.ask(PermissionRequest {
+    let req = PermissionRequest {
         tool: tool.into(),
         summary: summary(tool, &input),
         input,
         ..Default::default()
-    });
-    let decision = tokio::select! {
-        d = ask => d.unwrap_or_default(),
-        _ = cancel.cancelled() => PermissionDecision::default(),
     };
-    approval_response(method, &decision, params)
+    approval_response(method, &ask(asker, req, cancel).await, params)
+}
+
+async fn ask(
+    asker: &Arc<dyn PermissionAsker>,
+    req: PermissionRequest,
+    cancel: &CancellationToken,
+) -> PermissionDecision {
+    tokio::select! {
+        d = asker.ask(req) => d.unwrap_or_default(),
+        _ = cancel.cancelled() => PermissionDecision::default(),
+    }
+}
+
+/// What a turn allows of its MCP servers.
+#[derive(Debug, Clone, Default)]
+pub struct McpRules {
+    /// The app's own server, always accepted.
+    pub host: String,
+    /// [`saddler_core::TurnRequest::allowed_tools`].
+    pub allowed: Vec<String>,
+    /// [`saddler_core::TurnRequest::permission_mode`].
+    pub mode: PermissionMode,
+}
+
+/// Whether the allowlist grants every tool of `server` (`mcp__<server>` or
+/// `mcp__<server>__*`).
+pub fn allows_server(allowed: &[String], server: &str) -> bool {
+    allowed.iter().any(|a| {
+        a.strip_prefix("mcp__")
+            .and_then(|a| a.strip_prefix(server))
+            .is_some_and(|rest| matches!(rest, "" | "__*"))
+    })
+}
+
+/// Answers `mcpServer/elicitation/request`: a question of a server's own, or
+/// Codex asking before it calls the tool named in `_meta`. Codex takes no
+/// "remember" for either.
+pub async fn elicitation(
+    params: &str,
+    rules: &McpRules,
+    asker: Option<&Arc<dyn PermissionAsker>>,
+    cancel: &CancellationToken,
+) -> Value {
+    let p: Value = serde_json::from_str(params).unwrap_or_default();
+    let server = p["serverName"].as_str().unwrap_or_default();
+    let meta = &p["_meta"];
+    let tool = meta["tool_name"]
+        .as_str()
+        .filter(|_| meta["codex_approval_kind"] == "mcp_tool_call");
+    let name = match tool {
+        Some(tool) => format!("mcp__{server}__{tool}"),
+        None => format!("mcp__{server}"),
+    };
+    let listed = tool.is_some()
+        && (rules.allowed.contains(&name) || allows_server(&rules.allowed, server));
+    let host = !server.is_empty() && server == rules.host;
+    let allow = if host || listed || rules.mode == PermissionMode::Bypass {
+        true
+    } else if let Some(asker) = asker.filter(|_| rules.mode == PermissionMode::Ask) {
+        let input = match tool {
+            Some(_) => meta["tool_params"].to_string(),
+            None => p.to_string(),
+        };
+        let message = p["message"].as_str().unwrap_or_default();
+        let req = PermissionRequest {
+            summary: match tool {
+                Some(_) => summary(&name, &input),
+                None => message.to_owned(),
+            },
+            tool: name,
+            input,
+            ..Default::default()
+        };
+        ask(asker, req, cancel).await.allow
+    } else {
+        false
+    };
+    match allow {
+        true => json!({"action": "accept", "content": {}}),
+        false => json!({"action": "decline"}),
+    }
 }
 
 /// Copies the matching `fileChange` item's changes (kind, path, diff,
@@ -261,21 +341,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn elicitation_auto_accepts_and_deny_mode_declines() {
+    async fn elicitations_follow_the_mode() {
+        let params = |server: &str, meta: Value| {
+            json!({"serverName": server, "message": "Sure?", "_meta": meta}).to_string()
+        };
+        let call = json!({"codex_approval_kind": "mcp_tool_call", "tool_name": "send", "tool_params": {"to": "ann"}});
+        let rules = |mode, allowed: &[&str]| McpRules {
+            host: "app".into(),
+            allowed: allowed.iter().map(|a| (*a).to_owned()).collect(),
+            mode,
+        };
+        use PermissionMode::{Ask, Bypass, Deny};
+        for (server, rules, human, want, asks) in [
+            ("app", rules(Deny, &[]), true, "accept", false),
+            ("mail", rules(Deny, &[]), true, "decline", false),
+            ("mail", rules(Bypass, &[]), true, "accept", false),
+            ("mail", rules(Ask, &[]), true, "accept", true),
+            ("mail", rules(Ask, &[]), false, "decline", true),
+            ("mail", rules(Ask, &["mcp__mail__send"]), false, "accept", false),
+            ("mail", rules(Ask, &["mcp__mail__*"]), false, "accept", false),
+            ("mail", rules(Ask, &["mcp__mailer"]), false, "decline", true),
+            ("", McpRules { mode: Deny, ..Default::default() }, true, "decline", false),
+        ] {
+            let rec = recorder(human, false);
+            let asker: Arc<dyn PermissionAsker> = rec.clone();
+            let cancel = CancellationToken::new();
+            let got = elicitation(&params(server, call.clone()), &rules, Some(&asker), &cancel).await;
+            assert_eq!(got["action"], want, "{server} {rules:?}");
+            let asked = rec.asked.lock().clone();
+            assert_eq!(asked.len(), usize::from(asks), "{server} {rules:?}");
+            if let Some(a) = asked.first() {
+                assert_eq!((a.tool.as_str(), a.input.as_str()), ("mcp__mail__send", r#"{"to":"ann"}"#));
+            }
+            if asks {
+                let got = elicitation(&params(server, call.clone()), &rules, None, &cancel).await;
+                assert_eq!(got["action"], "decline", "nobody to ask");
+            }
+        }
+        let rec = recorder(true, false);
+        let asker: Arc<dyn PermissionAsker> = rec.clone();
+        let question = params("mail", Value::Null);
+        let listed = rules(Ask, &["mcp__mail"]);
+        elicitation(&question, &listed, Some(&asker), &CancellationToken::new()).await;
+        let asked = rec.asked.lock()[0].clone();
+        assert_eq!((asked.tool.as_str(), asked.summary.as_str()), ("mcp__mail", "Sure?"));
+    }
+
+    #[tokio::test]
+    async fn deny_mode_declines() {
         let rec = recorder(true, false);
         let asker: Arc<dyn PermissionAsker> = rec.clone();
         let items = FileItems::default();
         let cancel = CancellationToken::new();
-        let got = handle(
-            "mcpServer/elicitation/request",
-            "",
-            PermissionMode::Ask,
-            Some(&asker),
-            &cancel,
-            &items,
-        )
-        .await;
-        assert_eq!(got["action"], "accept");
         let deny = PermissionMode::Deny;
         let got = handle(
             "item/fileChange/requestApproval",
@@ -287,20 +404,7 @@ mod tests {
         )
         .await;
         assert_eq!(got["decision"], "decline");
-        let got = handle(
-            "mcpServer/elicitation/request",
-            "",
-            deny,
-            Some(&asker),
-            &cancel,
-            &items,
-        )
-        .await;
-        assert_eq!(got["action"], "accept");
-        assert!(
-            rec.asked.lock().is_empty(),
-            "no prompt in Deny or for elicitations"
-        );
+        assert!(rec.asked.lock().is_empty(), "no prompt in Deny");
         let got = handle(
             "item/commandExecution/requestApproval",
             "{}",

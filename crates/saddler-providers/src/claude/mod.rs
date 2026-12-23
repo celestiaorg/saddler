@@ -75,14 +75,18 @@ pub struct ClaudeConfig {
     /// Where each running turn records its pid, so the next launch can kill
     /// what a crashed host app left running; empty = untracked.
     pub turn_pid_dir: PathBuf,
-    /// Claude Code's `projects` dir, holding each session's `<id>.jsonl`.
+    /// Claude Code's `projects` dir, holding each session's `<id>.jsonl`;
+    /// empty = `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
     /// Claude prunes old transcripts (`cleanupPeriodDays`), so a handle
     /// whose file is gone cannot `--resume`: such a turn starts fresh with
     /// [`TurnRequest::resume_fallback_prompt`]. `--resume` only looks in the
     /// project of the turn's `cwd`, so a session begun in another directory
-    /// is moved there first. Empty = unchecked: `--resume` of a pruned
-    /// session, or of one begun in another directory, fails the turn.
+    /// is moved there first.
     pub projects_dir: PathBuf,
+    /// Neither checks nor moves transcripts, for a `bin` that keeps them where
+    /// the app cannot see them (a container, another host): `--resume` of a
+    /// pruned session, or of one begun in another directory, fails the turn.
+    pub unchecked_resume: bool,
     /// Send [`TurnRequest::system_prompt`] as `--system-prompt`, replacing
     /// Claude Code's own coding-agent prompt, for apps that are not coding
     /// tools. Off: it is appended to Claude Code's prompt.
@@ -93,8 +97,36 @@ pub struct ClaudeConfig {
 }
 
 impl ClaudeConfig {
+    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    fn config_dir(&self) -> PathBuf {
+        self.var("CLAUDE_CONFIG_DIR").map_or_else(
+            || {
+                let home = self.var("HOME").map(PathBuf::from);
+                let home = home.or_else(std::env::home_dir).unwrap_or_default();
+                home.join(".claude")
+            },
+            PathBuf::from,
+        )
+    }
+
+    fn transcripts_dir(&self) -> PathBuf {
+        if self.projects_dir.as_os_str().is_empty() {
+            self.config_dir().join("projects")
+        } else {
+            self.projects_dir.clone()
+        }
+    }
+
+    /// Where to check transcripts; empty for no checks.
+    fn checked_projects(&self) -> PathBuf {
+        if self.unchecked_resume {
+            PathBuf::new()
+        } else {
+            self.transcripts_dir()
+        }
+    }
+
     /// `key` as a spawned `claude` sees it; `None` when blank.
-    #[cfg(any(feature = "remote-auth", feature = "usage"))]
     fn var(&self, key: &str) -> Option<String> {
         let own = self.env.get(key).cloned();
         own.or_else(|| std::env::var(key).ok())
@@ -172,6 +204,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     structured_output: true,
     mcp_call_hold: None,
     read_only: ReadOnlySupport::Tools,
+    ..ProviderCaps::BASELINE
 };
 
 impl ClaudeProvider {
@@ -216,10 +249,9 @@ impl ClaudeProvider {
     /// session's files below it, `<project>/<id>.jsonl` and `<project>/<id>/`.
     /// Copy them to the same places under the other host's root; a turn moves
     /// the session to the project of its `cwd`. An empty or unknown handle has
-    /// no files. `None` when `projects_dir` is unset or `handle` is not a
-    /// session id.
+    /// no files. `None` when `handle` is not a session id.
     pub fn session_files(&self, handle: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
-        let root = self.cfg().projects_dir.clone();
+        let root = self.cfg().transcripts_dir();
         if root.as_os_str().is_empty() || !plain_id(handle) {
             return None;
         }
@@ -316,7 +348,7 @@ impl Provider for ClaudeProvider {
     /// A `resume_session` whose transcript is confirmed gone starts a fresh
     /// session with [`TurnRequest::resume_fallback_prompt`] on stdin (the
     /// CLI would refuse `--resume` with "No conversation found"). With
-    /// `projects_dir` unset, that refusal fails the turn instead. A
+    /// [`ClaudeConfig::unchecked_resume`], that refusal fails the turn instead. A
     /// transcript under another project moves to the project of `cwd`.
     async fn run_turn(
         &self,
@@ -325,8 +357,9 @@ impl Provider for ClaudeProvider {
     ) -> Result<TurnResult, ProviderError> {
         CAPS.check(&req, self.label())?;
         let cfg = self.cfg();
-        drop_missing_resume(&cfg.projects_dir, &mut req);
-        move_transcript(&cfg.projects_dir, &req.cwd, &req.resume_session);
+        let projects = cfg.checked_projects();
+        drop_missing_resume(&projects, &mut req);
+        move_transcript(&projects, &req.cwd, &req.resume_session);
         if req.permission_mode == PermissionMode::Ask
             && req
                 .host_mcp
@@ -351,7 +384,8 @@ impl Provider for ClaudeProvider {
     /// any project fits (the turn moves it to its `cwd`).
     fn resume_handle_fits(&self, handle: &str) -> bool {
         let h = handle.trim();
-        h.is_empty() || (!h.starts_with("agent-") && transcript_kept(&self.cfg().projects_dir, h))
+        h.is_empty()
+            || (!h.starts_with("agent-") && transcript_kept(&self.cfg().checked_projects(), h))
     }
 
     /// Claude defined most of the common vocabulary; only `Agent` (renamed
@@ -381,7 +415,7 @@ fn drop_missing_resume(projects_dir: &std::path::Path, req: &mut TurnRequest) {
 }
 
 /// Whether any project under `projects_dir` still holds `<id>.jsonl`. True
-/// when the dir is unset or unreadable: only a confirmed miss drops a handle.
+/// when the dir is empty or unreadable: only a confirmed miss drops a handle.
 fn transcript_kept(projects_dir: &std::path::Path, id: &str) -> bool {
     if projects_dir.as_os_str().is_empty() || id.contains(['/', '\\']) {
         return true;
@@ -542,7 +576,10 @@ mod tests {
 
     #[test]
     fn resume_handles() {
-        let p = ClaudeProvider::new(ClaudeConfig::default());
+        let p = ClaudeProvider::new(ClaudeConfig {
+            unchecked_resume: true,
+            ..Default::default()
+        });
         assert!(p.resume_handle_fits(""));
         assert!(p.resume_handle_fits("7f0c2c0e-uuid"));
         assert!(!p.resume_handle_fits("agent-123"));
@@ -633,8 +670,22 @@ mod tests {
         ] {
             assert_eq!(files(h), None, "{h}");
         }
-        let unset = ClaudeProvider::new(ClaudeConfig::default());
-        assert_eq!(unset.session_files("s1"), None);
+        let env = |key: &str, dir: &std::path::Path| ClaudeConfig {
+            env: [(key.to_owned(), dir.to_string_lossy().into_owned())].into(),
+            ..Default::default()
+        };
+        let configured = ClaudeProvider::new(env("CLAUDE_CONFIG_DIR", tmp.path()));
+        assert_eq!(configured.session_files("gone"), Some((root, vec![])));
+        assert!(configured.resume_handle_fits("s1") && !configured.resume_handle_fits("gone"));
+        let unchecked = ClaudeProvider::new(ClaudeConfig {
+            unchecked_resume: true,
+            ..env("CLAUDE_CONFIG_DIR", tmp.path())
+        });
+        assert!(unchecked.resume_handle_fits("gone"));
+        if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+            let home = env("HOME", tmp.path()).transcripts_dir();
+            assert_eq!(home, tmp.path().join(".claude/projects"));
+        }
     }
 
     #[test]

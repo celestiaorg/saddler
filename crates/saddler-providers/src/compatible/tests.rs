@@ -9,7 +9,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use saddler_core::{
     AgentEvent, Availability, ErrorKind, EventSink, Provider, Steer, SteerInbox, ToolCallMeta,
-    ToolHost, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
+    ToolHost, ToolImage, ToolOutcome, ToolSpec, TurnContext, TurnRequest,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -342,7 +342,12 @@ async fn plain_steer_decodes_display() {
     };
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let (steer, ack) = Steer::new(prompt.clone(), Some(display.into()));
-    tx.send(steer).await.unwrap();
+    let image = saddler_core::UserImage {
+        mime: "image/png".into(),
+        data: "AQID".into(),
+        ..Default::default()
+    };
+    tx.send(steer.with_images(vec![image])).await.unwrap();
     let (mut cx, events, _) = context(Some(FakeTools::answering(&["Read"], "x")));
     cx.steer = Some(SteerInbox(rx));
     p.run_turn(req, cx).await.unwrap();
@@ -360,6 +365,82 @@ async fn plain_steer_decodes_display() {
     let last = second["input"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["role"], "user");
     assert_eq!(last["content"][0]["text"], prompt);
+    assert_eq!(
+        last["content"][1]["image_url"],
+        "data:image/png;base64,AQID"
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_steer_records_its_images() {
+    let (base, _) = serve(|n, _| {
+        let call =
+            json!([{"type": "function_call", "call_id": "c", "name": "Read", "arguments": "{}"}]);
+        let body = if n == 0 {
+            call_body(call)
+        } else {
+            text_body("r", "ok")
+        };
+        (200, JSON, body)
+    })
+    .await;
+    let req = TurnRequest {
+        model: "gpt-5".into(),
+        prompt: "go".into(),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let image = saddler_core::UserImage {
+        id: "a".into(),
+        path: "w/a.png".into(),
+        data: "AQID".into(),
+        ..Default::default()
+    };
+    let (steer, _ack) = Steer::new("see ⟦attachment:a⟧", None);
+    tx.send(steer.with_images(vec![image.clone()]))
+        .await
+        .unwrap();
+    let (mut cx, events, _) = context(Some(FakeTools::answering(&["Read"], "x")));
+    cx.steer = Some(SteerInbox(rx));
+    harness(test_config(&base)).run_turn(req, cx).await.unwrap();
+    let images = events.lock().iter().find_map(|e| match e {
+        AgentEvent::User { images, .. } => Some(images.clone()),
+        _ => None,
+    });
+    let stored = saddler_core::UserImage {
+        data: String::new(),
+        ..image
+    };
+    assert_eq!(images, Some(vec![stored]));
+}
+
+/// The read-only call runs first, so its halt covers every other call.
+#[tokio::test]
+async fn read_only_halt_skips_the_other_calls() {
+    let body = call_body(json!([
+        {"type": "function_call", "call_id": "w", "name": "Write", "arguments": "{}"},
+        {"type": "function_call", "call_id": "q", "name": "ask_user", "arguments": "{}"},
+    ]));
+    let (base, seen) = serve(move |_, _| (200, JSON, body.clone())).await;
+    let mut tools = specs(&["Write", "ask_user"]);
+    tools[1].read_only = true;
+    let tools = FakeTools::new(tools, |name, _, _| {
+        Box::pin(async move {
+            ToolOutcome {
+                halt: name == "ask_user",
+                ..ok("done")
+            }
+        })
+    });
+    let req = TurnRequest {
+        model: "gpt-5".into(),
+        prompt: "go".into(),
+        ..Default::default()
+    };
+    let (cx, _, _) = context(Some(tools.clone()));
+    harness(test_config(&base)).run_turn(req, cx).await.unwrap();
+    assert_eq!(tools.called(), ["ask_user"]);
+    assert_eq!(seen.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -677,7 +758,9 @@ async fn parallel_tools_cap() {
     let max_seen = Arc::new(AtomicUsize::new(0));
     let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
     let release = CancellationToken::new();
-    let host: Arc<dyn ToolHost> = FakeTools::new(specs(&["Read"]), {
+    let mut lookup = specs(&["lookup"]);
+    lookup[0].read_only = true;
+    let host: Arc<dyn ToolHost> = FakeTools::new(lookup, {
         let (active, max_seen, release) = (active.clone(), max_seen.clone(), release.clone());
         move |_, _, meta| {
             let (active, max_seen, release, started_tx) = (
@@ -703,7 +786,7 @@ async fn parallel_tools_cap() {
     let calls: Vec<types::FunctionCall> = (0..N)
         .map(|i| types::FunctionCall {
             call_id: format!("c{i}"),
-            name: "Read".into(),
+            name: "lookup".into(),
             arguments: "{}".into(),
             ..Default::default()
         })
@@ -720,14 +803,14 @@ async fn parallel_tools_cap() {
         tokio::time::timeout(Duration::from_secs(2), started.recv())
             .await
             .unwrap_or_else(|_| {
-                panic!("started {i} parallel Reads, want {HARNESS_PARALLEL_LIMIT}")
+                panic!("started {i} parallel lookups, want {HARNESS_PARALLEL_LIMIT}")
             });
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(50), started.recv())
             .await
             .is_err(),
-        "a Read beyond the limit started before a slot freed"
+        "a lookup beyond the limit started before a slot freed"
     );
     assert_eq!(max_seen.load(Ordering::SeqCst), HARNESS_PARALLEL_LIMIT);
     assert_eq!(active.load(Ordering::SeqCst), HARNESS_PARALLEL_LIMIT);
@@ -777,6 +860,85 @@ async fn empty_tool_result_posts_output_field() {
         .find(|i| i["type"] == "function_call_output")
         .expect("function_call_output");
     assert_eq!(item["output"], "");
+}
+
+/// Tool images follow the outputs; a model that refuses them gets a note, in
+/// later rounds too.
+#[tokio::test]
+async fn tool_images_reach_the_model_or_become_a_note() {
+    for api in [CompatibleApi::Responses, CompatibleApi::ChatCompletions] {
+        for sees in [true, false] {
+            let (base, seen) = serve(move |n, req| {
+                if !sees && req.body.contains("data:image/png") {
+                    return (400, JSON, r#"{"error":"no image input"}"#.into());
+                }
+                let calls = n == 0 || (!sees && n == 2);
+                let body = match (api, calls) {
+                    (CompatibleApi::Responses, true) => call_body(json!([
+                        {"type": "function_call", "call_id": "c1", "name": "Shot", "arguments": "{}"},
+                        {"type": "function_call", "call_id": "c2", "name": "Shot", "arguments": "{}"},
+                    ])),
+                    (CompatibleApi::Responses, false) => text_body("r", "a red square"),
+                    (_, true) => json!({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "Shot", "arguments": "{}"}},
+                        {"id": "c2", "type": "function", "function": {"name": "Shot", "arguments": "{}"}},
+                    ]}}]})
+                    .to_string(),
+                    (_, false) => {
+                        json!({"choices": [{"finish_reason": "stop", "message": {"content": "a red square"}}]})
+                            .to_string()
+                    }
+                };
+                (200, JSON, body)
+            })
+            .await;
+            let host = FakeTools::new(specs(&["Shot"]), |_, _, _| {
+                Box::pin(async {
+                    ToolOutcome {
+                        images: vec![ToolImage {
+                            mime: "image/png".into(),
+                            data: "AQID".into(),
+                        }],
+                        ..ok("shot")
+                    }
+                })
+            });
+            let (cx, events, _) = context(Some(host));
+            let req = TurnRequest {
+                model: "gpt-5".into(),
+                prompt: "look".into(),
+                ..Default::default()
+            };
+            let p = harness(Config {
+                api,
+                ..test_config(&base)
+            });
+            assert_eq!(p.run_turn(req, cx).await.unwrap().text, "a red square");
+            let ctx = format!("{api:?} sees={sees}");
+            let bodies: Vec<String> = seen.lock().iter().map(|r| r.body.clone()).collect();
+            // Refused twice: once per round that returned images.
+            assert_eq!(bodies.len(), if sees { 2 } else { 5 }, "{ctx}");
+            let last: serde_json::Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+            let items = last["input"].as_array().or(last["messages"].as_array());
+            let after = items.unwrap().last().unwrap();
+            assert_eq!(after["role"], "user", "{ctx}");
+            let shown = after
+                .to_string()
+                .matches("data:image/png;base64,AQID")
+                .count();
+            assert_eq!(shown, if sees { 2 } else { 0 }, "{ctx}: {after}");
+            assert_eq!(
+                after.to_string().contains("cannot be shown"),
+                !sees,
+                "{ctx}"
+            );
+            let images = events.lock().iter().find_map(|e| match e {
+                AgentEvent::ToolResult(r) => Some(r.images.len()),
+                _ => None,
+            });
+            assert_eq!(images, Some(1), "{ctx}: recorded either way");
+        }
+    }
 }
 
 #[tokio::test]

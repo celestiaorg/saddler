@@ -519,6 +519,9 @@ async fn browser_login_end_to_end() {
         NO_AUTH_FILE
     );
     assert_eq!(none.p.logout().await.unwrap_err().message, NO_AUTH_FILE);
+    let p: &dyn Provider = &none.p;
+    assert!(p.caps().browser_login && p.caps().install);
+    assert_eq!(p.start_login().await.unwrap_err().message, NO_AUTH_FILE);
 }
 
 #[test]

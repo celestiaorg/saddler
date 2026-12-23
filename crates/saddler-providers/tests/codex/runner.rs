@@ -109,8 +109,17 @@ while next; do :; done
     cx.permissions = Some(approver.clone());
     let (tx, rx) = mpsc::channel(4);
     cx.steer = Some(SteerInbox(rx));
+    let image = saddler_core::UserImage {
+        id: "i1".into(),
+        name: "a.png".into(),
+        mime: "image/png".into(),
+        data: "AQID".into(),
+        path: "w/a.png".into(),
+    };
     let (steer, ack) = Steer::new("also run vet", Some("Also run vet".into()));
-    tx.send(steer).await.unwrap();
+    tx.send(steer.with_images(vec![image.clone()]))
+        .await
+        .unwrap();
 
     let req = TurnRequest {
         model: "gpt-5.6-sol".into(),
@@ -167,7 +176,11 @@ while next; do :; done
     assert!(evs.contains(&AgentEvent::User {
         text: "also run vet".into(),
         display: "Also run vet".into(),
-        live_steer: true
+        live_steer: true,
+        images: vec![saddler_core::UserImage {
+            data: String::new(),
+            ..image
+        }],
     }));
     let AgentEvent::Init { mcp_servers, .. } = &evs[0] else {
         panic!()
@@ -197,7 +210,7 @@ while next; do :; done
     );
     assert!(
         find("turn/steer").ends_with(
-            r#""params":{"threadId":"thr-1","expectedTurnId":"turn-1","input":[{"type":"text","text":"also run vet"}]}}"#
+            r#""params":{"threadId":"thr-1","expectedTurnId":"turn-1","input":[{"type":"text","text":"also run vet"},{"type":"image","url":"data:image/png;base64,AQID"}]}}"#
         ),
         "{log:?}"
     );
@@ -430,7 +443,8 @@ async fn a_turn_in_an_external_sandbox_has_full_access_there() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let body = format!(
-            r#"{THREAD_START}echo '{{"method":"item/commandExecution/requestApproval","id":901,"params":{{"command":"rm -rf x"}}}}'
+            r#"case "$*" in *untrusted*) exit 1;; esac # as Codex 0.178 does
+{THREAD_START}echo '{{"method":"item/commandExecution/requestApproval","id":901,"params":{{"command":"rm -rf x"}}}}'
 next
 echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}'
 while next; do :; done

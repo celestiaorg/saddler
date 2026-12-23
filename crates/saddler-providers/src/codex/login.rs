@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use saddler_core::ProviderStatus;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -22,14 +21,7 @@ use crate::codex::types::{LoginCompleted, Model, format_plan};
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// A pending sign-in and the URL to open in the OS browser.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct CodexLogin {
-    /// Pass to `wait_login` / `cancel_login`.
-    pub login_id: String,
-    /// The URL to open in the browser.
-    pub auth_url: String,
-}
+pub type CodexLogin = saddler_core::PendingLogin;
 
 /// A completed sign-in: the account card and the models it may use (`None`
 /// when `model/list` failed).
