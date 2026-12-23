@@ -14,12 +14,12 @@
       },
       {
        "value": "medium",
-       "label": "Medium"
+       "label": "Medium",
+       "default": true
       },
       {
        "value": "high",
-       "label": "High",
-       "default": true
+       "label": "High"
       },
       {
        "value": "xhigh",
@@ -103,6 +103,40 @@
    "contextWindow": 1000000
   },
   {
+   "ref": "claude-code/claude-opus-5-6",
+   "label": "Opus 5.6",
+   "flags": [
+    {
+     "id": "effort",
+     "label": "Effort",
+     "options": [
+      {
+       "value": "low",
+       "label": "Low"
+      },
+      {
+       "value": "medium",
+       "label": "Medium",
+       "default": true
+      },
+      {
+       "value": "high",
+       "label": "High"
+      },
+      {
+       "value": "xhigh",
+       "label": "Extra High"
+      },
+      {
+       "value": "max",
+       "label": "Max"
+      }
+     ]
+    }
+   ],
+   "contextWindow": 1000000
+  },
+  {
    "ref": "claude-code/claude-opus-5-5",
    "label": "Opus 5.5",
    "flags": [
@@ -116,12 +150,12 @@
       },
       {
        "value": "medium",
-       "label": "Medium"
+       "label": "Medium",
+       "default": true
       },
       {
        "value": "high",
-       "label": "High",
-       "default": true
+       "label": "High"
       },
       {
        "value": "xhigh",
@@ -222,12 +256,12 @@
       },
       {
        "value": "high",
-       "label": "High",
-       "default": true
+       "label": "High"
       },
       {
        "value": "xhigh",
-       "label": "Extra High"
+       "label": "Extra High",
+       "default": true
       },
       {
        "value": "max",
@@ -260,10 +294,6 @@
        "default": true
       },
       {
-       "value": "xhigh",
-       "label": "Extra High"
-      },
-      {
        "value": "max",
        "label": "Max"
       }
@@ -287,6 +317,40 @@
    ]
   },
   {
+   "ref": "claude-code/claude-sonnet-5-6",
+   "label": "Sonnet 5.6",
+   "flags": [
+    {
+     "id": "effort",
+     "label": "Effort",
+     "options": [
+      {
+       "value": "low",
+       "label": "Low"
+      },
+      {
+       "value": "medium",
+       "label": "Medium",
+       "default": true
+      },
+      {
+       "value": "high",
+       "label": "High"
+      },
+      {
+       "value": "xhigh",
+       "label": "Extra High"
+      },
+      {
+       "value": "max",
+       "label": "Max"
+      }
+     ]
+    }
+   ],
+   "contextWindow": 1000000
+  },
+  {
    "ref": "claude-code/claude-sonnet-5-5",
    "label": "Sonnet 5.5",
    "flags": [
@@ -300,12 +364,12 @@
       },
       {
        "value": "medium",
-       "label": "Medium"
+       "label": "Medium",
+       "default": true
       },
       {
        "value": "high",
-       "label": "High",
-       "default": true
+       "label": "High"
       },
       {
        "value": "xhigh",
@@ -376,10 +440,6 @@
        "default": true
       },
       {
-       "value": "xhigh",
-       "label": "Extra High"
-      },
-      {
        "value": "max",
        "label": "Max"
       }
@@ -416,12 +476,12 @@
       },
       {
        "value": "medium",
-       "label": "Medium"
+       "label": "Medium",
+       "default": true
       },
       {
        "value": "high",
-       "label": "High",
-       "default": true
+       "label": "High"
       },
       {
        "value": "xhigh",
@@ -439,35 +499,6 @@
   {
    "ref": "claude-code/claude-haiku-4-5-20251001",
    "label": "Haiku 4.5",
-   "flags": [
-    {
-     "id": "effort",
-     "label": "Effort",
-     "options": [
-      {
-       "value": "low",
-       "label": "Low"
-      },
-      {
-       "value": "medium",
-       "label": "Medium"
-      },
-      {
-       "value": "high",
-       "label": "High",
-       "default": true
-      },
-      {
-       "value": "xhigh",
-       "label": "Extra High"
-      },
-      {
-       "value": "max",
-       "label": "Max"
-      }
-     ]
-    }
-   ],
    "contextWindow": 200000
   }
  ],

@@ -199,7 +199,7 @@ mod tests {
             (out[2].model_ref.as_str(), out[2].label.as_str()),
             ("cursor/grok-4.6", "Grok 4.6")
         );
-        assert_eq!(out[2].context_window, 500_000);
+        assert_eq!(out[2].context_window, 256_000);
     }
 
     #[test]

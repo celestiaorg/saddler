@@ -4,7 +4,7 @@
 //! |---|---|
 //! | `cwd` | `cwd` + process directory |
 //! | `model`, flags `effort` / `fast` | thread/turn model, `effort`, `serviceTier` |
-//! | flags `context=1m` | `model_context_window` / `model_auto_compact_token_limit` overrides |
+//! | flags `context=272k` / `context=1m` | `model_context_window` / `model_auto_compact_token_limit` overrides |
 //! | `system_prompt` | `developerInstructions` on thread/start and thread/resume, never also in the user text |
 //! | `append_system_prompt` | user-text suffix on a fresh thread or a remount |
 //! | `turn_append_prompt` | user-text suffix every turn |
@@ -60,8 +60,11 @@ use crate::codex::types::{
 };
 
 /// Codex's default GPT-5.6 window. Larger prompts bill at 2× input / 1.5×
-/// output, so the window is raised only when the Context flag says so.
+/// output.
 const GPT56_DEFAULT_CONTEXT_WINDOW: i64 = 272_000;
+
+/// Codex's default window for GPT-6.1 and GPT-6.2 Sol.
+const GPT6_SOL_DEFAULT_CONTEXT_WINDOW: i64 = 500_000;
 
 /// Fallback tier when a saved flag still says `fast=true`.
 const FAST_SERVICE_TIER: &str = "priority";
@@ -737,16 +740,21 @@ pub fn network_overrides(on: bool) -> Vec<String> {
     }
 }
 
-/// Raises Codex's window when the Context flag is above the 272K default.
+/// Sets Codex's window, compacting at 90%, from the Context flag: an explicit
+/// 272K holds on models with a larger default, and anything above it except
+/// 500K raises the window to Codex's 872K cap.
 pub fn long_context_overrides(flags: &Flags) -> Vec<String> {
-    if parse_context_flag(flags.get("context").map_or("", String::as_str))
-        <= GPT56_DEFAULT_CONTEXT_WINDOW
-    {
+    let window = parse_context_flag(flags.get("context").map_or("", String::as_str));
+    if window < GPT56_DEFAULT_CONTEXT_WINDOW || window == GPT6_SOL_DEFAULT_CONTEXT_WINDOW {
         return Vec::new();
     }
+    let window = match window {
+        GPT56_DEFAULT_CONTEXT_WINDOW => window,
+        _ => 872_000,
+    };
     vec![
-        "model_context_window=1000000".into(),
-        "model_auto_compact_token_limit=900000".into(),
+        format!("model_context_window={window}"),
+        format!("model_auto_compact_token_limit={}", window / 10 * 9),
     ]
 }
 
@@ -1001,12 +1009,19 @@ mod tests {
             ["sandbox_workspace_write.network_access=true"]
         );
         assert!(long_context_overrides(&Flags::new()).is_empty());
-        assert!(long_context_overrides(&flags(&[("context", "272k")])).is_empty());
+        assert_eq!(
+            long_context_overrides(&flags(&[("context", "272k")])),
+            [
+                "model_context_window=272000",
+                "model_auto_compact_token_limit=244800"
+            ]
+        );
+        assert!(long_context_overrides(&flags(&[("context", "500k")])).is_empty());
         assert_eq!(
             long_context_overrides(&flags(&[("context", "1m")])),
             [
-                "model_context_window=1000000",
-                "model_auto_compact_token_limit=900000"
+                "model_context_window=872000",
+                "model_auto_compact_token_limit=784800"
             ]
         );
         for (s, want) in [

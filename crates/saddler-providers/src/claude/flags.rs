@@ -29,7 +29,7 @@ pub fn resolve_model(base: &str, flags: &Flags) -> String {
 /// The active context limit for the meter. `modelUsage.contextWindow` is the
 /// model ceiling and does not reflect the 4.6 200K↔1M context flag.
 /// Always-1M models ignore stale `300k` flags; selectable 4.6 models use 200K
-/// unless `context=1m`; Haiku and unknown models use the standard 200K.
+/// unless `context=1m`; Haiku 4.5 and unknown models use the standard 200K.
 pub fn context_window(model: &str, flags: &Flags) -> i64 {
     if flag(flags, "context") == "1m" || always_1m(model) {
         return 1_000_000;
@@ -45,6 +45,7 @@ fn always_1m(model: &str) -> bool {
         "sonnet"
             | "fable"
             | "opus"
+            | "haiku"
             | "claude-sonnet-5"
             | "claude-fable-5-1"
             | "claude-fable-5"
@@ -76,10 +77,18 @@ fn bare_model_id(model: &str) -> &str {
     id.split_once('[').map_or(id, |(head, _)| head)
 }
 
+/// A model id without its release date (`-20250929`, or `@20250929` on Vertex).
+fn undated(id: &str) -> &str {
+    match id.rsplit_once(['-', '@']) {
+        Some((head, d)) if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => id,
+    }
+}
+
 /// A short picker-style name: claude-fable-5-1 → Fable 5.1, claude-opus-4-8 →
 /// Opus 4.8, fable → Fable.
 pub fn model_label(model: &str) -> String {
-    let id = bare_model_id(model);
+    let id = undated(bare_model_id(model));
     let id = id.strip_prefix("claude-").unwrap_or(id).trim();
     if id.is_empty() {
         return String::new();
@@ -116,18 +125,47 @@ fn opt(value: &str, label: &str, default: bool) -> FlagOption {
     }
 }
 
-fn effort_dim() -> FlagDimension {
-    FlagDimension {
+/// The effort levels Claude Code accepts for a bare model id, its own default
+/// marked. Models before 4.6 take none; the 4.6 models have no `xhigh`.
+fn effort_dim(id: &str) -> Option<FlagDimension> {
+    let id = undated(id);
+    if matches!(
+        id,
+        "claude-haiku-4-5"
+            | "claude-sonnet-4-5"
+            | "claude-sonnet-4-0"
+            | "claude-sonnet-4"
+            | "claude-opus-4-5"
+            | "claude-opus-4-1"
+            | "claude-opus-4-0"
+            | "claude-opus-4"
+    ) || id.starts_with("claude-3")
+    {
+        return None;
+    }
+    let default = match id {
+        "claude-opus-4-7" => "xhigh",
+        "claude-fable-5-1" | "claude-fable-5" | "claude-opus-5" | "claude-opus-4-8"
+        | "claude-opus-4-6" | "claude-sonnet-5" | "claude-sonnet-4-6" => "high",
+        _ if id.starts_with("claude-mythos-") => "high",
+        _ => "medium",
+    };
+    let options = [
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("high", "High"),
+        ("xhigh", "Extra High"),
+        ("max", "Max"),
+    ]
+    .into_iter()
+    .filter(|(v, _)| *v != "xhigh" || !selectable_context(id))
+    .map(|(v, label)| opt(v, label, v == default))
+    .collect();
+    Some(FlagDimension {
         id: "effort".into(),
         label: "Effort".into(),
-        options: vec![
-            opt("low", "Low", false),
-            opt("medium", "Medium", false),
-            opt("high", "High", true),
-            opt("xhigh", "Extra High", false),
-            opt("max", "Max", false),
-        ],
-    }
+        options,
+    })
 }
 
 /// Only for models that still expose a real 200K↔1M toggle (Sonnet/Opus 4.6).
@@ -148,11 +186,13 @@ pub fn catalog() -> Vec<ModelChoice> {
         row("claude-fable-5-2", "Fable 5.2", false, 1_000_000),
         row("claude-fable-5-1", "Fable 5.1", false, 1_000_000),
         row("claude-fable-5", "Fable 5", false, 1_000_000),
+        row("claude-opus-5-6", "Opus 5.6", false, 1_000_000),
         row("claude-opus-5-5", "Opus 5.5", false, 1_000_000),
         row("claude-opus-5", "Opus 5", false, 1_000_000),
         row("claude-opus-4-8", "Opus 4.8", false, 1_000_000),
         row("claude-opus-4-7", "Opus 4.7", false, 1_000_000),
         row("claude-opus-4-6", "Opus 4.6", true, 0),
+        row("claude-sonnet-5-6", "Sonnet 5.6", false, 1_000_000),
         row("claude-sonnet-5-5", "Sonnet 5.5", false, 1_000_000),
         row("claude-sonnet-5", "Sonnet 5", false, 1_000_000),
         row("claude-sonnet-4-6", "Sonnet 4.6", true, 0),
@@ -162,7 +202,7 @@ pub fn catalog() -> Vec<ModelChoice> {
 }
 
 fn row(id: &str, label: &str, with_context: bool, context_window: i64) -> ModelChoice {
-    let mut flags = vec![effort_dim()];
+    let mut flags: Vec<_> = effort_dim(id).into_iter().collect();
     if with_context {
         flags.push(context_dim());
     }
@@ -188,7 +228,9 @@ pub struct ProbedModel {
 
 /// [`catalog`] plus the models Claude Code reports for this account that
 /// the pinned list lacks (e.g. Mythos 5.1 on accounts with access), listed
-/// first. Aliases resolve to pinned ids, so they dedupe against existing rows.
+/// first. Aliases resolve to pinned ids, so they dedupe against existing rows;
+/// one that resolves to an unlisted id is labelled by that id, because its
+/// display name ("Default (recommended)", "Opus") does not name the model.
 pub fn with_probed(probed: &[ProbedModel]) -> Vec<ModelChoice> {
     let mut out = catalog();
     let mut extra = 0;
@@ -203,12 +245,12 @@ pub fn with_probed(probed: &[ProbedModel]) -> Vec<ModelChoice> {
             continue;
         }
         let label = match p.display_name.trim() {
-            "" => id,
-            l => l,
+            l if !l.is_empty() && p.value.trim().starts_with("claude-") => l.to_owned(),
+            _ => model_label(id),
         };
         out.insert(
             extra,
-            row(id, label, false, context_window(id, &Flags::new())),
+            row(id, &label, false, context_window(id, &Flags::new())),
         );
         extra += 1;
     }
@@ -244,7 +286,10 @@ mod tests {
             ("claude-sonnet-4-6", flags(&[("context", "200k")]), 200_000),
             ("claude-opus-4-6", none.clone(), 200_000),
             ("claude-sonnet-4-6", flags(&[("context", "1m")]), 1_000_000),
-            ("haiku", none.clone(), 200_000),
+            ("haiku", none.clone(), 1_000_000),
+            ("claude-haiku-4-5-20251001", none.clone(), 200_000),
+            ("claude-opus-5-6", none.clone(), 1_000_000),
+            ("claude-sonnet-5-6", none.clone(), 1_000_000),
         ] {
             assert_eq!(context_window(model, &f), want, "{model} {f:?}");
         }
@@ -275,6 +320,57 @@ mod tests {
         assert_eq!(first.context_window, 1_000_000);
         assert!(!first.flags.is_empty());
         assert_eq!(with_probed(&[]).len(), pinned);
+
+        let models = with_probed(&[
+            p("default", "claude-opus-9", "Default (recommended)"),
+            p("opus", "claude-opus-9", "Opus"),
+            p("claude-sonnet-9", "claude-sonnet-9", "Sonnet 9 (preview)"),
+        ]);
+        assert_eq!(models.len(), pinned + 2);
+        assert_eq!(models[0].label, "Opus 9");
+        assert_eq!(models[1].label, "Sonnet 9 (preview)");
+
+        let models = with_probed(&[p("sonnet", "claude-sonnet-4-5-20250929", "Sonnet")]);
+        assert_eq!(
+            models[0].model_ref,
+            "claude-code/claude-sonnet-4-5-20250929"
+        );
+        assert_eq!(models[0].label, "Sonnet 4.5");
+        assert!(models[0].flags.is_empty());
+    }
+
+    #[test]
+    fn effort_levels_per_model() {
+        for (id, default, levels) in [
+            ("claude-fable-5-2", "medium", 5),
+            ("claude-fable-5-1", "high", 5),
+            ("claude-opus-5-6", "medium", 5),
+            ("claude-opus-5-5", "medium", 5),
+            ("claude-opus-5", "high", 5),
+            ("claude-opus-4-7", "xhigh", 5),
+            ("claude-opus-4-6", "high", 4),
+            ("claude-sonnet-5-6", "medium", 5),
+            ("claude-sonnet-5", "high", 5),
+            ("claude-sonnet-4-6", "high", 4),
+            ("claude-haiku-5-5", "medium", 5),
+            ("claude-mythos-5-1", "high", 5),
+        ] {
+            let dim = effort_dim(id).unwrap();
+            let defaults: Vec<_> = dim.options.iter().filter(|o| o.default).collect();
+            assert_eq!(defaults.len(), 1, "{id}");
+            assert_eq!(defaults[0].value, default, "{id}");
+            assert_eq!(dim.options.len(), levels, "{id}");
+        }
+        for id in [
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-5@20250929",
+            "claude-opus-4-5-20251101",
+            "claude-opus-4-1",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-20250219",
+        ] {
+            assert!(effort_dim(id).is_none(), "{id}");
+        }
     }
 
     #[test]
@@ -314,6 +410,8 @@ mod tests {
             ("claude-fable-5-1", "Fable 5.1"),
             ("claude-fable-5", "Fable 5"),
             ("claude-opus-4-8", "Opus 4.8"),
+            ("claude-sonnet-4-5-20250929", "Sonnet 4.5"),
+            ("claude-sonnet-4-5@20250929", "Sonnet 4.5"),
             ("claude-code/fable", "Fable"),
             ("opus", "Opus"),
             ("", ""),
@@ -350,7 +448,12 @@ mod tests {
     #[test]
     fn catalog_flags() {
         for m in catalog() {
-            assert_eq!(m.flags[0].id, "effort", "{}", m.model_ref);
+            assert_eq!(
+                m.flags.iter().any(|f| f.id == "effort"),
+                !m.model_ref.contains("haiku-4"),
+                "{}",
+                m.model_ref
+            );
             let ctx = m.flags.iter().find(|f| f.id == "context");
             let want = matches!(
                 m.model_ref.as_str(),
@@ -367,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_tracks_fable_52() {
+    fn catalog_tracks_latest_models() {
         let rows = |pred: &dyn Fn(&str) -> bool| {
             catalog()
                 .into_iter()
@@ -382,7 +485,11 @@ mod tests {
         );
         assert_eq!(
             rows(&|r| r.contains("opus") && !r.contains("opus-4")),
-            "claude-code/claude-opus-5-5 Opus 5.5,claude-code/claude-opus-5 Opus 5"
+            "claude-code/claude-opus-5-6 Opus 5.6,claude-code/claude-opus-5-5 Opus 5.5,claude-code/claude-opus-5 Opus 5"
+        );
+        assert_eq!(
+            rows(&|r| r.contains("sonnet-5")),
+            "claude-code/claude-sonnet-5-6 Sonnet 5.6,claude-code/claude-sonnet-5-5 Sonnet 5.5,claude-code/claude-sonnet-5 Sonnet 5"
         );
     }
 }

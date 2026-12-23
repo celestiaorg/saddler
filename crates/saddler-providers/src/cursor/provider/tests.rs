@@ -412,7 +412,7 @@ fn context_window_for_a_session_model() {
     let f = fixture(false, "");
     assert_eq!(
         f.p.context_window("gemini-3.1-pro", &Default::default()),
-        1_000_000
+        200_000
     );
 }
 

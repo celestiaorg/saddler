@@ -1944,8 +1944,8 @@
    "approval": "on-request",
    "serviceTier": "",
    "longContext": [
-    "model_context_window=1000000",
-    "model_auto_compact_token_limit=900000"
+    "model_context_window=872000",
+    "model_auto_compact_token_limit=784800"
    ],
    "servers": null
   },
@@ -2019,8 +2019,8 @@
    "approval": "on-request",
    "serviceTier": "",
    "longContext": [
-    "model_context_window=1000000",
-    "model_auto_compact_token_limit=900000"
+    "model_context_window=872000",
+    "model_auto_compact_token_limit=784800"
    ],
    "servers": null
   },
@@ -2990,8 +2990,8 @@
    "approval": "on-request",
    "serviceTier": "priority",
    "longContext": [
-    "model_context_window=1000000",
-    "model_auto_compact_token_limit=900000"
+    "model_context_window=872000",
+    "model_auto_compact_token_limit=784800"
    ],
    "servers": null
   },
@@ -3030,8 +3030,8 @@
    "approval": "on-request",
    "serviceTier": "Priority",
    "longContext": [
-    "model_context_window=1000000",
-    "model_auto_compact_token_limit=900000"
+    "model_context_window=872000",
+    "model_auto_compact_token_limit=784800"
    ],
    "servers": null
   },

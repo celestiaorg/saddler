@@ -25,35 +25,39 @@ pub fn catalog_models(models: &[Model]) -> Vec<ModelChoice> {
         .collect()
 }
 
-/// Effort, then the 272K/1M context for GPT-5.6 / GPT-6, then Fast.
+/// Effort, then the standard/long context for GPT-5.6 / GPT-6, then Fast.
 pub fn model_flags(m: &Model) -> Vec<FlagDimension> {
     let mut out = effort_flags(m);
     if gpt56_family(&m.id) {
-        out.push(long_context_dim());
+        out.push(long_context_dim(&m.id));
     }
     out.extend(speed_flag(m));
     out
 }
 
-/// Opt-in long context for GPT-5.6 / GPT-6. The default stays 272K; larger
-/// prompts are billed at 2× input / 1.5× output.
-// simplify: Astra's API ceiling is 1.05M; the 1M flag matches GPT-5.6.
-fn long_context_dim() -> FlagDimension {
+/// Opt-in long context for GPT-5.6 / GPT-6. The default is Codex's own window
+/// for the model; prompts above 272K are billed at 2× input / 1.5× output. The
+/// long option keeps the value `1m` that saved choices hold; Codex caps every
+/// model at 872K. Models with a larger default also offer 272K.
+// simplify: `model/list` has no window sizes, so the 500K defaults are listed
+// in `default_500k`; read them from the entry if Codex starts sending them.
+fn long_context_dim(id: &str) -> FlagDimension {
+    let options: &[(&str, &str)] = match default_500k(id) {
+        true => &[("500k", "500K"), ("272k", "272K"), ("1m", "872K")],
+        false => &[("272k", "272K"), ("1m", "872K")],
+    };
     FlagDimension {
         id: "context".into(),
         label: "Context".into(),
-        options: vec![
-            FlagOption {
-                value: "272k".into(),
-                label: "272K".into(),
-                default: true,
-            },
-            FlagOption {
-                value: "1m".into(),
-                label: "1M".into(),
-                default: false,
-            },
-        ],
+        options: options
+            .iter()
+            .enumerate()
+            .map(|(i, (value, label))| FlagOption {
+                value: (*value).into(),
+                label: (*label).into(),
+                default: i == 0,
+            })
+            .collect(),
     }
 }
 
@@ -63,6 +67,13 @@ fn normalized(id: &str) -> String {
 
 fn gpt6_family(id: &str) -> bool {
     normalized(id).starts_with("gpt-6")
+}
+
+fn default_500k(id: &str) -> bool {
+    let id = normalized(id);
+    ["gpt-6-1-sol", "gpt-6-1-terra", "gpt-6-2-sol"]
+        .iter()
+        .any(|p| id.starts_with(p))
 }
 
 fn gpt56_family(id: &str) -> bool {
@@ -318,6 +329,26 @@ mod tests {
         assert_eq!(ctx.options[0].value, "272k");
         assert!(ctx.options[0].default);
         assert_eq!(ctx.options[1].value, "1m");
+    }
+
+    #[test]
+    fn default_context_per_model() {
+        for (id, want) in [
+            ("gpt-6.3-astra", "272K"),
+            ("gpt-6.2-astra", "272K"),
+            ("gpt-6.2-sol", "500K"),
+            ("gpt-6.1-sol", "500K"),
+            ("gpt-6.1-terra", "500K"),
+            ("gpt-6-sol", "272K"),
+            ("gpt-5.6-luna", "272K"),
+        ] {
+            let dim = long_context_dim(id);
+            assert!(dim.options[0].default, "{id}");
+            assert_eq!(dim.options[0].label, want, "{id}");
+            assert_eq!(dim.options.last().unwrap().label, "872K", "{id}");
+            assert!(dim.options.iter().any(|o| o.value == "272k"), "{id}");
+            assert_eq!(dim.options.iter().filter(|o| o.default).count(), 1, "{id}");
+        }
     }
 
     #[test]
