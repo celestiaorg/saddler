@@ -46,6 +46,7 @@ fn signed_in(key: &str, base: &str) -> Fixture {
             mint_key: format!("{base}/mint"),
             list_keys: format!("{base}/list"),
             revoke_key: format!("{base}/revoke"),
+            get_me: format!("{base}/me"),
             ..Default::default()
         };
     })

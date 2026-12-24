@@ -1141,7 +1141,8 @@ async fn show(codex: &Arc<CodexProvider>) {
 ```
 
 A fetch is one reading. Polling, caching, keeping the last good reading and
-the wording are yours. `QuotaWindow::id` is stable (`five_hour`,
+the wording are yours. `Quota::email` names the account, when the service or
+the login does. `QuotaWindow::id` is stable (`five_hour`,
 `seven_day`, `seven_day_<model>`, `billing`, `extra`); `Quota::models` splits
 Cursor's included usage by model. A login that is only an API key has no plan
 quota: `Unavailable` for Codex, `Auth` for Cursor (it needs the browser

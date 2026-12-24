@@ -51,15 +51,16 @@ impl CursorUsage {
 impl UsageProbe for CursorUsage {
     async fn fetch(&self) -> Result<Quota, ProviderError> {
         let provider = self.provider.clone();
-        let access = detached(async move { provider.session().await })
+        let session = detached(async move { provider.session().await })
             .await?
-            .ok_or_else(|| ProviderError::new(ErrorKind::Auth, "no Cursor browser sign-in"))?
-            .access;
+            .ok_or_else(|| ProviderError::new(ErrorKind::Auth, "no Cursor browser sign-in"))?;
+        let access = session.access;
         let period = self
             .call("GetCurrentPeriodUsage", &access, json!({}))
             .await?;
         let p = parse_period(&body(period)?)?;
         let mut q = quota(None, vec![p.window])?;
+        q.email = Some(session.email).filter(|e| !e.is_empty());
         let cycle = json!({"startDate": p.start, "endDate": p.end});
         // The quota stands without its per-model split.
         if let Ok(m) = self
@@ -219,6 +220,7 @@ mod tests {
         let auth_file = dir.path().join("cursor-auth.json");
         let session = CursorSession {
             access: "sess".into(),
+            email: "me@x.io".into(),
             api_key: "crsr_x".into(),
             ..Default::default()
         };
@@ -250,6 +252,7 @@ mod tests {
         assert_eq!(
             q,
             Quota {
+                email: Some("me@x.io".into()),
                 plan: None,
                 windows: vec![QuotaWindow {
                     id: "billing".into(),

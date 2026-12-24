@@ -1,10 +1,12 @@
 //! ChatGPT's `wham/usage`: the rate limits, credits and monthly spend limit
 //! behind both a Codex and a direct ChatGPT login.
 
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use saddler_core::ProviderError;
+use serde_json::Value;
 
 use crate::ClientInfo;
+use crate::jwt;
 use crate::plan::format_plan;
 use crate::usage::read::{
     Answer, Obj, body, client, flag, number, object, quota, resets_at, send, share, string,
@@ -64,6 +66,8 @@ impl Wham {
     ) -> Result<Quota, ProviderError> {
         let m = body(usage)?;
         let mut q = parse_usage(&m)?;
+        q.email =
+            string(&m, &["email", "user_email", "userEmail"]).or_else(|| token_email(&headers));
         if q.windows.iter().any(|w| w.id == "billing")
             || object(&m, &["spend_control", "spendControl"]).is_none()
         {
@@ -82,6 +86,17 @@ impl Wham {
         }
         Ok(q)
     }
+}
+
+/// The email in the claims of the bearer token.
+fn token_email(headers: &HeaderMap) -> Option<String> {
+    let auth = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let Value::Object(claims) = jwt::claims(auth.strip_prefix("Bearer ")?)? else {
+        return None;
+    };
+    object(&claims, &["https://api.openai.com/profile"])
+        .and_then(|profile| string(profile, &["email"]))
+        .or_else(|| string(&claims, &["email"]))
 }
 
 fn parse_usage(m: &Obj) -> Result<Quota, ProviderError> {
@@ -179,6 +194,8 @@ fn thousands(n: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
 
     use super::*;
@@ -254,6 +271,33 @@ mod tests {
             "{}",
         ] {
             assert!(parse_usage(&obj(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_answer_names_the_account_before_the_token() {
+        let bearer = |claims: serde_json::Value| {
+            format!("Bearer h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()))
+        };
+        let profile = bearer(json!({"https://api.openai.com/profile": {"email": "at@x.io"}}));
+        for (auth, email, want) in [
+            (profile.clone(), json!("me@x.io"), Some("me@x.io")),
+            (profile, json!(null), Some("at@x.io")),
+            (
+                bearer(json!({"email": "top@x.io"})),
+                json!(" "),
+                Some("top@x.io"),
+            ),
+            ("Bearer opaque".into(), json!(null), None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, auth.parse().unwrap());
+            let usage = json!({"email": email, "primary_window": {"used_percent": 5}});
+            let q = Wham::default()
+                .quota(headers, (200, usage.to_string().into()))
+                .await
+                .unwrap();
+            assert_eq!(q.email.as_deref(), want, "{usage}");
         }
     }
 

@@ -113,7 +113,8 @@ mod http;
 #[cfg(any(
     feature = "chatgpt",
     feature = "cursor",
-    all(feature = "codex", any(feature = "remote-auth", feature = "usage"))
+    all(feature = "codex", any(feature = "remote-auth", feature = "usage")),
+    all(feature = "compatible", feature = "usage")
 ))]
 mod jwt;
 #[cfg(any(feature = "chatgpt", feature = "cursor"))]

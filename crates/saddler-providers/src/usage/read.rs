@@ -70,6 +70,7 @@ pub(crate) fn quota(
         return Err(unreadable("no usage windows"));
     }
     Ok(Quota {
+        email: None,
         plan,
         windows,
         models: Vec::new(),

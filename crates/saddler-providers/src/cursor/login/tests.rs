@@ -55,6 +55,7 @@ fn endpoints(base: &str) -> AuthEndpoints {
         mint_key: format!("{base}/mint"),
         list_keys: format!("{base}/list"),
         revoke_key: format!("{base}/revoke"),
+        get_me: format!("{base}/me"),
         ..Default::default()
     }
 }
@@ -428,6 +429,95 @@ async fn login_polls_until_tokens_then_saves_them() {
         poll.query
     );
     assert!(logins.wait(&login.login_id).await.is_err(), "already taken");
+}
+
+/// A saved session without an email gets the dashboard's, which is asked
+/// again only after a while, or for another session.
+#[tokio::test]
+async fn current_fills_a_missing_email() {
+    let me = Arc::new(Mutex::new((500, "down")));
+    let answer = me.clone();
+    let (srv, seen) = fake(move |_| {
+        let (status, body) = *answer.lock();
+        (status, body.to_owned())
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = auth(&srv.url, &dir);
+    let saved = |access: &str| CursorSession {
+        access: access.into(),
+        api_key: "crsr_k".into(),
+        ..Default::default()
+    };
+    let asked = || {
+        let seen = seen.lock();
+        assert!(seen.iter().all(|r| r.path == "/me"), "{seen:?}");
+        seen.iter().map(|r| r.auth.clone()).collect::<Vec<_>>()
+    };
+    write_session(&a.path, &saved("one")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(a.current().await, Some(saved("one")));
+    }
+    assert_eq!(asked(), ["Bearer one"], "a failure is not retried at once");
+
+    *me.lock() = (200, "{}");
+    a.email_asked.lock().as_mut().unwrap().1 -= EMAIL_RETRY_MS;
+    for _ in 0..2 {
+        assert_eq!(a.current().await, Some(saved("one")));
+    }
+    assert_eq!(asked().len(), 2, "nor is an account without an email");
+
+    *me.lock() = (200, r#"{"email":" me@x.io "}"#);
+    write_session(&a.path, &saved("two")).unwrap();
+    let named = CursorSession {
+        email: "me@x.io".into(),
+        ..saved("two")
+    };
+    for _ in 0..2 {
+        assert_eq!(a.current().await.as_ref(), Some(&named));
+        assert_eq!(read_session(&a.path).as_ref(), Some(&named));
+    }
+    assert_eq!(asked(), ["Bearer one", "Bearer one", "Bearer two"]);
+}
+
+/// A sign-in is saved without waiting for its email.
+#[tokio::test]
+async fn complete_does_not_ask_for_the_email() {
+    let (srv, seen) = fake(|_| (500, String::new())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = auth(&srv.url, &dir);
+    let polled = CursorSession {
+        access: "sess".into(),
+        ..Default::default()
+    };
+    let s = a.complete(polled).await.unwrap();
+    assert_eq!(read_session(&a.path), Some(s));
+    assert!(seen.lock().iter().all(|r| r.path != "/me"));
+}
+
+/// A finished sign-in is saved only once a running session read is over, so
+/// neither writes over the other.
+#[tokio::test]
+async fn login_waits_for_the_auth_lock() {
+    let (srv, seen) = fake(|r| match r.path.as_str() {
+        "/poll" => ok(r#"{"accessToken":"new"}"#),
+        "/mint" => ok(r#"{"apiKey":"crsr_new"}"#),
+        _ => ok("{}"),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = auth(&srv.url, &dir);
+    let logins = Logins::default();
+    let held = logins.auth_lock.lock().await;
+    let login = logins.start(a.clone(), LOGIN_TIMEOUT).await.unwrap();
+    let wait = |secs| tokio::time::timeout(Duration::from_secs(secs), logins.wait(&login.login_id));
+    assert!(wait(3).await.is_err(), "finished under a held lock");
+    assert_eq!(seen.lock().len(), 1, "polled, nothing minted yet");
+    assert_eq!(read_session(&a.path), None);
+    drop(held);
+    let s = wait(15).await.unwrap().unwrap();
+    assert_eq!((s.access.as_str(), s.api_key.as_str()), ("new", "crsr_new"));
+    assert_eq!(read_session(&a.path), Some(s));
 }
 
 #[tokio::test]

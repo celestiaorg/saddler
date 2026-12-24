@@ -49,6 +49,9 @@ pub trait UsageProbe: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Quota {
+    /// The account the quota belongs to, when the service or the login names
+    /// it.
+    pub email: Option<String>,
     /// The plan, when the service names it (`Plus`, `max`).
     pub plan: Option<String>,
     /// The plan's limits; never empty in a fetched quota.

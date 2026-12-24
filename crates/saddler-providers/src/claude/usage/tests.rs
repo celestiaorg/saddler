@@ -73,6 +73,24 @@ async fn reads_a_current_login_as_the_app() {
     assert_eq!(runs(dir.path()), "");
 }
 
+#[tokio::test]
+async fn names_the_account_of_the_config_dir() {
+    let (url, _) = serve(|_| (200, TWO_WINDOWS)).await;
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let account = |email: &str| json!({"oauthAccount": {"emailAddress": email}}).to_string();
+    std::fs::write(home.path().join(".claude.json"), account("home@x.io")).unwrap();
+    let mut p = probe(dir.path(), url, &credentials("tok", HOUR_MS), "");
+    let mut cfg = (*p.provider.cfg()).clone();
+    let home = home.path().to_string_lossy().into_owned();
+    cfg.env.insert("HOME".into(), home);
+    p.provider = Arc::new(ClaudeProvider::new(cfg.clone()));
+    assert_eq!(p.fetch().await.unwrap().email, None);
+    std::fs::write(dir.path().join(".claude.json"), account("dir@x.io")).unwrap();
+    assert_eq!(p.fetch().await.unwrap().email.as_deref(), Some("dir@x.io"));
+    cfg.env.insert("CLAUDE_CONFIG_DIR".into(), String::new());
+    assert_eq!(account_email(&cfg).as_deref(), Some("home@x.io"));
+}
+
 /// An expired, a refused and a refresh-only login are each renewed once.
 #[tokio::test]
 async fn a_stale_login_is_renewed_by_claude() {

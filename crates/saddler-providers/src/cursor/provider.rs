@@ -153,8 +153,6 @@ pub struct CursorProvider {
     pool: Arc<Pool>,
     auth: RwLock<Option<Arc<Auth>>>,
     pub(super) key_events: broadcast::Sender<CursorKeyEvent>,
-    /// Serializes session refresh and key rotation.
-    auth_lock: tokio::sync::Mutex<()>,
     /// The bearer the key was last exchanged for.
     #[cfg(feature = "remote-auth")]
     pub(super) exchanged: tokio::sync::Mutex<Option<crate::cursor::remote_auth::Exchanged>>,
@@ -172,7 +170,6 @@ impl CursorProvider {
             auth: RwLock::new(cfg.auth(&key_events)),
             pool: Arc::new(Pool::new(Arc::new(cfg))),
             key_events,
-            auth_lock: tokio::sync::Mutex::new(()),
             #[cfg(feature = "remote-auth")]
             exchanged: tokio::sync::Mutex::default(),
             logins: Logins::default(),
@@ -266,7 +263,7 @@ impl CursorProvider {
     /// not signed in. A turn never refreshes at the same time.
     pub async fn session(&self) -> Option<CursorSession> {
         let auth = self.auth()?;
-        let _g = self.auth_lock.lock().await;
+        let _g = self.logins.auth_lock.lock().await;
         auth.current().await
     }
 
@@ -332,7 +329,7 @@ impl CursorProvider {
     pub async fn logout(&self) -> Result<(), ProviderError> {
         let auth = self.auth().ok_or_else(no_auth_file)?;
         self.logins.cancel(None).await;
-        let _g = self.auth_lock.lock().await;
+        let _g = self.logins.auth_lock.lock().await;
         auth.logout().await.map_err(ProviderError::failed)?;
         if self.cfg().api_key.trim().is_empty() {
             self.pool.close().await;

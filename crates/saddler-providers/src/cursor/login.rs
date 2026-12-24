@@ -29,6 +29,10 @@ pub const KEY_TTL_MS: i64 = 90 * 24 * 3600 * 1000;
 pub const DEFAULT_KEY_NAME: &str = "saddler";
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the optional account email may hold up a session.
+const EMAIL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the dashboard is asked again for an email it did not give.
+const EMAIL_RETRY_MS: i64 = 3600 * 1000;
 /// Sessions and keys are renewed this long before they expire.
 const REFRESH_LEEWAY_MS: i64 = 7 * 24 * 3600 * 1000;
 
@@ -47,6 +51,8 @@ pub struct AuthEndpoints {
     pub list_keys: String,
     /// Revokes a minted key.
     pub revoke_key: String,
+    /// Names the account when the sign-in does not.
+    pub get_me: String,
 }
 
 impl Default for AuthEndpoints {
@@ -59,6 +65,7 @@ impl Default for AuthEndpoints {
             mint_key: format!("{dash}/CreateUserApiKey"),
             list_keys: format!("{dash}/ListUserApiKeys"),
             revoke_key: format!("{dash}/RevokeUserApiKey"),
+            get_me: format!("{dash}/GetMe"),
         }
     }
 }
@@ -73,7 +80,7 @@ pub struct CursorSession {
     /// The session refresh token.
     #[serde(rename = "refreshToken")]
     pub refresh: String,
-    /// The signed-in email.
+    /// The signed-in email; empty when Cursor does not name one.
     pub email: String,
     /// The API key minted from the session; bridges run on it.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -284,6 +291,8 @@ pub(crate) struct Auth {
     pub(crate) path: PathBuf,
     key_name: String,
     events: broadcast::Sender<CursorKeyEvent>,
+    /// The access token last used to ask for the email, and when (unix ms).
+    email_asked: Mutex<Option<(String, i64)>>,
 }
 
 impl Auth {
@@ -303,6 +312,7 @@ impl Auth {
             path,
             key_name: key_name.to_owned(),
             events,
+            email_asked: Mutex::new(None),
         }
     }
 
@@ -525,8 +535,8 @@ impl Auth {
         }
     }
 
-    /// The saved session, refreshed when its JWT nears expiry and with a
-    /// current key.
+    /// The saved session, refreshed when its JWT nears expiry, with a current
+    /// key and, when Cursor names one, an email.
     pub(crate) async fn current(&self) -> Option<CursorSession> {
         let mut s = read_session(&self.path)?;
         if !s.refresh.is_empty() && session_needs_refresh(&s.access, now_ms()) {
@@ -544,7 +554,44 @@ impl Auth {
                 Err(e) => tracing::warn!("refresh cursor session: {e}"),
             }
         }
-        Some(self.ensure_key(s).await)
+        let mut s = self.ensure_key(s).await;
+        self.ensure_email(&mut s).await;
+        Some(s)
+    }
+
+    /// Fills and saves a missing email from the dashboard, asking at most
+    /// once per [`EMAIL_RETRY_MS`] for a session.
+    async fn ensure_email(&self, s: &mut CursorSession) {
+        if !s.email.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        {
+            let mut asked = self.email_asked.lock();
+            if matches!(&*asked, Some((access, at)) if *access == s.access && now < at + EMAIL_RETRY_MS)
+            {
+                return;
+            }
+            *asked = Some((s.access.clone(), now));
+        }
+        match tokio::time::timeout(EMAIL_TIMEOUT, self.fetch_email(&s.access)).await {
+            Ok(Ok(email)) if !email.is_empty() => {
+                s.email = email;
+                self.save(s);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("read cursor account email: {e}"),
+            Err(_) => tracing::warn!("read cursor account email: timed out"),
+        }
+    }
+
+    /// The account's email from the dashboard; empty when it names none.
+    async fn fetch_email(&self, access: &str) -> Result<String, String> {
+        let raw = self
+            .dashboard(&self.endpoints.get_me, access, "{}".into())
+            .await?;
+        let m: Map<String, Value> = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        Ok(str_field(&m, &["email", "userEmail", "user_email"]))
     }
 
     /// Saves the polled session and mints its key.
@@ -590,6 +637,9 @@ struct State {
 #[derive(Default)]
 pub(crate) struct Logins {
     state: tokio::sync::Mutex<State>,
+    /// Serializes everything that writes the token file: session refresh, key
+    /// rotation, the email, sign-in and sign-out.
+    pub(crate) auth_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Logins {
@@ -618,6 +668,7 @@ impl Logins {
         });
         st.cur = Some(p.clone());
         let login = p.login.clone();
+        let auth_lock = self.auth_lock.clone();
         tokio::spawn(async move {
             let polled = tokio::select! {
                 _ = p.cancel.cancelled() => Err("Cursor sign-in was canceled".to_owned()),
@@ -625,7 +676,10 @@ impl Logins {
                 s = auth.poll(&pkce) => Ok(s),
             };
             let res = match polled {
-                Ok(s) => auth.complete(s).await,
+                Ok(s) => {
+                    let _g = auth_lock.lock().await;
+                    auth.complete(s).await
+                }
                 Err(e) => Err(e),
             };
             *p.result.lock() = Some(res);

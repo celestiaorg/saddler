@@ -106,8 +106,19 @@ impl UsageProbe for ClaudeUsage {
                 answer = self.usage(&next).await?;
             }
         }
-        parse_usage(&body(answer)?)
+        let mut q = parse_usage(&body(answer)?)?;
+        q.email = account_email(&self.provider.cfg());
+        Ok(q)
     }
+}
+
+/// The account Claude Code last signed in, from its `.claude.json`: the login
+/// itself does not name one.
+fn account_email(cfg: &ClaudeConfig) -> Option<String> {
+    let dir = cfg.var("CLAUDE_CONFIG_DIR").or_else(|| cfg.var("HOME"))?;
+    let raw = std::fs::read(PathBuf::from(dir).join(".claude.json")).ok()?;
+    let m: Obj = serde_json::from_slice(&raw).ok()?;
+    string(object(&m, &["oauthAccount"])?, &["emailAddress"])
 }
 
 /// Claude Code's stored OAuth tokens.
