@@ -40,7 +40,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use saddler_core::attach::images_in_marker_order;
 use saddler_core::message::blank_input;
-use saddler_core::permission::server_tools;
+use saddler_core::permission::{allows_server, server_tools};
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, Flags, McpServerStatus, PermissionMode,
     ProviderError, TurnContext, TurnRequest, TurnResult, UserImage, standing_in_user_prompt,
@@ -49,7 +49,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::codex::approvals::{self, FileItems, McpRules, allows_server, approval_policy, approval_tool};
+use crate::codex::approvals::{self, FileItems, McpRules, approval_policy, approval_tool};
 use crate::codex::client::Client;
 use crate::codex::items::{TurnState, item_completed, item_started, turn_usage};
 use crate::codex::mcp::{McpServer, config_overrides};
@@ -606,6 +606,11 @@ async fn consume_turn(
         res.subtype = "error_during_execution".into();
         if !done.error.is_empty() {
             res.text = done.error;
+            // `classify` shows stderr first, which is often an unrelated
+            // warning. An expired login is only recognizable there.
+            if !matches!(saddler_core::error::classify(None, &res).kind, ErrorKind::LoginExpired(_)) {
+                res.stderr.clear();
+            }
         }
     } else if req.output_schema.is_some() {
         structured_answer(&mut res, &last_message);
@@ -626,7 +631,8 @@ async fn consume_turn(
 }
 
 /// Parses the schema-bound final message into `structured_output`; an answer
-/// that is not JSON fails the turn rather than passing as free text.
+/// that is not JSON fails the turn rather than passing as free text. The turn
+/// itself completed, so its stderr is dropped: `classify` would show it first.
 pub fn structured_answer(res: &mut TurnResult, last_message: &str) {
     match serde_json::from_str(last_message.trim()) {
         Ok(v) => {
@@ -637,6 +643,7 @@ pub fn structured_answer(res: &mut TurnResult, last_message: &str) {
             res.is_error = true;
             res.subtype = "error_structured_output".into();
             res.text = format!("codex: final message is not JSON ({e}): {last_message}");
+            res.stderr.clear();
         }
     }
 }

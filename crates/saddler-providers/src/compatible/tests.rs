@@ -183,6 +183,14 @@ fn tool_allowed_cases() {
         "mcp__app__ask",
         &req(None, Some(&["ask"]))
     ));
+    for (name, want) in [
+        ("mcp__app__ask", true),
+        ("mcp__other__ask", false),
+        ("ask", false),
+    ] {
+        let got = tool_allowed_on_turn(name, &req(None, Some(&["mcp__app__*"])));
+        assert_eq!(got, want, "{name}");
+    }
     assert_eq!(harness::bare_name("mcp__app__ask_user"), "ask_user");
     assert_eq!(harness::bare_name("mcp__odd"), "mcp__odd");
 }

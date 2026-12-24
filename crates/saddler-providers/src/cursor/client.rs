@@ -274,9 +274,9 @@ pub struct LocalOptions {
     /// rejected with `cannot decode field sdk.v1.LocalAgentOptions.cwd`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cwd: Vec<String>,
-    /// Ambient Cursor config layers as SETTING_SOURCE_* names. An empty list
-    /// does NOT mean "load nothing": the bridge maps length 0 to SDK
-    /// defaults. Name the layers you want ([`SETTING_SOURCES_MINIMAL`]).
+    /// Ambient Cursor config layers as SETTING_SOURCE_* names. An empty
+    /// list loads none of them, not even the repo's rules. Name the layers
+    /// you want ([`SETTING_SOURCES_DEFAULT`], [`SETTING_SOURCES_MINIMAL`]).
     #[serde(rename = "settingSources", skip_serializing_if = "Vec::is_empty")]
     pub setting_sources: Vec<String>,
     /// Always sent as `enabled:false`: omitted, a per-user
@@ -287,18 +287,17 @@ pub struct LocalOptions {
 }
 
 /// Load `.cursor` config from the repository.
-#[cfg(test)]
 pub const SETTING_SOURCE_PROJECT: &str = "SETTING_SOURCE_PROJECT";
 /// Load the user's `~/.cursor` config.
-#[cfg(test)]
 pub const SETTING_SOURCE_USER: &str = "SETTING_SOURCE_USER";
 /// Load managed (MDM) config only.
 pub const SETTING_SOURCE_MDM: &str = "SETTING_SOURCE_MDM";
 
+/// What a turn loads by default: a repo's rules are project context.
+pub const SETTING_SOURCES_DEFAULT: &[&str] = &[SETTING_SOURCE_PROJECT, SETTING_SOURCE_USER];
 /// The narrowest layers a client can ask for: MDM is empty on machines without
 /// managed config, so naming only it suppresses user and project config.
-/// Not the default (a repo's .cursor/rules and AGENTS.md are project
-/// context); used for `CursorConfig::strict_config`.
+/// Used for `CursorConfig::strict_config`.
 pub const SETTING_SOURCES_MINIMAL: &[&str] = &[SETTING_SOURCE_MDM];
 
 /// `enabled` is never omitted: the wire value must be `false`.
@@ -326,10 +325,6 @@ pub struct AgentOptions {
     /// MCP servers by config key; tools appear as `mcp__<key>__<tool>`.
     #[serde(rename = "mcpServers", skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServer>,
-    /// "agent" (default) or "plan" (read-only): the closest Cursor offers to
-    /// per-turn tool scoping.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub mode: String,
     /// Built-ins removed from the model's toolset (proto field 11). The
     /// bridge does not keep it across a resume, so every request sends it.
     #[serde(rename = "disallowedTools", skip_serializing_if = "Vec::is_empty")]
@@ -340,6 +335,20 @@ pub struct AgentOptions {
 /// todos and background processes as their own tools pass these in
 /// [`crate::cursor::CursorConfig::disallowed_tools`].
 pub const DISALLOWED_BUILTINS: [&str; 3] = ["updateTodos", "readTodos", "await"];
+
+/// The built-ins that can change files, removed on a read-only turn. `task`
+/// because subagents keep their own tools whatever the parent's are. Not
+/// Cursor's plan mode: that also refuses the app's MCP tools.
+pub const WRITE_BUILTINS: [&str; 6] = [
+    "edit",
+    "delete",
+    "applyAgentDiff",
+    "generateImage",
+    "task",
+    SHELL_BUILTIN,
+];
+/// Cursor's shell, stdin writes included.
+pub const SHELL_BUILTIN: &str = "shell";
 
 /// The `Steer` outcome meaning the message reached the running turn.
 pub const STEER_COMPLETE_DELIVERED: &str = "OUTCOME_COMPLETE_DELIVERED";

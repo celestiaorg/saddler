@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
-    AgentEvent, ErrorKind, HostMcp, OutputSchema, PermissionAbandoned, PermissionAsker,
+    AgentEvent, ErrorKind, HostMcp, McpAttach, OutputSchema, PermissionAbandoned, PermissionAsker,
     PermissionDecision, PermissionMode, PermissionRequest, Provider, Steer, SteerInbox,
     TurnContext, TurnRequest, TurnResult, UserImage,
 };
@@ -245,6 +245,221 @@ while next; do :; done
         answered(&log, "912", "no"),
         "not the host server: shell rule"
     );
+}
+
+/// `mcp__<server>__*` approves every tool of that server, in `Ask` without
+/// asking, but no shell call named like one and no other server.
+#[tokio::test]
+async fn a_server_wildcard_approves_its_tools() {
+    for mode in [PermissionMode::Deny, PermissionMode::Ask] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{}{}{}{}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#,
+            ask(
+                900,
+                r#"{"toolCallId":"t1","title":"linear_search","kind":"other","rawInput":{}}"#
+            ),
+            ask(
+                901,
+                r#"{"toolCallId":"t2","title":"app_lookup","kind":"other","rawInput":{}}"#
+            ),
+            ask(
+                902,
+                r#"{"toolCallId":"t3","title":"mail_send","kind":"other","rawInput":{}}"#
+            ),
+            ask(
+                903,
+                r#"{"toolCallId":"t4","name":"linear_search","kind":"execute","rawInput":{"command":"rm -rf /"}}"#
+            ),
+        );
+        let p = fake(dir.path(), CAPS, &body);
+        let server = |name: &str| McpAttach {
+            name: name.into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            ..Default::default()
+        };
+        let req = TurnRequest {
+            prompt: "x".into(),
+            host_mcp: host("http://127.0.0.1:1/t/mcp"),
+            mcp_servers: vec![server("linear"), server("mail")],
+            allowed_tools: Some(vec!["mcp__linear__*".into(), "mcp__app__*".into()]),
+            permission_mode: mode,
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        let approver = Arc::new(Approver::default());
+        let mut cx = cx(&EventRecorder::default());
+        cx.permissions = Some(approver.clone());
+        run(&p, req, cx).await.unwrap();
+        let log = logged(dir.path());
+        assert!(answered(&log, "900", "once"), "{mode:?}: allowed server");
+        assert!(answered(&log, "901", "once"), "{mode:?}: host server");
+        let asked = approver.asked.lock().unwrap().len();
+        if mode == PermissionMode::Ask {
+            assert_eq!(asked, 2, "the other server and the shell call");
+        } else {
+            assert_eq!(asked, 0);
+            assert!(answered(&log, "902", "no"), "other server");
+            assert!(answered(&log, "903", "no"), "spoofed shell call");
+        }
+    }
+}
+
+/// A server whose name extends an allowed one is a different server, however
+/// the agent spells the call and whichever is listed first.
+#[tokio::test]
+async fn a_server_wildcard_does_not_cover_a_longer_server_name() {
+    let calls = [
+        "linear_admin_delete_all",
+        "linear_admin__delete_all",
+        "mcp_linear_admin_delete_all",
+        "app_x_wipe",
+        "app__two__wipe",
+    ];
+    for names in [
+        ["linear", "linear_admin", "app_x", "app__two"],
+        ["app__two", "app_x", "linear_admin", "linear"],
+    ] {
+        for mode in [PermissionMode::Deny, PermissionMode::Ask] {
+            let dir = tempfile::tempdir().unwrap();
+            let asks: String = (900..)
+                .zip(calls)
+                .map(|(id, title)| {
+                    ask(
+                        id,
+                        &format!(
+                            r#"{{"toolCallId":"t{id}","title":"{title}","kind":"other","rawInput":{{}}}}"#
+                        ),
+                    )
+                })
+                .collect();
+            let body = format!(
+                r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{asks}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#
+            );
+            let p = fake(dir.path(), CAPS, &body);
+            let req = TurnRequest {
+                prompt: "x".into(),
+                host_mcp: host("http://127.0.0.1:1/t/mcp"),
+                mcp_servers: names
+                    .map(|name| McpAttach {
+                        name: name.into(),
+                        url: "http://127.0.0.1:1/mcp".into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                allowed_tools: Some(vec!["mcp__linear__*".into(), "mcp__app__*".into()]),
+                permission_mode: mode,
+                cwd: dir.path().into(),
+                ..Default::default()
+            };
+            let approver = Arc::new(Approver::default());
+            let mut cx = cx(&EventRecorder::default());
+            cx.permissions = Some(approver.clone());
+            run(&p, req, cx).await.unwrap();
+            let asked = approver.asked.lock().unwrap().len();
+            if mode == PermissionMode::Ask {
+                assert_eq!(asked, calls.len(), "{names:?}");
+            } else {
+                assert_eq!(asked, 0);
+                let log = logged(dir.path());
+                for (id, call) in (900..).zip(calls) {
+                    assert!(answered(&log, &id.to_string(), "no"), "{names:?}: {call}");
+                }
+            }
+        }
+    }
+}
+
+/// A name that fits several servers runs unasked only when all of them grant
+/// it, by wildcard or by exact name; OpenCode spells `mail.admin` `mail_admin`.
+#[tokio::test]
+async fn an_ambiguous_mcp_name_needs_every_server_allowed() {
+    let calls = [
+        ("github_search_repositories", false),
+        ("mail_admin_delete_all", false),
+        ("app_x_wipe", false),
+        ("docs_v2_read", true),
+        ("wiki.v2_read", true),
+        ("wiki_v2_read", true),
+    ];
+    for mode in [PermissionMode::Deny, PermissionMode::Ask] {
+        let dir = tempfile::tempdir().unwrap();
+        let asks: String = (900..)
+            .zip(calls)
+            .map(|(id, (title, _))| {
+                ask(
+                    id,
+                    &format!(
+                        r#"{{"toolCallId":"t{id}","title":"{title}","kind":"other","rawInput":{{}}}}"#
+                    ),
+                )
+            })
+            .collect();
+        let body = format!(
+            r#"next; reply "$(id_of "$line")" '{{"sessionId":"s1"}}'
+next; p=$(id_of "$line")
+{asks}reply "$p" '{{"stopReason":"end_turn"}}'
+while next; do :; done
+"#
+        );
+        let p = fake(dir.path(), CAPS, &body);
+        let req = TurnRequest {
+            prompt: "x".into(),
+            host_mcp: host("http://127.0.0.1:1/t/mcp"),
+            mcp_servers: [
+                "github",
+                "github_search",
+                "mail",
+                "mail.admin",
+                "app_x",
+                "docs",
+                "docs_v2",
+                "wiki.v2",
+            ]
+            .map(|name| McpAttach {
+                name: name.into(),
+                url: "http://127.0.0.1:1/mcp".into(),
+                ..Default::default()
+            })
+            .into(),
+            allowed_tools: Some(
+                [
+                    "mcp__github_search__*",
+                    "mcp__mail__*",
+                    "mcp__app_x__*",
+                    "mcp__docs__v2_read",
+                    "mcp__docs_v2__*",
+                    "mcp__wiki.v2__*",
+                ]
+                .map(String::from)
+                .into(),
+            ),
+            permission_mode: mode,
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        let approver = Arc::new(Approver::default());
+        let mut cx = cx(&EventRecorder::default());
+        cx.permissions = Some(approver.clone());
+        run(&p, req, cx).await.unwrap();
+        let log = logged(dir.path());
+        for (id, (call, ok)) in (900..).zip(calls) {
+            if ok || mode == PermissionMode::Deny {
+                let want = if ok { "once" } else { "no" };
+                assert!(answered(&log, &id.to_string(), want), "{mode:?}: {call}");
+            }
+        }
+        let asked = approver.asked.lock().unwrap().len();
+        assert_eq!(asked, if mode == PermissionMode::Ask { 3 } else { 0 });
+    }
 }
 
 #[tokio::test]
@@ -1079,6 +1294,11 @@ while next; do :; done
     );
     let p = fake(dir.path(), CAPS, &body);
     assert_eq!(p.locate().unwrap(), PathBuf::from("/bin/sh"));
+    std::fs::write(dir.path().join("opts"), r#"{"sessionId":"s1"}"#).unwrap();
+    assert!(p.models().await.unwrap().is_empty());
+    std::fs::write(dir.path().join("opts"), OPTIONS).unwrap();
+    let models = p.models().await.unwrap();
+    assert_eq!(models.len(), 2, "an empty probe is not cached");
     let st = p.status().await;
     assert!(st.installed && st.authenticated, "{st:?}");
     assert_eq!(
@@ -1104,7 +1324,7 @@ while next; do :; done
         .iter()
         .filter(|l| l.contains(r#""method":"initialize""#))
         .count();
-    assert_eq!(inits, 1, "models() reused the status probe");
+    assert_eq!(inits, 3, "models() reused the status probe");
     assert_eq!(p.model_label("fake/b"), "Fake B");
     assert_eq!(p.model_label("other"), "other");
     assert_eq!(p.cached_models().len(), 2);

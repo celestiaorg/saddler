@@ -19,17 +19,30 @@ pub const PROMPT_TOOL_NAME: &str = "permission_request";
 
 /// The bare tool names a turn's allowlist
 /// ([`crate::TurnRequest::allowed_tools`]) grants on the MCP server `server`:
-/// its `mcp__<server>__<tool>` entries. `None` stays unrestricted; `Some` is
-/// always a (possibly empty) restriction. Every harness gates the host
-/// server's tools with this one rule.
+/// its `mcp__<server>__<tool>` entries. `None` is unrestricted: no allowlist,
+/// or one that grants the whole server ([`allows_server`]); `Some` is always a
+/// (possibly empty) restriction. Every harness gates the host server's tools
+/// with this one rule.
 pub fn server_tools(server: &str, allowed_tools: Option<&[String]>) -> Option<BTreeSet<String>> {
     let prefix = format!("mcp__{server}__");
-    allowed_tools.map(|a| {
-        a.iter()
-            .filter_map(|t| t.strip_prefix(&prefix))
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .collect()
+    allowed_tools
+        .filter(|a| !allows_server(a, server))
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.strip_prefix(&prefix))
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+/// Whether the allowlist grants every tool of the MCP server `server`
+/// (`mcp__<server>` or `mcp__<server>__*`).
+pub fn allows_server(allowed: &[String], server: &str) -> bool {
+    allowed.iter().any(|a| {
+        a.strip_prefix("mcp__")
+            .and_then(|a| a.strip_prefix(server))
+            .is_some_and(|rest| matches!(rest, "" | "__*"))
     })
 }
 
@@ -192,6 +205,15 @@ mod tests {
             Some(BTreeSet::new()),
             "no mcp__app__ names: scope to nothing, not unrestricted"
         );
+        for whole in ["mcp__app", "mcp__app__*"] {
+            let allowed = [whole.to_owned()];
+            assert_eq!(server_tools("app", Some(&allowed)), None, "{whole}");
+            assert_eq!(
+                server_tools("apps", Some(&allowed)),
+                Some(BTreeSet::new()),
+                "{whole}"
+            );
+        }
     }
 
     #[test]

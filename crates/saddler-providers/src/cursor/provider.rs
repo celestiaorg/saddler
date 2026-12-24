@@ -45,7 +45,7 @@ const CAPS: ProviderCaps = ProviderCaps {
     images: true,
     // createPlan and the built-ins cannot be turned off.
     can_disable_tools: false,
-    read_only: ReadOnlySupport::Mode,
+    read_only: ReadOnlySupport::Tools,
     max_turns: false,
     partials: true,
     user_mcp: McpTransports {
@@ -114,9 +114,9 @@ pub struct CursorConfig {
     /// Turns off Cursor's filesystem skills (`getAgentSkills` returns `[]`),
     /// for apps that serve skills themselves.
     pub disable_skills: bool,
-    /// Suppresses ambient Cursor config (`~/.cursor` and the repo's own
-    /// `.cursor/rules` + `AGENTS.md`). Off by default: a repo's rules are
-    /// project context.
+    /// Skips ambient Cursor config: `~/.cursor` and the repo's own rules,
+    /// skills, subagents, hooks and MCP servers. Off by default: a repo's
+    /// rules are project context.
     pub strict_config: bool,
     /// Built-in tools removed from every agent, e.g.
     /// [`crate::cursor::DISALLOWED_BUILTINS`].

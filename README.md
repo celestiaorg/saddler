@@ -100,9 +100,11 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   - Codex gets the host entries as `enabled_tools`, and runs in a read-only
     sandbox when the list (empty included) has no `Edit`/`Write`/`NotebookEdit`.
   - Cursor has no per-run allowlist. A list without Edit/Write/NotebookEdit
-    runs Cursor's plan mode; the MCP server still enforces the host tools.
-  - ACP approves the listed tools and approves the agent's reads and writes
-    inside its own saddler-owned settings dir. It does not read scoped rules
+    removes the builtins that write files, the shell (unless the list has a
+    bare `Bash`) and subagents; the MCP server still enforces the host tools.
+  - ACP approves the listed tools (`mcp__linear__*` for a whole server) and
+    the agent's reads and writes inside its own saddler-owned settings dir. It
+    does not read scoped rules
     such as `Bash(git diff:*)`: those commands are refused, or asked about
     under `Ask`. Tools that would always be refused are denied in the agent's
     own config, so the agent carries on without them.
@@ -113,11 +115,12 @@ harnesses, a real MCP server, SQLite transcripts, history rebuild and fork).
   [Permissions](#permissions)).
 - **Read-only turns.** `TurnRequest.read_only` holds every harness back from
   writing, whatever the allowlist and `permission_mode` say. How strictly is
-  `caps().read_only`: `Sandbox` (Codex), `Tools` (Claude, OpenCode,
+  `caps().read_only`: `Sandbox` (Codex), `Tools` (Cursor
+  runs without its edit, shell and subagent tools; Claude, OpenCode,
   Antigravity and Grok refuse edits and the shell, except what a human
   approves and, on Claude, commands the list scopes, `Bash(git diff:*)`),
-  `Mode` (Cursor's plan mode, which the model follows, and ACP agents you
-  describe, whose refusals no live test has confirmed). The app's own tools are not covered: list only read-only ones.
+  `Mode` (ACP agents you describe, whose refusals no live test has
+  confirmed). The app's own tools are not covered: list only read-only ones.
 - **History.** Claude, Codex, Cursor and ACP keep the conversation
   themselves; `compatible` rebuilds input from the stored transcript.
   `saddler::session::Sessions` handles both, plus provider switches, forks
@@ -144,7 +147,7 @@ Capabilities at a glance (`ProviderCaps`):
 | `partials` | yes | yes | yes | yes | yes |
 | `user_mcp` (extra servers) | http, stdio | http, stdio | http, stdio | http, stdio | none |
 | `structured_output` | yes | yes | yes | no | yes |
-| `read_only` | `Tools` | `Sandbox` | `Mode` | `Tools` (your own: `Mode`) | `Tools` |
+| `read_only` | `Tools` | `Sandbox` | `Tools` | `Tools` (your own: `Mode`) | `Tools` |
 | `browser_login` | no | yes | yes | no | with a `ChatGptLogin` |
 | `install` | no | no | yes | no | no |
 
@@ -277,7 +280,7 @@ bridge in this order:
 2. `$CURSOR_SDK_BRIDGE_BIN`, Cursor's documented override. A standalone
    `cursor/sdk-bridge` release binary works here.
 3. `<install_dir>/cursor-bridge`, written by `CursorProvider::install`. It
-   downloads the pinned `cursor-sdk` wheel (1.5.6) from PyPI and checks it
+   downloads the pinned `cursor-sdk` wheel (1.7.0) from PyPI and checks it
    against the sha256 recorded at pin time.
 
 The `install_dir` bridge is always patched so that `attribute_commits` and
@@ -319,14 +322,14 @@ turns running on it end. `close_when_idle()` does that for every bridge, e.g.
 after `install`.
 
 Other config: `logs_dir` (bridge logs and pidfiles, so a restarted app reaps
-bridges a crash left), `strict_config` (ignore `~/.cursor` and the repo's
-`.cursor/rules` and `AGENTS.md`), `disallowed_tools` (e.g.
-`cursor::DISALLOWED_BUILTINS`), `env` / `env_scrub`.
+bridges a crash left), `strict_config` (skip `~/.cursor` and the repo's
+rules, skills, subagents, hooks and MCP servers, all loaded by default),
+`disallowed_tools` (e.g. `cursor::DISALLOWED_BUILTINS`), `env` / `env_scrub`.
 
 Cursor has no system prompt API, so the system prompt goes into the first
 user message of each agent. It has no permission prompts either:
 `permission_mode` does not apply, and Cursor's builtins run unprompted
-(a read-only allowlist selects plan mode).
+(a read-only turn or allowlist removes the ones that write).
 
 ### ACP agents (OpenCode, Antigravity, Grok)
 
@@ -353,8 +356,8 @@ user message of each agent. It has no permission prompts either:
   like `<agent id>:<session id>`. `flags["effort"]` sets the agent's thought
   level. A read-only allowlist does not change the agent's mode; set
   `flags["mode"]` (e.g. `plan`) to pick one. `models()` spawns the agent to
-  read its catalog and caches it for 5 minutes. `Deny` and `read_only` hold
-  for the agent's own edit, shell, fetch and subagent tools. No structured
+  read its catalog and caches a non-empty one for 5 minutes. `Deny` and
+  `read_only` hold for the agent's own edit, shell, fetch and subagent tools. No structured
   output.
 - **Usage.** `session/prompt` usage is normalised to uncached input: Grok's
   `inputTokens` includes cached input, OpenCode leaves thinking out of
@@ -517,8 +520,10 @@ let status = provider.wait_login(&pending.login_id).await?;
   refused and refreshes it. Refresh tokens are single-use: keep one
   `ChatGptLogin` per file and call `shutdown()` before exiting, which waits
   for a running refresh to be saved.
-- **Models.** Set `CompatibleProvider::models`: the ChatGPT route's own list
-  is not in the format `models()` reads.
+- **Models.** Set `CompatibleProvider::models`, e.g. to what
+  `ChatGptLogin::models()` returns: the account's models, fetched on each
+  call. The ChatGPT route's own list is not in the format the provider's
+  `models()` reads.
 
 ## Guides
 
@@ -968,7 +973,8 @@ two around a `Recorder`.
    and an app may change it when the user picks another provider.
 3. When a handle is known to be useless (another machine, a changed system
    prompt), `invalidate_handle(session)` makes the next turn start from the
-   transcript.
+   transcript. To start fresh in the same chat, also set `history_after_id`
+   to its last message, on that turn and the ones after it.
 
 Its state lives in the session `config` under the `saddler` key (the owning
 provider id, a pending native fork); leave that key alone.
@@ -1003,7 +1009,8 @@ turn. Give it `cx.history = Some(Arc::new(StoreHistory::new(store)))`, set
 `session_id`, and set `user_message_id` to the user row the app just wrote
 (the rebuild skips it and appends `prompt` itself). An empty
 `user_message_id` keeps every row. `history_after_id` drops
-everything up to a message.
+everything through a message (`Sessions` applies it to native providers'
+preambles too).
 
 **Fork.** `SessionStore::fork(session, at_message, NewSession)` makes a new
 session sharing the prefix. For `App` providers, run the next turn on the
@@ -1094,7 +1101,7 @@ What each `AgentEvent` means for a UI, and what the `Recorder` keeps:
 | `ToolResult` | A tool finished; pairs with its `Step` by `id`. | `tool_result` block (user message) |
 | `Usage` | The latest context footprint, for a context meter. | no |
 | `Notice` | Status text (API retry, ...). | no |
-| `Compact` | Context compaction `started` / `done`. | `compact` block (done only) |
+| `Compact` | Context compaction `started` / `done` / `failed`. | `compact` block (done only) |
 | `User` | A delivered plain steer; `images` come without their bytes. | user message |
 | `Fallback` | The model handed off and/or earlier frames (by `uuid`) are void. | retraction + `fallback` block |
 | `PlanProposal` | A plan from Cursor's `createPlan`, for an approval UI. | no |

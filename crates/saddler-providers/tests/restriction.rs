@@ -160,8 +160,8 @@ async fn codex_enables_only_ok() {
 }
 
 /// Cursor has no per-run allowlist: the host server goes inline unfiltered,
-/// a list without Edit/Write runs in plan mode, and the server itself
-/// refuses `secret`.
+/// a list without Edit/Write only loses the built-ins that write, and the
+/// server itself refuses `secret`.
 #[tokio::test]
 async fn cursor_relies_on_the_server_allowlist() {
     let (_server, tools, mcp, _reg) = serve_tools().await;
@@ -171,7 +171,7 @@ async fn cursor_relies_on_the_server_allowlist() {
     assert_eq!(servers["app"].http.as_ref().unwrap().url, mcp.url);
     assert!(
         cursor::read_only_allowlist(&req),
-        "no Edit/Write: plan mode"
+        "no Edit/Write: read-only"
     );
     assert_server_refuses_secret(&mcp, &tools).await;
 }
@@ -319,7 +319,7 @@ fn read_only_overrides_the_allowlist() {
         codex::runner::sandbox_for(&read_only(), true).0,
         "read-only"
     );
-    assert!(cursor::read_only_allowlist(&read_only()), "plan mode");
+    assert!(cursor::read_only_allowlist(&read_only()));
 }
 
 #[tokio::test]

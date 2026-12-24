@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::display::{create_plan_body, summarize_tool_input};
 use parking_lot::Mutex;
-use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
+use saddler_core::event::{COMPACT_DONE, COMPACT_FAILED, COMPACT_STARTED};
 use saddler_core::{
     AgentEvent, EventSink, Flags, TokenUsage as MeterUsage, ToolResultEvent, ToolStep, TurnResult,
 };
@@ -84,6 +84,9 @@ pub(crate) struct Fold {
     pub(crate) compact_pre_fill: i64,
     pub(crate) compact_summary: String,
     compact_emitted: bool,
+    /// The baseline and tool waves before the running compaction, put back
+    /// if it fails.
+    compact_undo: Option<(Option<TokenUsage>, i64)>,
     /// Tool batches separated by model output. Cursor's usage sums every
     /// model call in the loop; waves + 1 ≈ model calls, so the meter can
     /// scale cumulative billing back to a last-call fill.
@@ -230,6 +233,7 @@ impl Turn {
         f.compact_baseline = None;
         f.compact_pre_fill = 0;
         f.compact_summary.clear();
+        f.compact_undo = None;
         f.stepped_calls = None;
         f.create_plan_args = None;
         f.open_calls.clear();
@@ -579,7 +583,20 @@ impl Turn {
         let (kind, body) = parse_interaction_type(raw);
         match kind.as_str() {
             DELTA_SUMMARY_STARTED => self.begin_compact(f),
-            DELTA_SUMMARY_COMPLETED => self.finish_compact(f),
+            DELTA_SUMMARY_COMPLETED => {
+                #[derive(Deserialize, Default)]
+                #[serde(default)]
+                struct P {
+                    #[serde(deserialize_with = "crate::cursor::wire::null_default")]
+                    failed: bool,
+                }
+                let p: P = crate::cursor::wire::decode_struct(&body).unwrap_or_default();
+                if p.failed {
+                    self.fail_compact(f);
+                } else {
+                    self.finish_compact(f);
+                }
+            }
             DELTA_SUMMARY => {
                 #[derive(Deserialize, Default)]
                 #[serde(default)]
@@ -618,6 +635,7 @@ impl Turn {
         // before auto-compaction.
         self.flush_thinking(f);
         self.flush_text(f);
+        f.compact_undo = Some((f.compact_baseline, f.tool_waves));
         f.snapshot_compact_baseline();
         f.compact_emitted = false;
         f.compact_summary.clear();
@@ -662,6 +680,27 @@ impl Turn {
         if let Some(c) = f.usage_cumulative {
             self.emit_cursor_usage(f, c, false);
         }
+    }
+
+    /// The context is unchanged, so the meter goes on as if no compaction ran.
+    fn fail_compact(&self, f: &mut Fold) {
+        if f.compact_emitted {
+            return;
+        }
+        f.compact_emitted = true;
+        f.compact_summary.clear();
+        if let Some((baseline, waves)) = f.compact_undo.take() {
+            f.compact_baseline = baseline;
+            f.tool_waves += waves;
+        }
+        self.emit(AgentEvent::Compact {
+            status: COMPACT_FAILED.into(),
+            trigger: "auto".into(),
+            summary: String::new(),
+            pre_tokens: f.compact_pre_fill,
+            uuid: String::new(),
+            parent: String::new(),
+        });
     }
 
     fn compact_card_tokens(&self, f: &Fold, u: Option<TokenUsage>) -> i64 {

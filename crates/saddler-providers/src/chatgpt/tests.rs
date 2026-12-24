@@ -175,6 +175,24 @@ impl Server {
                     ),
                 }
             }
+            path if path.starts_with("/models?client_version=") => {
+                assert_eq!(r.header("chatgpt-account-id"), k.workspace);
+                assert_eq!(r.header("originator"), "test-app");
+                let agents = r.headers.iter();
+                let agents = agents.filter(|(h, _)| h.eq_ignore_ascii_case("user-agent"));
+                assert_eq!(agents.count(), 1);
+                if r.header("authorization") != "Bearer access-two" {
+                    return (401, Value::Null);
+                }
+                (
+                    200,
+                    json!({"models": [
+                        {"slug": "gpt-b", "display_name": "GPT B", "visibility": "list"},
+                        {"slug": "internal", "display_name": "Internal", "visibility": "hide"},
+                        {"slug": "gpt-a", "visibility": "list"},
+                    ]}),
+                )
+            }
             _ => (404, Value::Null),
         }
     }
@@ -215,6 +233,7 @@ impl Fixture {
             issuer,
             ..ChatGptConfig::new(dir.path().join("data/chatgpt-auth.json"))
         });
+        auth.models_url = format!("{}/models?client_version=1", auth.cfg.issuer);
         auth.callback_ports = vec![0];
         auth.poll_margin = Duration::ZERO;
         tune(&mut auth);
@@ -456,6 +475,19 @@ async fn a_rejected_token_is_refreshed_once() {
         assert_eq!(a.access_token, "access-two");
     }
     assert_eq!(f.refreshes(), 1);
+}
+
+#[tokio::test]
+async fn models_lists_what_the_account_may_pick() {
+    let url = Auth::new(ChatGptConfig::new("unused")).models_url;
+    assert!(url.starts_with("https://chatgpt.com/backend-api/codex/models?client_version="));
+    let f = Fixture::new().await;
+    assert_eq!(f.login.models().await.unwrap_err().kind, ErrorKind::Auth);
+    f.connect().await;
+    let models = f.login.models().await.unwrap();
+    let models: Vec<_> = models.iter().map(|m| (&*m.id, &*m.label)).collect();
+    assert_eq!(models, [("gpt-b", "GPT B"), ("gpt-a", "gpt-a")]);
+    assert_eq!(f.refreshes(), 1, "the refused token is refreshed once");
 }
 
 /// OpenAI may refuse a token before it expires.

@@ -1436,6 +1436,35 @@ fn cursor_turn_ended_usage_is_per_call_footprint() {
 }
 
 #[test]
+fn cursor_failed_compact_leaves_the_meter_alone() {
+    const M_SUMMARY_FAILED: &str = r#"{"interactionUpdate":{"type":"summary-completed","update":{"type":"summary-completed","failed":true}}}"#;
+    let wave = tool_wave("c1", "shell", r#"{"command":"ls"}"#);
+    let run = |compact: &[&str]| {
+        let mut f = vec![M_PRE];
+        f.extend(wave.iter().map(String::as_str));
+        f.extend(compact);
+        f.extend([M_POST, M_FIN_POST]);
+        let (t, rec) = feed(spec("composer-2.5", false), &f);
+        (t.result().usage, compacts(&rec.all()))
+    };
+    let (plain, _) = run(&[]);
+    let (failed, cards) = run(&[M_SUMMARY_START, M_SUMMARY_FAILED]);
+    let statuses: Vec<&str> = cards.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(statuses, ["started", "failed"]);
+    assert_eq!(failed, plain);
+    // An earlier compaction's baseline survives a later failure.
+    let (once, _) = run(&[M_SUMMARY_START, M_SUMMARY_DONE]);
+    let (then_failed, _) = run(&[
+        M_SUMMARY_START,
+        M_SUMMARY_DONE,
+        M_SUMMARY_START,
+        M_SUMMARY_FAILED,
+    ]);
+    assert_eq!(then_failed, once);
+    assert_ne!(once, plain);
+}
+
+#[test]
 fn cursor_compact_baseline_skips_per_call_footprint() {
     let (t, _) = feed(
         spec("composer-2.5", false),

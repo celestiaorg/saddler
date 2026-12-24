@@ -273,7 +273,10 @@ impl Sessions {
     /// injects, prepends the preamble to `prompt` and sets `prompt_on_stdin`
     /// (`display_text` defaults to the bare prompt). When it resumes, it sets
     /// `resume_fallback_prompt` to that same preamble + prompt, so a harness
-    /// that lost the session still gets the conversation.
+    /// that lost the session still gets the conversation. Both leave out the
+    /// messages through `req.history_after_id`. A stored handle still resumes:
+    /// to start fresh in the same session, call
+    /// [`Sessions::invalidate_handle`] first.
     ///
     /// # Errors
     ///
@@ -296,6 +299,10 @@ impl Sessions {
         let prior = self
             .user_row(session_id, provider, input, &mut req, &msgs)
             .await?;
+        let prior = match msgs.iter().position(|m| m.id == req.history_after_id) {
+            Some(i) => prior.get(i + 1..).unwrap_or_default(),
+            None => prior,
+        };
 
         let held = s.provider_ref.clone().unwrap_or_default();
         let owned =

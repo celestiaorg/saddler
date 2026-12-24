@@ -7,8 +7,8 @@
 //!
 //! Two requests cannot be honoured, by Cursor's backend: no system prompt
 //! (the system prompt is prepended to the first user message of an agent),
-//! and no tool allowlist (an allowlist without Edit/Write/NotebookEdit runs
-//! in Cursor's plan mode; the MCP server still enforces the host tools).
+//! and no tool allowlist (an allowlist without Edit/Write/NotebookEdit removes
+//! the built-ins that write; the MCP server still enforces the host tools).
 //!
 //! Steering prefers SteerRun: `OUTCOME_COMPLETE_DELIVERED` keeps the current
 //! Send. Otherwise CancelRun plus one follow-up Send of the joined steers on
@@ -33,7 +33,8 @@ use tokio_util::sync::CancellationToken;
 use crate::cursor::bridge::Bridge;
 use crate::cursor::client::{
     AgentOptions, Image, LocalOptions, McpServer, ModelParameterValue, ModelSelection,
-    SETTING_SOURCES_MINIMAL, STEER_COMPLETE_DELIVERED, SandboxOptions, run_created_on_this_bridge,
+    SETTING_SOURCES_DEFAULT, SETTING_SOURCES_MINIMAL, SHELL_BUILTIN, STEER_COMPLETE_DELIVERED,
+    SandboxOptions, WRITE_BUILTINS, run_created_on_this_bridge,
 };
 use crate::cursor::connect::{Client, Error};
 use crate::cursor::steer::{SteerBuf, ack_all, blank, follow_up_users, steer_images};
@@ -659,13 +660,27 @@ impl CursorRunner {
         if !req.cwd.as_os_str().is_empty() {
             local.cwd = vec![req.cwd.to_string_lossy().into_owned()];
         }
-        if self.strict_config {
-            // Empty would mean "SDK defaults": naming the narrowest layer is
-            // the only way to suppress project and user config.
-            local.setting_sources = SETTING_SOURCES_MINIMAL
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect();
+        let sources = if self.strict_config {
+            SETTING_SOURCES_MINIMAL
+        } else {
+            SETTING_SOURCES_DEFAULT
+        };
+        local.setting_sources = sources.iter().map(|s| (*s).to_owned()).collect();
+        // The closest Cursor has to a per-turn tool allowlist.
+        let mut disallowed_tools = self.disallowed_tools.clone();
+        if read_only_allowlist(req) {
+            let shell = !req.read_only
+                && req
+                    .allowed_tools
+                    .iter()
+                    .flatten()
+                    .any(|t| t.as_str() == "Bash");
+            disallowed_tools.extend(
+                WRITE_BUILTINS
+                    .iter()
+                    .filter(|t| !(shell && **t == SHELL_BUILTIN))
+                    .map(|t| (*t).to_owned()),
+            );
         }
         AgentOptions {
             // Local agents need an explicit model; "default" is the account default.
@@ -681,13 +696,7 @@ impl CursorRunner {
             name: String::new(),
             local: Some(local),
             mcp_servers: mcp_servers_for(req),
-            // The closest Cursor has to a per-turn tool allowlist.
-            mode: if read_only_allowlist(req) {
-                "plan".into()
-            } else {
-                String::new()
-            },
-            disallowed_tools: self.disallowed_tools.clone(),
+            disallowed_tools,
         }
     }
 
@@ -895,9 +904,9 @@ fn params_from_flags(flags: &saddler_core::Flags) -> Vec<ModelParameterValue> {
 }
 
 /// [`TurnRequest::read_only`] or an allowlist without a file-edit tool runs
-/// in plan mode. Bare Bash
-/// (lint/test) does not count: a review turn must stay in plan mode. No
-/// allowlist means unscoped, not read-only.
+/// without `WRITE_BUILTINS`. Bare Bash (lint/test) does not count as one: it
+/// only keeps the shell, and not under `read_only`. No allowlist means
+/// unscoped, not read-only.
 pub fn read_only_allowlist(req: &TurnRequest) -> bool {
     if req.read_only {
         return true;

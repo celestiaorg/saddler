@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use saddler_core::error::classify;
 use saddler_core::testing::EventRecorder;
 use saddler_core::{
     AgentEvent, ErrorKind, HostMcp, OutputSchema, PermissionAbandoned, PermissionAsker,
@@ -268,7 +269,9 @@ while next; do :; done
 async fn failed_turn_returns_error_result_without_turn_end_duration() {
     let dir = tempfile::tempdir().unwrap();
     let body = format!(
-        r#"{THREAD_START}echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"failed","error":{{"message":"quota exceeded"}}}}}}}}'
+        r#"{THREAD_START}echo '2026-12-14T00:00:00Z  WARN codex_core::config - ignoring 1 unrecognized setting' >&2
+sleep 0.2
+echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"failed","error":{{"message":"quota exceeded"}}}}}}}}'
 while next; do :; done
 "#
     );
@@ -286,6 +289,7 @@ while next; do :; done
         (res.subtype.as_str(), res.text.as_str()),
         ("error_during_execution", "quota exceeded")
     );
+    assert_eq!(classify(None, &res).reason, "quota exceeded");
     assert!(res.duration_ms >= 1);
     let Some(AgentEvent::TurnEnd(frame)) = rec.take().pop() else {
         panic!("no result frame")
@@ -295,6 +299,28 @@ while next; do :; done
         "no session.turn_end for an error frame"
     );
     assert!(frame.is_error);
+}
+
+#[tokio::test]
+async fn failed_turn_still_says_the_login_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r#"{THREAD_START}echo 'ERROR codex_login::auth::manager - Failed to refresh token: 401 Unauthorized' >&2
+sleep 0.2
+echo '{{"method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"failed","error":{{"message":"Your access token could not be refreshed."}}}}}}}}'
+while next; do :; done
+"#
+    );
+    let bin = fake(dir.path(), &body);
+    let cx = TurnContext::new(CancellationToken::new(), Arc::new(EventRecorder::default()));
+    let req = TurnRequest {
+        prompt: "x".into(),
+        cwd: dir.path().into(),
+        ..Default::default()
+    };
+    let res = run(rc(dir.path(), &bin), req, cx).await.unwrap();
+    let failure = classify(None, &res);
+    assert_eq!(failure.kind, ErrorKind::LoginExpired("codex"));
 }
 
 #[tokio::test]
@@ -610,7 +636,7 @@ async fn output_schema_parses_the_final_message() {
     let turn = |answer: &str| {
         let dir = tempfile::tempdir().unwrap();
         let body = format!(
-            "{THREAD_START}{}{}{}while next; do :; done\n",
+            "{THREAD_START}echo 'WARN ignoring 1 unrecognized setting: timeout' >&2\nsleep 0.2\n{}{}{}while next; do :; done\n",
             item("m1", "Adding them up."),
             item("m2", answer),
             r#"echo '{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}'
@@ -649,6 +675,13 @@ async fn output_schema_parses_the_final_message() {
     let res = run(rc(dir.path(), &bin), req, cx).await.unwrap();
     assert!(res.is_error);
     assert_eq!(res.subtype, "error_structured_output");
+    let failure = classify(None, &res);
+    assert!(
+        failure
+            .reason
+            .starts_with("codex: final message is not JSON"),
+        "{failure:?}"
+    );
     assert_eq!(res.structured_output, None);
 }
 

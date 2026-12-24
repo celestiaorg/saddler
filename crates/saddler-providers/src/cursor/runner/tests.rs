@@ -1580,9 +1580,10 @@ fn agent_options_add_extra_mcp_servers() {
 #[test]
 fn strict_config_opt_in() {
     let loose = opts(&bare(), TurnRequest::default());
-    assert!(
-        loose.local.unwrap().setting_sources.is_empty(),
-        "default must not restrict setting sources"
+    assert_eq!(
+        loose.local.unwrap().setting_sources,
+        ["SETTING_SOURCE_PROJECT", "SETTING_SOURCE_USER"],
+        "an empty list loads no repo rules"
     );
     let mut r = bare();
     r.strict_config = true;
@@ -1606,27 +1607,46 @@ fn strict_config_opt_in() {
 }
 
 #[test]
-fn read_only_allowlist_uses_plan_mode() {
-    let mode = |tools: Option<Vec<&str>>| {
+fn read_only_turns_lose_the_write_builtins() {
+    let denied = |read_only: bool, tools: Option<Vec<&str>>| {
+        let mut r = bare();
+        r.disallowed_tools = vec!["await".into()];
         opts(
-            &bare(),
+            &r,
             TurnRequest {
+                read_only,
                 allowed_tools: tools.map(|t| t.into_iter().map(String::from).collect()),
                 ..Default::default()
             },
         )
-        .mode
+        .disallowed_tools
     };
-    assert_eq!(mode(Some(vec!["Read", "Glob", "Grep"])), "plan");
+    let no_shell = [
+        "await",
+        "edit",
+        "delete",
+        "applyAgentDiff",
+        "generateImage",
+        "task",
+    ];
+    let all = [&no_shell[..], &["shell"]].concat();
+    assert_eq!(denied(false, Some(vec!["Read", "Glob", "Grep"])), all);
     assert_eq!(
-        mode(Some(vec!["Read", "Bash", "mcp__app__report_finding"])),
-        "plan",
-        "bare Bash stays read-only"
+        denied(false, Some(vec!["Read", "Bash", "mcp__app__report"])),
+        no_shell,
+        "bare Bash keeps only the shell"
     );
-    assert_eq!(mode(Some(vec!["Read", "Edit", "Write", "Bash"])), "");
-    assert_eq!(mode(Some(vec!["NotebookEdit"])), "");
-    assert_eq!(mode(None), "", "no allowlist is unscoped");
-    assert_eq!(mode(Some(vec![])), "");
+    assert_eq!(
+        denied(false, Some(vec!["Read", "Bash(git diff:*)"])),
+        all,
+        "Cursor cannot hold the shell to a scope"
+    );
+    assert_eq!(denied(true, Some(vec!["Edit", "Bash"])), all);
+    assert_eq!(denied(true, None), all);
+    assert_eq!(denied(false, Some(vec!["Read", "Edit", "Bash"])), ["await"]);
+    assert_eq!(denied(false, Some(vec!["NotebookEdit"])), ["await"]);
+    assert_eq!(denied(false, None), ["await"], "unscoped");
+    assert_eq!(denied(false, Some(vec![])), ["await"]);
 }
 
 #[test]

@@ -46,7 +46,7 @@ use saddler_core::ProviderError;
 use serde::{Deserialize, Serialize};
 
 use crate::ClientInfo;
-use crate::compatible::Authorize;
+use crate::compatible::{Authorize, CompatibleModel};
 use auth::Auth;
 
 /// The ChatGPT Codex route, for
@@ -172,6 +172,19 @@ impl ChatGptLogin {
     /// answer or when the auth file cannot be read or written.
     pub async fn access(&self, rejected: Option<&str>) -> Result<ChatGptAccess, ProviderError> {
         self.auth.access(None, rejected).await
+    }
+
+    /// The models the signed-in account may pick, in OpenAI's order, for
+    /// [`CompatibleProvider::models`](crate::compatible::CompatibleProvider::models).
+    /// Fetched on every call; hidden models are left out.
+    ///
+    /// # Errors
+    ///
+    /// Like [`ChatGptLogin::access`], and
+    /// [`ErrorKind::Failed`](saddler_core::ErrorKind::Failed) when the answer
+    /// is not a model list.
+    pub async fn models(&self) -> Result<Vec<CompatibleModel>, ProviderError> {
+        self.auth.models().await
     }
 
     /// Starts a browser sign-in, which times out after five minutes. `None`
@@ -330,6 +343,52 @@ impl Auth {
         };
         self.authorize(headers, account, Some(rejected)).await?;
         Ok(true)
+    }
+
+    async fn models(self: &Arc<Self>) -> Result<Vec<CompatibleModel>, ProviderError> {
+        #[derive(Deserialize)]
+        struct List {
+            models: Vec<Entry>,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Entry {
+            slug: String,
+            display_name: String,
+            visibility: String,
+        }
+        let get = |headers: &HeaderMap| {
+            let mut headers = headers.clone();
+            // `send` adds its own.
+            headers.remove(USER_AGENT);
+            self.request(self.http.get(&self.models_url).headers(headers))
+        };
+        let mut headers = HeaderMap::new();
+        self.authorize(&mut headers, None, None).await?;
+        let mut answer = get(&headers).await;
+        if answer
+            .as_ref()
+            .is_err_and(|e| e.kind == saddler_core::ErrorKind::Auth)
+            && self.reauthorize(&mut headers, None).await?
+        {
+            answer = get(&headers).await;
+        }
+        let list: List = serde_json::from_value(answer?)
+            .map_err(|e| ProviderError::failed(format!("ChatGPT model list: {e}")))?;
+        Ok(list
+            .models
+            .into_iter()
+            .filter(|m| m.visibility == "list" && !m.slug.is_empty())
+            .map(|m| CompatibleModel {
+                label: if m.display_name.is_empty() {
+                    m.slug.clone()
+                } else {
+                    m.display_name
+                },
+                id: m.slug,
+                ..Default::default()
+            })
+            .collect())
     }
 }
 

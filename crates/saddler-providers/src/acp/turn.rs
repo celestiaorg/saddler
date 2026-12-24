@@ -6,7 +6,7 @@
 //! | `resume_session` (`<agent id>:<sid>`) | `session/resume`, else `session/load`, else a new session that gets `resume_fallback_prompt` |
 //! | `host_mcp`, `mcp_servers` | session `mcpServers` (nothing written to `cwd`) |
 //! | `model`, flag `effort` | config options `model` / `thought_level` (else `session/set_model`) |
-//! | `allowed_tools` | pre-approved permission requests; a read-only list rejects edit/delete/move. Scoped rules (`Bash(git diff:*)`) are not read: the command is refused, or asked about under `Ask` |
+//! | `allowed_tools` | pre-approved permission requests (`mcp__<server>__*`: every tool of that server); a read-only list rejects edit/delete/move. Scoped rules (`Bash(git diff:*)`) are not read: the command is refused, or asked about under `Ask` |
 //! | `read_only` | rejects edit/delete/move, and commands no human approves |
 //! | tools the turn always refuses | also switched off at launch ([`super::AcpToolBlock`]): some agents write without asking, others end the turn on a refusal |
 //! | flags `mode` | the agent mode (`plan`, ...) when it offers one; never picked from the allowlist |
@@ -30,7 +30,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use saddler_core::attach::images_in_marker_order;
 use saddler_core::event::{COMPACT_DONE, COMPACT_STARTED};
-use saddler_core::permission::{server_tools, summary_labeled};
+use saddler_core::permission::{allows_server, server_tools, summary_labeled};
 use saddler_core::{
     AgentEvent, ContextUsageTracker, ErrorKind, EventSink, HostMcp, McpServerStatus,
     PermissionAsker, PermissionMode, PermissionRequest, ProviderError, Steer, SteerInbox,
@@ -961,13 +961,21 @@ impl Tool {
     /// ACP kind, or the title when the kind says nothing (`other`, MCP calls).
     /// MCP calls become `mcp__<server>__<tool>`.
     fn name(&self, servers: &[String]) -> String {
-        let raw = self.raw_name();
-        if raw == "call_mcp_tool"
-            && let Some(name) = generic_mcp_name(&self.input, servers)
-        {
-            return name;
+        let mut names = self.mcp_names(servers);
+        if names.is_empty() {
+            return self.raw_name();
         }
-        mcp_name(&raw, servers).unwrap_or(raw)
+        names.swap_remove(0).1
+    }
+
+    /// The servers this may be a call to, each with the call's name there
+    /// ([`mcp_names`]); empty for the agent's own tools.
+    fn mcp_names(&self, servers: &[String]) -> Vec<(String, String)> {
+        let raw = self.raw_name();
+        if raw == "call_mcp_tool" {
+            return generic_mcp_name(&self.input, servers).into_iter().collect();
+        }
+        mcp_names(&raw, servers)
     }
 
     /// Agents without a tool name (OpenCode) say grep and glob with one
@@ -1214,19 +1222,16 @@ impl Gate {
     async fn permission(&self, params: &Value) -> Value {
         let tc = &params["toolCall"];
         let id = tc["toolCallId"].as_str().unwrap_or_default();
-        let (name, kind, input, mcp_call) = {
+        let (name, kind, input, mcp_call, mcp) = {
             let mut st = self.state.lock();
             for ev in st.tool_events(id, tc, true) {
                 self.emitter.emit(ev);
             }
             let t = &st.tools[id];
             let mcp_call = t.raw_name() == "call_mcp_tool";
-            (
-                t.name(&st.servers),
-                t.kind.clone(),
-                t.input.clone(),
-                mcp_call,
-            )
+            let mcp = t.mcp_names(&st.servers);
+            let name = t.name(&st.servers);
+            (name, t.kind.clone(), t.input.clone(), mcp_call, mcp)
         };
         let opts = &params["options"];
         // The host's own tools never prompt (Codex auto-approves them too):
@@ -1239,17 +1244,22 @@ impl Gate {
                 kind.as_str(),
                 "execute" | "edit" | "delete" | "move" | "fetch"
             );
-        let host_tool = self
-            .host
-            .as_ref()
-            .and_then(|(prefix, granted)| Some((name.strip_prefix(prefix.as_str())?, granted)));
-        let host_named = host_tool.is_some();
-        if let Some((bare, granted)) = host_tool.filter(|_| !risky) {
-            return pick(
-                opts,
-                granted.as_ref().is_none_or(|g| g.contains(bare)),
-                false,
-            );
+        let on_host = |server: &str| self.host.is_some() && server == self.labels.name;
+        let granted = |(server, name): &(String, String)| match &self.host {
+            Some((prefix, tools)) if on_host(server) => tools.as_ref().is_none_or(|t| {
+                name.strip_prefix(prefix.as_str())
+                    .is_some_and(|bare| t.contains(bare))
+            }),
+            _ => allows_server(&self.policy.allowed, server) || self.policy.allowed.contains(name),
+        };
+        // A name that fits several servers is approved only when all of them
+        // grant it.
+        let host_only = !mcp.is_empty() && mcp.iter().all(|(s, _)| on_host(s));
+        if !risky && !mcp.is_empty() {
+            let ok = mcp.iter().all(granted);
+            if ok || host_only {
+                return pick(opts, ok, false);
+            }
         }
         let d = display(&name, &input);
         let within = |dir: &Option<PathBuf>| dir.as_deref().is_some_and(|p| in_dir(p, &d.input));
@@ -1265,7 +1275,11 @@ impl Gate {
         let names = [name.as_str(), d.name.as_str()];
         let kind = if mcp_call { "other" } else { kind.as_str() };
         let (names, kind) = class(self.tool_block, &name).unwrap_or((&names, kind));
-        let names = if host_named { &[] } else { names };
+        let names = if host_only || mcp.len() > 1 {
+            &[]
+        } else {
+            names
+        };
         let asker = match self.policy.verdict(names, kind) {
             Verdict::Allow => return pick(opts, true, self.policy.mode == PermissionMode::Bypass),
             Verdict::Refuse => return pick(opts, false, false),
@@ -1309,15 +1323,16 @@ fn in_dir(own: &Path, input: &str) -> bool {
 }
 
 /// `mcp__<server>__<tool>` for Antigravity's generic `call_mcp_tool`
-/// (`{"ServerName":…,"ToolName":…,"Arguments":…}`) on a known server.
-fn generic_mcp_name(input: &str, servers: &[String]) -> Option<String> {
+/// (`{"ServerName":…,"ToolName":…,"Arguments":…}`) on a known server, after
+/// that server.
+fn generic_mcp_name(input: &str, servers: &[String]) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(input).ok()?;
     let server = v["ServerName"].as_str()?;
     let tool = v["ToolName"].as_str().filter(|t| !t.is_empty())?;
     servers
         .iter()
         .any(|s| s == server)
-        .then(|| format!("mcp__{server}__{tool}"))
+        .then(|| (server.to_owned(), format!("mcp__{server}__{tool}")))
 }
 
 /// The tool's own arguments inside an agent's MCP-call wrapper: Antigravity
@@ -1343,21 +1358,38 @@ fn mcp_args(input: &str) -> Option<String> {
     }
 }
 
-/// `mcp__<server>__<tool>` for an MCP call the agent names its own way:
+/// The servers an MCP call may belong to, each with its
+/// `mcp__<server>__<tool>` name, for an agent that names calls its own way:
 /// Antigravity `mcp_<server>_<tool>`, Grok `<server>__<tool>`, OpenCode
-/// `<server>_<tool>`.
-fn mcp_name(raw: &str, servers: &[String]) -> Option<String> {
-    servers.iter().find_map(|s| {
-        if raw.starts_with(&format!("mcp__{s}__")) {
-            return Some(raw.to_owned());
-        }
-        let tool = raw
-            .strip_prefix(&format!("mcp_{s}_"))
-            .or_else(|| raw.strip_prefix(&format!("{s}__")))
-            .or_else(|| raw.strip_prefix(&format!("{s}_")))
-            .filter(|t| !t.is_empty())?;
-        Some(format!("mcp__{s}__{tool}"))
-    })
+/// `<server>_<tool>`. One server's name may extend another's, so several can
+/// fit; the longest, likeliest one comes first.
+fn mcp_names(raw: &str, servers: &[String]) -> Vec<(String, String)> {
+    let mut named: Vec<_> = servers
+        .iter()
+        .filter_map(|s| {
+            let tool = [s.clone(), wire_server(s)].iter().find_map(|s| {
+                raw.strip_prefix(&format!("mcp__{s}__"))
+                    .or_else(|| raw.strip_prefix(&format!("mcp_{s}_")))
+                    .or_else(|| raw.strip_prefix(&format!("{s}__")))
+                    .or_else(|| raw.strip_prefix(&format!("{s}_")))
+                    .filter(|t| !t.is_empty())
+            })?;
+            Some((s.clone(), format!("mcp__{s}__{tool}")))
+        })
+        .collect();
+    named.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+    named
+}
+
+/// A server name as OpenCode spells it in tool names: every UTF-16 unit
+/// outside `[a-zA-Z0-9_-]` is a `_`.
+fn wire_server(name: &str) -> String {
+    name.encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() || b == b'-' => b.into(),
+            _ => '_',
+        })
+        .collect()
 }
 
 fn cancelled() -> Value {
@@ -1523,7 +1555,7 @@ mod tests {
         let servers = vec!["demo".to_owned()];
         let input = r#"{"Arguments":{"a":2},"ServerName":"demo","ToolName":"add"}"#;
         assert_eq!(
-            generic_mcp_name(input, &servers).as_deref(),
+            generic_mcp_name(input, &servers).map(|(_, n)| n).as_deref(),
             Some("mcp__demo__add")
         );
         assert_eq!(
@@ -1825,29 +1857,27 @@ mod tests {
     /// OpenCode titles them `<server>_<tool>` with kind `other`.
     #[test]
     fn mcp_calls_use_the_common_name() {
-        let servers = vec!["app".to_owned(), "playwright".to_owned()];
-        assert_eq!(
-            mcp_name("mcp_app_report_finding", &servers).as_deref(),
-            Some("mcp__app__report_finding")
-        );
-        assert_eq!(
-            mcp_name("playwright_browser_click", &servers).as_deref(),
-            Some("mcp__playwright__browser_click")
-        );
-        assert_eq!(
-            mcp_name("app__report_finding", &servers).as_deref(),
-            Some("mcp__app__report_finding"),
-            "Grok"
-        );
-        assert_eq!(
-            mcp_name("mcp__app__done", &servers).as_deref(),
-            Some("mcp__app__done")
-        );
-        assert_eq!(mcp_name("run_command", &servers), None);
-        assert_eq!(mcp_name("app_", &servers), None);
+        let servers = ["app", "playwright", "app__two", "app.two", "app😀x"].map(String::from);
+        for (raw, want) in [
+            ("mcp_app_report_finding", &["mcp__app__report_finding"][..]),
+            (
+                "playwright_browser_click",
+                &["mcp__playwright__browser_click"],
+            ),
+            ("app__report_finding", &["mcp__app__report_finding"]),
+            ("mcp__app__done", &["mcp__app__done"]),
+            ("app__two__x", &["mcp__app__two__x", "mcp__app__two__x"]),
+            ("app_two_x", &["mcp__app.two__x", "mcp__app__two_x"]),
+            ("app__x_go", &["mcp__app😀x__go", "mcp__app__x_go"]),
+            ("run_command", &[]),
+            ("app_", &[]),
+        ] {
+            let names: Vec<_> = mcp_names(raw, &servers).into_iter().map(|n| n.1).collect();
+            assert_eq!(names, want, "{raw}");
+        }
 
         let mut st = State {
-            servers,
+            servers: servers.into(),
             ..Default::default()
         };
         let evs = st.on_update(

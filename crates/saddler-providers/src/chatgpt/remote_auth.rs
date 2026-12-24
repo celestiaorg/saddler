@@ -11,6 +11,12 @@ use crate::remote_auth::{
     CHATGPT_RESPONSES, Credential, RemoteAuth, Route, StandInFile, StandIns, admit, unless_refused,
 };
 
+/// The model requests and [`ChatGptLogin::models`].
+const ROUTES: &[Route] = &[
+    CHATGPT_RESPONSES,
+    Route::signed("GET", "chatgpt.com", "/backend-api/codex/models"),
+];
+
 struct Login {
     auth: Arc<Auth>,
     /// The account of the first use.
@@ -53,7 +59,7 @@ impl Login {
 #[async_trait::async_trait]
 impl RemoteAuth for Login {
     fn routes(&self) -> Vec<Route> {
-        vec![CHATGPT_RESPONSES]
+        ROUTES.to_vec()
     }
 
     async fn stand_ins(&self) -> Result<StandIns, ProviderError> {
@@ -89,7 +95,7 @@ impl RemoteAuth for Login {
         route: &Route,
         stale: Option<&Credential>,
     ) -> Result<Credential, ProviderError> {
-        admit(&[CHATGPT_RESPONSES], route)?;
+        admit(ROUTES, route)?;
         let rejected = stale
             .and_then(|c| c.headers.iter().find(|(k, _)| k == "authorization"))
             .and_then(|(_, v)| v.strip_prefix("Bearer "));

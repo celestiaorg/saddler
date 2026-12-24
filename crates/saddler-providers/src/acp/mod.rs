@@ -312,7 +312,9 @@ impl AcpProvider {
         let mut launch = launch::Launch::new(a, bin, &dir, cfg.scrub(&[]), &policy, "")?;
         launch.client = cfg.client.clone();
         let p = agent::probe(a, &launch, &dir).await?;
-        if let Ok(info) = &p.session {
+        if let Ok(info) = &p.session
+            && !info.model_options().is_empty()
+        {
             *self.last_models.lock() = Some((Instant::now(), info.choices(a)));
         }
         Ok(p)

@@ -16,8 +16,8 @@
 //!
 //! Cursor has no system prompt API (the system prompt rides in the first
 //! user message of an agent) and no per-run tool allowlist: an allowlist
-//! without Edit/Write/NotebookEdit runs the agent in Cursor's plan mode, and
-//! the host MCP server enforces its own `mcp__<name>__*` entries.
+//! without Edit/Write/NotebookEdit removes the built-ins that write files (a
+//! listed `Bash` keeps the shell), and the host MCP server enforces its own `mcp__<name>__*` entries.
 
 mod attribution;
 mod bridge;

@@ -26,6 +26,9 @@ pub const COMPACT_STARTED: &str = "started";
 /// [`AgentEvent::Compact`] `status` when compaction finished; the recorder
 /// stores it as a `compact` block.
 pub const COMPACT_DONE: &str = "done";
+/// [`AgentEvent::Compact`] `status` when compaction failed and the context is
+/// unchanged (live only; the recorder does not store it).
+pub const COMPACT_FAILED: &str = "failed";
 
 /// One `system/init` `mcp_servers[]` entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,10 +264,11 @@ pub enum AgentEvent {
         /// The line to show.
         text: String,
     },
-    /// Provider context compaction. A `started` event can show a spinner; the
-    /// `done` one is recorded as a `compact` block.
+    /// Provider context compaction. A `started` event can show a spinner;
+    /// `done` or `failed` ends it. The `done` one is recorded as a `compact`
+    /// block.
     Compact {
-        /// [`COMPACT_STARTED`] | [`COMPACT_DONE`].
+        /// [`COMPACT_STARTED`] | [`COMPACT_DONE`] | [`COMPACT_FAILED`].
         status: String,
         /// auto | manual, when reported.
         trigger: String,

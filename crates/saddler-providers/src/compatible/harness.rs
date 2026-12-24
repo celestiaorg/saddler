@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use saddler_core::permission::PROMPT_TOOL_NAME;
+use saddler_core::permission::{PROMPT_TOOL_NAME, allows_server};
 use saddler_core::{
     AgentEvent, ContextUsageTracker, EventSink, HistorySource, OutputSchema, ProviderError,
     TokenUsage, ToolCallMeta, ToolHost, ToolImage, ToolOutcome, ToolResultEvent, ToolStep,
@@ -61,7 +61,12 @@ pub fn tool_allowed_on_turn(name: &str, req: &TurnRequest) -> bool {
     let Some(allowed) = &req.allowed_tools else {
         return true;
     };
+    let server = match name.strip_prefix("mcp__").and_then(|n| n.split_once("__")) {
+        Some((server, _)) => Some(server),
+        None => req.host_mcp.as_ref().map(|h| h.name.as_str()),
+    };
     allowed.iter().any(|a| a == name || bare_name(a) == bare)
+        || server.is_some_and(|s| allows_server(allowed, s))
 }
 
 /// Every event runs through the context tracker and reaches the sink one at

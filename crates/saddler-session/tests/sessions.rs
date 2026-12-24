@@ -394,6 +394,39 @@ async fn a_rewind_injects_the_rest() {
 }
 
 #[tokio::test]
+async fn history_after_id_starts_fresh() {
+    let fx = Fx::new();
+    let s = fx.session().await;
+    let a = Fake::new("a");
+    fx.turn(&s, &a, "one").await;
+    let cut = fx.ids(&s).await[1].clone();
+    let after = |prompt: &str| TurnRequest {
+        history_after_id: cut.clone(),
+        ..ask(prompt)
+    };
+
+    fx.sessions.invalidate_handle(&s).await.unwrap();
+    fx.send(&s, &a, after("two")).await.unwrap();
+    assert_eq!(a.last().prompt, "two", "nothing left to replay");
+    assert_eq!(a.last().resume_session, "");
+
+    fx.send(&s, &a, after("three")).await.unwrap();
+    let resumed = a.last();
+    assert_eq!(resumed.resume_session, "a-2", "the new handle resumes");
+    let fb = &resumed.resume_fallback_prompt;
+    assert!(
+        fb.contains("a answered two") && !fb.contains("answered one"),
+        "{fb}"
+    );
+
+    fx.sessions.invalidate_handle(&s).await.unwrap();
+    let first = fx.ids(&s).await[0].clone();
+    let retry = TurnInput::Retry(first);
+    let turn = fx.sessions.prepare(&s, &a, retry, after("one")).await;
+    assert_eq!(turn.unwrap().req.prompt, "one", "the cut is past the retry");
+}
+
+#[tokio::test]
 async fn the_preamble_starts_at_the_compaction_watermark() {
     let fx = Fx::new();
     let s = fx.session().await;

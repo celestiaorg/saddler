@@ -121,7 +121,7 @@ pub struct TurnRequest {
     /// providers rebuild input from it).
     pub session_id: SessionId,
     /// Drop transcript messages through this id (inclusive) when rebuilding
-    /// input.
+    /// input or writing a history preamble. An unknown id drops nothing.
     pub history_after_id: MessageId,
     /// Constrain the final answer to a JSON Schema; the parsed answer comes
     /// back as [`crate::TurnResult::structured_output`]. Check

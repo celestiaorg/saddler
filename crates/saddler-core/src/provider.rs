@@ -309,14 +309,13 @@ pub enum SteerSupport {
 pub enum ReadOnlySupport {
     /// Not enforced: [`ProviderCaps::check`] fails the turn.
     None,
-    /// The harness's own plan mode, which the model follows and the harness
-    /// may not enforce for every command (Cursor), or tool denials that no
-    /// live test has confirmed (ACP agents an app describes).
+    /// Tool denials that no live test has confirmed (ACP agents an app
+    /// describes).
     Mode,
     /// The harness's edit tools are refused, and so is its shell except for
     /// commands the allowlist names (Claude `Bash(git diff:*)`) or a human
     /// approves under [`crate::PermissionMode::Ask`] (Claude, OpenCode,
-    /// Antigravity, Grok). ACP agents refuse the whole shell under `Deny`, as they do
+    /// Antigravity, Grok). Cursor has neither, nor subagents. ACP agents refuse the whole shell under `Deny`, as they do
     /// not read scoped rules. The compatible harness has no tools of its own.
     Tools,
     /// An OS sandbox blocks writes; read-only shell commands still run

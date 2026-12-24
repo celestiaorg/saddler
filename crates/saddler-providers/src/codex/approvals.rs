@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use saddler_core::permission::summary;
+use saddler_core::permission::{allows_server, summary};
 use saddler_core::{PermissionAsker, PermissionDecision, PermissionMode, PermissionRequest};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -120,16 +120,6 @@ pub struct McpRules {
     pub allowed: Vec<String>,
     /// [`saddler_core::TurnRequest::permission_mode`].
     pub mode: PermissionMode,
-}
-
-/// Whether the allowlist grants every tool of `server` (`mcp__<server>` or
-/// `mcp__<server>__*`).
-pub fn allows_server(allowed: &[String], server: &str) -> bool {
-    allowed.iter().any(|a| {
-        a.strip_prefix("mcp__")
-            .and_then(|a| a.strip_prefix(server))
-            .is_some_and(|rest| matches!(rest, "" | "__*"))
-    })
 }
 
 /// Answers `mcpServer/elicitation/request`: a question of a server's own, or

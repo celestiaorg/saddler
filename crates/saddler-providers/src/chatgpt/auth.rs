@@ -16,13 +16,17 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::login::Pending;
-use super::{ChatGptAccess, ChatGptAccount, ChatGptConfig, ChatGptStatus};
+use super::{BASE_URL, ChatGptAccess, ChatGptAccount, ChatGptConfig, ChatGptStatus};
 use crate::compatible::err_chain;
 use crate::jwt;
 
 /// Codex's public OAuth client, the one the ChatGPT Codex route accepts. Not
 /// a secret.
 pub(super) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// The Codex release the model list is asked for.
+// simplify: OpenAI may leave out models that need a newer Codex; bump it when
+// one is missing from `ChatGptLogin::models`.
+const CODEX_VERSION: &str = "0.163.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One account in the auth file. No `Debug`: it holds tokens.
@@ -79,6 +83,7 @@ pub(super) struct Tokens {
 pub(super) struct Auth {
     pub cfg: ChatGptConfig,
     pub http: reqwest::Client,
+    pub models_url: String,
     /// Held while the auth file is changed, across a whole refresh.
     pub store: Mutex<()>,
     pub pending: Mutex<Option<Pending>>,
@@ -94,6 +99,7 @@ impl Auth {
         Self {
             cfg,
             http: crate::http::client(|b| b.timeout(REQUEST_TIMEOUT)),
+            models_url: format!("{BASE_URL}/models?client_version={CODEX_VERSION}"),
             store: Mutex::default(),
             pending: Mutex::default(),
             closed: CancellationToken::new(),
@@ -268,7 +274,7 @@ impl Auth {
     pub async fn request(&self, req: reqwest::RequestBuilder) -> Result<Value, ProviderError> {
         match self.send(req).await? {
             (200..300, raw) => serde_json::from_slice(&raw)
-                .map_err(|_| ProviderError::failed("OpenAI's sign-in answer is not JSON")),
+                .map_err(|_| ProviderError::failed("OpenAI's answer is not JSON")),
             (status @ (400 | 401), _) => Err(auth_error(format!(
                 "OpenAI rejected the ChatGPT session (HTTP {status}). Sign in again"
             ))),
@@ -277,7 +283,7 @@ impl Auth {
                     429 | 500.. => ErrorKind::Transient,
                     _ => ErrorKind::Failed,
                 },
-                format!("OpenAI sign-in request failed (HTTP {status})"),
+                format!("OpenAI request failed (HTTP {status})"),
             )),
         }
     }

@@ -19,30 +19,30 @@ use crate::cursor::wire::null_default;
 /// The cursor-sdk release `install` fetches. The SDK patch matches
 /// minified anchors from this build; fetching "latest" would break them on
 /// the next Cursor publish. Bump only together with refreshed anchors.
-pub const PINNED_SDK_VERSION: &str = "1.5.6";
+pub const PINNED_SDK_VERSION: &str = "1.7.0";
 
 /// The pinned release's wheel digests, from PyPI at pin time. A download
 /// must match these, not just whatever digest PyPI serves now.
 pub(crate) const PINNED_WHEEL_SHA256: &[(&str, &str)] = &[
     (
-        "cursor_sdk-1.5.6-py3-none-macosx_11_0_arm64.whl",
-        "567481967705a2556cf4d9b318e47a036cf5f0582e78a1c631c02c0c99322cab",
+        "cursor_sdk-1.7.0-py3-none-macosx_11_0_arm64.whl",
+        "19d2bd333fd40375a738f57bfcb37e0608bfd3c28e0fee0951d22fdc7a784092",
     ),
     (
-        "cursor_sdk-1.5.6-py3-none-macosx_11_0_x86_64.whl",
-        "c25a231a9f3a72c0ef0011845bca3e568b03bc3f8e67b57781dfc8d28890480c",
+        "cursor_sdk-1.7.0-py3-none-macosx_11_0_x86_64.whl",
+        "85310f9d55a8bda7a16f6ecf674aa39b1a32824a55c1b27fb4116a6d68527e7c",
     ),
     (
-        "cursor_sdk-1.5.6-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
-        "7b6a0116f171b3a8cbaab193fa3e20a9fae925ad19c8a3cf78a1b121732ba94b",
+        "cursor_sdk-1.7.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+        "3d6a85909092702fe43ee819795e3ee1ad98294e0df057516c00cd4b9df8d7ef",
     ),
     (
-        "cursor_sdk-1.5.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-        "6232eaf6d3c6ba021da041304ecac427ce6a225cd01801955d14e2082a69e0b6",
+        "cursor_sdk-1.7.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        "3bed8a030d417a7f3c236e0362386935377e28085ef0cb50e6dec2c39e060912",
     ),
     (
-        "cursor_sdk-1.5.6-py3-none-win_amd64.whl",
-        "fecc642ed942a79b25830ac5bd7472650af9dc59dc0822b0688cdf5e49ac0282",
+        "cursor_sdk-1.7.0-py3-none-win_amd64.whl",
+        "132d115db99117e811ad467978c12e2c61f0f0dd7fc96e325b2767585aec57f3",
     ),
 ];
 

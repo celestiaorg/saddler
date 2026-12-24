@@ -223,6 +223,16 @@ pub(crate) fn sdk_attribution_anchors() -> Vec<Anchor> {
         ),
     };
     vec![
+        // cjs 858.js (@cursor/sdk 1.7.0): the 1.5.6 shape, executors renamed.
+        chain(
+            "getAgentSkills:r.workspaceServices.getAgentSkills,powershellUtf8Console:a.powershellUtf8Console,powershellUtf8ChildEnv:a.powershellUtf8ChildEnv,...i},p=void 0===u?new wF(h):new zH(h,u);",
+            "h",
+        ),
+        // esm 858.js (1.7.0).
+        chain(
+            "getAgentSkills:r.workspaceServices.getAgentSkills,powershellUtf8Console:a.powershellUtf8Console,powershellUtf8ChildEnv:a.powershellUtf8ChildEnv,...i},p=void 0===u?new fF(h):new HH(h,u);",
+            "h",
+        ),
         // cjs 110.js (@cursor/sdk 1.5.6): the 1.5.0 shape, second executor
         // argument renamed to `u`.
         chain(
@@ -389,7 +399,7 @@ pub(crate) fn summary_delta_patch_needle() -> String {
     format!("/*{SUMMARY_DELTA_MARKER}*/")
 }
 
-/// Restores the documented onDelta contract: cursor-sdk 1.0.28–1.5.6's
+/// Restores the documented onDelta contract: cursor-sdk 1.0.28–1.7.0's
 /// RunInteractionAccumulator.apply skips summary, summary-started and
 /// summary-completed.
 pub(crate) fn sdk_summary_delta_anchors() -> Vec<Anchor> {
